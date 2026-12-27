@@ -7,6 +7,7 @@ import {
   loadAgyWebConfig,
   resolveAgyBinary,
 } from '../../../examples/server/src/agyWebConfig.js';
+import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
 import { BunBridgeSocket } from './bunSocket.js';
 
 export interface DaemonServerOptions {
@@ -98,9 +99,14 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
       }
 
       if (url.pathname === '/healthz' && req.method === 'GET') {
+        const build = getBuildInfo();
         return jsonResponse({
           ok: true,
           service: 'agy-web-daemon',
+          version: build.version,
+          commit: build.commit,
+          buildDate: build.buildDate,
+          compiled: build.compiled,
           installed: bridge.isAgentInstalled(),
           agentPid: bridge.getAgentPid(),
           agentStartedAtMs: bridge.getAgentStartedAtMs(),

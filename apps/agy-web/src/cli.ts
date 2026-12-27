@@ -21,10 +21,9 @@ import {
   validateProxyUrl,
   type AgyWebConfig,
 } from '../../../examples/server/src/agyWebConfig.js';
+import { formatBuildVersion, getBuildInfo } from '../../../examples/server/src/buildInfo.js';
 import { runDaemonServer } from './daemonServer.js';
 import { runWebServer } from './webServer.js';
-
-const VERSION = '0.1.0';
 
 interface ParsedArgs {
   command: string;
@@ -257,7 +256,7 @@ function spawnDetached(subArgs: string[], logFile: string): number {
 }
 
 function printHelp(): void {
-  console.log(`AGY Web v${VERSION} — Unofficial Web UI for Google Antigravity (agy)
+  console.log(`AGY Web v${formatBuildVersion()} — Unofficial Web UI for Google Antigravity (agy)
 
 Usage:
   agy-web [start] [options]        Start background daemon + web server
@@ -446,20 +445,28 @@ async function handleStatus(flags: Record<string, string | boolean>): Promise<vo
   const webHealth = await waitForHealth(`http://${webHost}:${webPort}/api/health`, 1000);
   const daemonHealth = await waitForHealth(`http://${daemonHost}:${daemonPort}/healthz`, 1000);
 
-  console.log(`AGY Web v${VERSION}`);
+  console.log(`AGY Web v${formatBuildVersion()}`);
   console.log(`  config:       ${getAgyWebConfigPath()}`);
   console.log(`  agy binary:   ${params.agyBin}`);
   console.log(
     `  proxy:        ${proxySummary.effectiveProxy || '(none)'}${proxySummary.source !== 'none' ? ` [${proxySummary.source}]` : ''}`,
   );
+  const webBuildTag =
+    typeof webHealth?.version === 'string' && typeof webHealth?.commit === 'string'
+      ? ` [${webHealth.version}/${webHealth.commit}]`
+      : '';
   console.log(
-    `  web:          ${webHealth ? 'running' : 'stopped'}${webRec && isPidAlive(webRec.pid) ? ` (pid ${webRec.pid})` : ''}  http://${webHost}:${webPort}`,
+    `  web:          ${webHealth ? 'running' : 'stopped'}${webRec && isPidAlive(webRec.pid) ? ` (pid ${webRec.pid})` : ''}  http://${webHost}:${webPort}${webBuildTag}`,
   );
   const activeSessions = Array.isArray(daemonHealth?.activePromptSessions)
     ? daemonHealth.activePromptSessions.length
     : 0;
+  const daemonBuildTag =
+    typeof daemonHealth?.version === 'string' && typeof daemonHealth?.commit === 'string'
+      ? `, build=${daemonHealth.version}/${daemonHealth.commit}`
+      : '';
   console.log(
-    `  daemon:       ${daemonHealth ? 'running' : 'stopped'}${daemonRec && isPidAlive(daemonRec.pid) ? ` (pid ${daemonRec.pid})` : ''}  http://${daemonHost}:${daemonPort}${daemonHealth ? ` (agy pid=${daemonHealth.agentPid ?? 'idle'}, activeTurns=${activeSessions})` : ''}`,
+    `  daemon:       ${daemonHealth ? 'running' : 'stopped'}${daemonRec && isPidAlive(daemonRec.pid) ? ` (pid ${daemonRec.pid})` : ''}  http://${daemonHost}:${daemonPort}${daemonHealth ? ` (agy pid=${daemonHealth.agentPid ?? 'idle'}, activeTurns=${activeSessions}${daemonBuildTag})` : ''}`,
   );
 }
 
@@ -617,7 +624,7 @@ async function handleDoctor(flags: Record<string, string | boolean>): Promise<vo
     proxy: params.proxy,
     noProxy: params.noProxy,
   });
-  console.log(`AGY Web Doctor v${VERSION} (${process.platform}/${process.arch})`);
+  console.log(`AGY Web Doctor v${formatBuildVersion()} (${process.platform}/${process.arch})`);
   console.log(`  config path:    ${getAgyWebConfigPath()}`);
   console.log(`  state dir:      ${getAgyWebStateDir()}`);
   console.log(`  agy binary:     ${installed ?? `(not installed — run \`agy-web install-agy\` or open Web UI)`}`);
@@ -648,7 +655,8 @@ async function handleDoctor(flags: Record<string, string | boolean>): Promise<vo
 async function main(): Promise<void> {
   const { command, positionals, flags } = parseCliArgs(process.argv.slice(2));
   if (flagBool(flags, 'version', 'v')) {
-    console.log(`agy-web ${VERSION}`);
+    const info = getBuildInfo();
+    console.log(`agy-web ${formatBuildVersion(info)} [${info.platform}]`);
     return;
   }
   if (flagBool(flags, 'help', 'h') || command === 'help') {

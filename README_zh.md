@@ -6,6 +6,12 @@ AGY Web 是面向 **Google Antigravity（`agy`）** 的第三方自托管 Web �
 
 项目通过 `agy` 的 ACP 协议（`agy acp`）结合本地 `agy` CLI 能力（额度与状态查询、对话日志、子代理、产物、规则、Skill、Git 与内嵌 PTY 终端）提供浏览器端工作台。支持源码直接启动开发，也支持通过 `bun build --compile` 编译为 Linux / Windows 单文件可执行程序。
 
+## 界面预览
+
+![AGY Web 工作台（浅色主题）](assets/screenshot-workbench.png)
+
+![AGY Web 工作台与 Monaco 文件查看器（深色主题）](assets/screenshot-workbench-dark.png)
+
 ## 架构
 
 默认采用两进程解耦架构，便于在热更新或重启 Web 前端服务时不中断正在运行的 `agy` 会话：

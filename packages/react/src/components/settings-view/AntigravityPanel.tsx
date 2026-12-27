@@ -1126,6 +1126,29 @@ export function AntigravityPanel() {
                 ? '。本地回环地址（127.0.0.1 / localhost / ::1）始终自动直连。'
                 : '. Loopback addresses (127.0.0.1, localhost, ::1) are always bypassed automatically.'}
             </div>
+
+            {agyWebCfg.build && (
+              <div className={styles.acpAgyMuted}>
+                {isZh ? 'AGY Web 构建版本：' : 'AGY Web build: '}
+                <code>
+                  v{agyWebCfg.build.version} ({agyWebCfg.build.commit}
+                  {agyWebCfg.build.buildDate
+                    ? ` · ${agyWebCfg.build.buildDate.slice(0, 10)}`
+                    : agyWebCfg.build.compiled === false
+                      ? ' · source'
+                      : ''}
+                  )
+                </code>
+                {agyWebCfg.build.platform ? ` · ${agyWebCfg.build.platform}` : ''}
+                {agyWebCfg.daemonMode ? ` · ${agyWebCfg.daemonMode}` : ''}
+                {agyWebCfg.daemonBuild?.commit &&
+                agyWebCfg.daemonBuild.commit !== agyWebCfg.build.commit
+                  ? isZh
+                    ? ` · daemon: v${agyWebCfg.daemonBuild.version ?? '?'} (${agyWebCfg.daemonBuild.commit})`
+                    : ` · daemon: v${agyWebCfg.daemonBuild.version ?? '?'} (${agyWebCfg.daemonBuild.commit})`
+                  : ''}
+              </div>
+            )}
           </div>
         </section>
       )}

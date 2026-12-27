@@ -6,6 +6,12 @@ AGY Web is an unofficial, self-hosted Web UI for **Google Antigravity (`agy`)**,
 
 It connects to a local `agy` binary through the ACP protocol (`agy acp`) along with local `agy` CLI data (usage, status, transcripts, subagents, artifacts, rules, skills, git, and an embedded PTY terminal). It can be run directly from TypeScript source or compiled into a single standalone executable for Linux and Windows via `bun build --compile`.
 
+## Screenshots
+
+![AGY Web Workbench (Light)](assets/screenshot-workbench.png)
+
+![AGY Web Workbench with Monaco File Viewer (Dark)](assets/screenshot-workbench-dark.png)
+
 ## Architecture
 
 By default, AGY Web runs as two decoupled processes so restarting or upgrading the Web UI does not interrupt active `agy` sessions:

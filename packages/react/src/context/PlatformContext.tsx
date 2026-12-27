@@ -344,6 +344,15 @@ export interface HostAgyBootstrapStatus {
   pendingLogin: { loginId: string; authUrl: string; createdAt: string } | null;
 }
 
+export interface HostAgyWebBuildInfo {
+  version: string;
+  commit: string;
+  buildDate?: string;
+  compiled?: boolean;
+  runtime?: string;
+  platform?: string;
+}
+
 export interface HostAgyWebConfigData {
   path: string;
   config: {
@@ -358,6 +367,12 @@ export interface HostAgyWebConfigData {
   daemonMode?: 'proxy' | 'embedded';
   agyBin?: string;
   daemonRestartRequired?: boolean;
+  build?: HostAgyWebBuildInfo;
+  daemonBuild?: {
+    version?: string;
+    commit?: string;
+    buildDate?: string;
+  };
 }
 
 export interface PlatformHostSettings {
