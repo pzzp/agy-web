@@ -1,24 +1,120 @@
-import React, { useRef, useMemo, useState, useCallback, useEffect } from 'react';
-import { Virtuoso, VirtuosoHandle } from 'react-virtuoso';
-import { CloseOutlined } from '@ant-design/icons';
-import { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingPermissions, useSessionQueuedMessages, useSessionSubmissions, useSessionForegroundState, useSessionForegroundError } from '../../hooks/useSession';
+import React, { useRef, useMemo, useState, useCallback, useContext, useEffect, useLayoutEffect } from 'react';
+import { Virtuoso, type Components as VirtuosoComponents, type VirtuosoHandle } from 'react-virtuoso';
+import {
+  CloseOutlined,
+  CodeOutlined,
+  DownOutlined,
+  EditOutlined,
+  FileTextOutlined,
+  FolderOutlined,
+  LoadingOutlined,
+  MessageOutlined,
+  RightOutlined,
+  SearchOutlined,
+  StopOutlined,
+  SyncOutlined,
+  ThunderboltOutlined,
+  UpOutlined,
+} from '@ant-design/icons';
+import {
+  useSessionMessages,
+  useSessionIsStreaming,
+  useSessionIsLoadingHistory,
+  useSessionIsSyncing,
+  useSessionTurnIndex,
+  useSessionLoadedFromRound,
+  useSessionPlan,
+  useSessionAvailableCommands,
+  useSessionPendingToolCalls,
+  useSessionPendingPermissions,
+  useSessionQueuedMessages,
+  useSessionPendingSteers,
+  useSessionQueuePaused,
+  useSessionSubmissions,
+  useSessionForegroundState,
+  useSessionForegroundError,
+  useSessionTerminals,
+} from '../../hooks/useSession';
 import { useAcpStore } from '../../hooks/useAcpStore';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { usePrompt } from '../../hooks/usePrompt';
-import { useComposerStorage } from '../../hooks/useComposerStorage';
-import { dequeuePrompt, sessionStore } from '@acp-components/core';
+import { useSessions } from '../../hooks/useSessions';
+import { useSkills } from '../../hooks/useSkills';
+import {
+  getComposerDraft,
+  seedComposerDraft,
+  useComposerStorage,
+} from '../../hooks/useComposerStorage';
+import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { gitDiffViewerStore } from '../../hooks/useGitDiffViewer';
+import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
+import {
+  mergeSessionTasks,
+  resolveSessionLocalTask,
+  sessionActivityStore,
+} from '../../hooks/useSessionActivity';
+import { showToast } from '../../hooks/useToast';
+import { useAcpContext } from '../../context/AcpContext';
+import { PlatformContext } from '../../context/PlatformContext';
+import type {
+  HostActiveRuleFile,
+  HostSessionBackgroundTask,
+  HostSessionInternalEvent,
+} from '../../context/PlatformContext';
+import {
+  acpStore,
+  dequeuePrompt,
+  dequeuePromptsFrom,
+  fetchHistoricalRounds,
+  fileViewerStore,
+  findWorkspaceBySession,
+  sendPrompt,
+  sessionStore,
+  setSessionConfigOption,
+} from '@acp-components/core';
+import { getCachedRounds, putCachedRounds } from '../../utils/sessionCache';
+import {
+  createDraftSession,
+  discardDraftSession,
+  getDraftConfigOverrides,
+  isDraftMaterializing,
+  isDraftSessionId,
+  markDraftMaterializing,
+  maybeDiscardEmptyDraft,
+  registerDraftMount,
+  unregisterDraftMount,
+} from '../../utils/draftSessions';
 import type { SessionId, ContentBlock, PromptCapabilities } from '@acp-components/core';
 import type { Message } from '@acp-components/core';
+import { buildWebSystemPromptAppend } from '../../utils/webSystemPrompt';
+import { FileNavigationProvider } from '../../context/FileNavigationContext';
+import {
+  InternalEventBlock,
+  SystemRulesHeaderBar,
+  groupInternalEventsByRound,
+  interleaveRoundItems,
+} from './InternalEventBlock';
 import { MessageBubble } from './MessageBubble';
 import { UserMessage } from './UserMessage';
 import { ChatComposer } from './ChatComposer';
-import { StreamingIndicator } from './StreamingIndicator';
 import { PlanView } from './PlanView';
+import { StreamingIndicator } from './StreamingIndicator';
+import { TurnNavigator } from './TurnNavigator';
+import type { TurnNavigatorEntry } from './TurnNavigator';
 import { UsageBar } from '../status-bar/UsageBar';
 import { SessionConfigPanel } from '../session-config-panel';
 import { useI18n } from '../../i18n';
 import styles from './chat-view.module.scss';
 import { PermissionPrompt } from '../permission-prompt/PermissionPrompt';
+import { ElicitationPrompt } from '../elicitation-prompt';
+import { isConversationEndVisible } from './scrollVisibility';
+import {
+  alignRoundToViewportTop,
+  captureScrollAnchor,
+  findTopVisibleRoundIndex,
+  restoreScrollAnchor,
+  type ScrollAnchorSnapshot,
+} from './scrollAnchor';
 
 export interface ChatViewProps {
   sessionId: SessionId | null;
@@ -34,11 +130,40 @@ export interface ChatViewProps {
    * provides its own header (e.g. split panes in SessionView).
    */
   showHeader?: boolean;
+  /**
+   * Whether to render inline background-task and plan bars above the composer.
+   * Defaults to `showHeader` (hidden inside SessionPanes, which moves plan and
+   * background tasks into compact header status chips).
+   */
+  showRuntimeBars?: boolean;
+  /** Optional workspace cwd fallback when viewing a subagent transcript. */
+  workspaceCwdOverride?: string | null;
+  /** True when inspecting a subagent transcript rather than a top-level session. */
+  readOnlySubagent?: boolean;
 }
+
+const INITIAL_VISIBLE_ROUNDS = 4;
+const PREFETCH_ROUNDS_STEP = 6;
+const LOAD_MORE_ROUNDS_STEP = 6;
+const SCROLL_PREFETCH_LOOKAHEAD_ROUNDS = 3;
+const VIRTUOSO_BASE_INDEX = 100000;
+const VIRTUOSO_OVERSCAN = { top: 900, bottom: 400 };
 
 interface Round {
   userMessage?: Message;
   agentMessages: Message[];
+}
+
+/** Extract raw editable text from a queued message (preserving newlines). */
+function extractQueuedEditableText(content: ContentBlock[]): string {
+  const texts: string[] = [];
+  for (const b of content) {
+    if (b.type === 'text') {
+      const text = (b as { text: string }).text;
+      if (text) texts.push(text);
+    }
+  }
+  return texts.join('\n');
 }
 
 /** One-line preview of a queued prompt: text plus compact attachment markers. */
@@ -58,6 +183,35 @@ function extractQueuedPreview(content: ContentBlock[], labels: { image: string; 
     }
   }
   return parts.join(' ');
+}
+
+function extractRoundSearchText(round: Round): string {
+  const chunks: string[] = [];
+  const collect = (msg?: Message) => {
+    if (!msg) return;
+    for (const part of msg.parts) {
+      if (part.type === 'content') {
+        for (const b of part.content) {
+          if (b.type === 'text') chunks.push((b as { text: string }).text);
+        }
+      } else if (part.type === 'thought') {
+        for (const b of part.thought) {
+          if (b.type === 'text') chunks.push((b as { text: string }).text);
+        }
+      } else if (part.type === 'tool_calls') {
+        for (const tc of part.toolCalls) {
+          if (tc.title) chunks.push(tc.title);
+          if (tc.name) chunks.push(tc.name);
+        }
+      } else if (part.type === 'notice') {
+        chunks.push(part.title);
+        if (part.description) chunks.push(part.description);
+      }
+    }
+  };
+  collect(round.userMessage);
+  for (const am of round.agentMessages) collect(am);
+  return chunks.join('\n').toLowerCase();
 }
 
 function groupMessagesIntoRounds(messages: Message[]): Round[] {
@@ -107,11 +261,13 @@ function useRounds(messages: Message[], sessionId: SessionId | null): Round[] {
 
     const prev = prevMessagesRef.current;
 
-    // Fast path: same-length array, only the last message changed (streaming)
+    // Fast path: same-length array, only the last message changed in place (streaming)
     if (
       prev.length === messages.length &&
       messages.length > 0 &&
-      roundsRef.current.length > 0
+      roundsRef.current.length > 0 &&
+      prev[messages.length - 1].id === messages[messages.length - 1].id &&
+      prev[messages.length - 1].role === messages[messages.length - 1].role
     ) {
       let onlyLastChanged = true;
       for (let i = 0; i < messages.length - 1; i++) {
@@ -160,18 +316,159 @@ function useRounds(messages: Message[], sessionId: SessionId | null): Round[] {
   }, [messages, sessionId]);
 }
 
-export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatViewProps) {
+interface ChatVirtuosoContext {
+  hiddenRoundCount: number;
+  loadingEarlierRounds: boolean;
+  isZh: boolean;
+  isStreaming: boolean;
+  isLoadingHistory: boolean;
+  streamingLabel?: string;
+  streamingHint?: string;
+  activeRules: HostActiveRuleFile[];
+  webPromptAppend?: string;
+  cwd?: string | null;
+  onNavigateFile?: (path: string, line?: number | null) => void;
+  onLoadEarlier: () => void;
+}
+
+const CHAT_VIRTUOSO_COMPONENTS: VirtuosoComponents<Round, ChatVirtuosoContext> = {
+  Header: ({ context }) => {
+    const hasRules = Boolean(
+      context && (context.activeRules.length > 0 || context.webPromptAppend),
+    );
+    const hasEarlier = Boolean(context && context.hiddenRoundCount > 0);
+    if (!hasRules && !hasEarlier) {
+      return <div className={styles.acpVirtuosoHeader} />;
+    }
+    return (
+      <>
+        {hasRules && context && (
+          <SystemRulesHeaderBar
+            rules={context.activeRules}
+            webPromptAppend={context.webPromptAppend}
+            isZh={context.isZh}
+            cwd={context.cwd}
+            onNavigateFile={context.onNavigateFile}
+          />
+        )}
+        {hasEarlier && context && (
+          <div className={styles.acpLoadEarlierBar}>
+            <button
+              type="button"
+              className={styles.acpLoadEarlierBtn}
+              disabled={context.loadingEarlierRounds}
+              onClick={context.onLoadEarlier}
+            >
+              {context.loadingEarlierRounds ? <LoadingOutlined spin /> : <UpOutlined />}
+              <span>
+                {context.loadingEarlierRounds
+                  ? context.isZh
+                    ? '正在加载更早对话…'
+                    : 'Loading earlier turns…'
+                  : context.isZh
+                    ? `加载更早对话（还有 ${context.hiddenRoundCount} 轮）`
+                    : `Load earlier turns (${context.hiddenRoundCount} more)`}
+              </span>
+            </button>
+          </div>
+        )}
+      </>
+    );
+  },
+  Footer: ({ context }) =>
+    context?.isStreaming && !context.isLoadingHistory ? (
+      <div className={styles.acpVirtuosoFooter}>
+        <StreamingIndicator label={context.streamingLabel} hint={context.streamingHint} />
+      </div>
+    ) : (
+      <div className={styles.acpVirtuosoFooterSpacer} />
+    ),
+};
+
+export function ChatView({
+  sessionId,
+  onNavigateFile,
+  showHeader = true,
+  showRuntimeBars = showHeader,
+  workspaceCwdOverride,
+  readOnlySubagent = false,
+}: ChatViewProps) {
+  const { t, i18n } = useI18n();
+  const isZh = i18n.language?.startsWith('zh');
+  const { getClient } = useAcpContext();
+  const platform = useContext(PlatformContext);
+  const sessionInspector = platform?.sessionInspector;
   const messages = useSessionMessages(sessionId);
   const isStreaming = useSessionIsStreaming(sessionId);
+  const isLoadingHistory = useSessionIsLoadingHistory(sessionId);
+  const isSyncing = useSessionIsSyncing(sessionId);
+  const serverTurnIndex = useSessionTurnIndex(sessionId);
+  const loadedFromRound = useSessionLoadedFromRound(sessionId);
+  const [loadingEarlierRounds, setLoadingEarlierRounds] = useState(false);
+  const loadingRoundsInFlightRef = useRef<Promise<boolean> | null>(null);
+  const warmingRoundsInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const prefetchedSessionRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(sessionId);
+  activeSessionIdRef.current = sessionId;
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+  const loadedFromRoundRef = useRef(loadedFromRound);
+  loadedFromRoundRef.current = loadedFromRound;
+  const isPrependingRef = useRef(false);
+  const prependCooldownUntilRef = useRef(0);
+  const isJumpingRef = useRef(false);
+  const jumpTokenRef = useRef(0);
+  const jumpRafIdRef = useRef<number | null>(null);
+  const pendingJumpRef = useRef<{
+    token: number;
+    sessionId: string | null;
+    roundIdx: number;
+  } | null>(null);
+  const [jumpRequestSeq, setJumpRequestSeq] = useState(0);
+
+  const cancelActiveJump = useCallback(() => {
+    jumpTokenRef.current += 1;
+    pendingJumpRef.current = null;
+    isJumpingRef.current = false;
+    if (jumpRafIdRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(jumpRafIdRef.current);
+      jumpRafIdRef.current = null;
+    }
+  }, []);
+  const pendingPrependAnchorRef = useRef<{
+    sessionId: string;
+    anchor: ScrollAnchorSnapshot;
+    prevEarlierRounds: number;
+  } | null>(null);
+  const userScrolledDuringSettleRef = useRef(false);
+  const prevScrollTopRef = useRef(0);
   const plan = useSessionPlan(sessionId);
   const availableCommands = useSessionAvailableCommands(sessionId);
+  const pendingToolCalls = useSessionPendingToolCalls(sessionId);
+  const terminals = useSessionTerminals(sessionId);
   const pendingPermissions = useSessionPendingPermissions(sessionId);
   const queuedMessages = useSessionQueuedMessages(sessionId);
+  const pendingSteers = useSessionPendingSteers(sessionId);
+  const queuePaused = useSessionQueuePaused(sessionId);
+  const queueFlushMode = workbenchUiStore((s) => s.queueFlushMode);
+  const setQueueFlushMode = workbenchUiStore((s) => s.setQueueFlushMode);
+  const webRichPromptEnabled = workbenchUiStore((s) => s.webRichPromptEnabled);
+  const webCustomPrompt = workbenchUiStore((s) => s.webCustomPrompt);
+  const webPromptAppend = useMemo(
+    () => (readOnlySubagent ? undefined : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt)),
+    [readOnlySubagent, webRichPromptEnabled, webCustomPrompt],
+  );
+  const hostActivity = sessionActivityStore((s) => (sessionId ? s.bySession[sessionId] : undefined));
+  const [interruptingSteer, setInterruptingSteer] = useState(false);
+  const [confirmInterruptSteer, setConfirmInterruptSteer] = useState(false);
+  const confirmInterruptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const submissions = useSessionSubmissions(sessionId);
   const foregroundState = useSessionForegroundState(sessionId);
   const foregroundError = useSessionForegroundError(sessionId);
   const unconfirmedSubmissions = submissions.filter(({ state }) => state.status !== 'completed' && !(state.status === 'accepted' && state.echoed));
-  const { send, cancel } = usePrompt(sessionId);
+  const { send, steer, cancel, resumeQueue, interruptSteers } = usePrompt(sessionId);
+  const { forkSession, branchSessionAtMessage, setActiveSession, createSession } = useSessions();
+  const { agentSkills } = useSkills();
   const agent = useAcpStore((s) => {
     if (!sessionId) return undefined;
     for (const [, ws] of s.workspaces) {
@@ -183,7 +480,40 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
     return undefined;
   });
   const promptCapabilities: PromptCapabilities | undefined = agent?.capabilities?.promptCapabilities;
+  const supportsFork = !!agent?.capabilities?.sessionCapabilities?.fork;
   const usesReceipts = agent?.protocolVersion === 2;
+  const mergedCommands = useMemo(() => {
+    const map = new Map<string, { name: string; description: string; input?: { hint: string } | null }>();
+    for (const c of availableCommands) {
+      map.set(c.name, c);
+    }
+    for (const group of agentSkills) {
+      for (const sk of group.skills) {
+        if (!map.has(sk.name)) {
+          map.set(sk.name, {
+            name: sk.name,
+            description: sk.description ? `[skill] ${sk.description}` : '[skill]',
+          });
+        }
+      }
+    }
+    if (supportsFork && !map.has('fork')) {
+      map.set('fork', { name: 'fork', description: `[builtin] ${t('sessionList.forkSession')}` });
+    }
+    if (!map.has('export')) {
+      map.set('export', {
+        name: 'export',
+        description: `[builtin] ${isZh ? '导出当前会话为 Markdown 文件' : 'Export current session as Markdown'}`,
+      });
+    }
+    if (!map.has('new')) {
+      map.set('new', {
+        name: 'new',
+        description: `[builtin] ${isZh ? '在当前工作区新建会话' : 'Start a new session in this workspace'}`,
+      });
+    }
+    return Array.from(map.values());
+  }, [availableCommands, agentSkills, supportsFork, t, isZh]);
   const { openFile: openFileAction } = useFileViewer();
   // Host override takes precedence; otherwise route to the global file viewer.
   const navigateFile = onNavigateFile ?? openFileAction;
@@ -195,10 +525,257 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
     }
     return null;
   });
+  const storeWorkspaceCwd = useAcpStore((s) => {
+    if (!sessionId) return null;
+    for (const ws of s.workspaces.values()) {
+      const meta = ws.sessions.get(sessionId);
+      if (meta?.cwd) return meta.cwd;
+    }
+    return findWorkspaceBySession(s.workspaces, sessionId);
+  });
+  const workspaceCwd = workspaceCwdOverride ?? storeWorkspaceCwd;
+  const handleCopyCwd = useCallback(async () => {
+    if (!workspaceCwd) return;
+    try {
+      if (platform?.clipboard?.writeText) {
+        await platform.clipboard.writeText(workspaceCwd);
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(workspaceCwd);
+      } else {
+        throw new Error('Clipboard unavailable');
+      }
+      showToast({
+        kind: 'success',
+        message: isZh ? `已复制工作目录：${workspaceCwd}` : `Copied CWD: ${workspaceCwd}`,
+      });
+    } catch {
+      showToast({
+        kind: 'error',
+        message: isZh ? '复制工作目录失败' : 'Failed to copy working directory',
+      });
+    }
+  }, [workspaceCwd, platform?.clipboard, isZh]);
+  const chatViewRef = useRef<HTMLDivElement>(null);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const scrollerElRef = useRef<HTMLElement | null>(null);
+  const [scrollerEl, setScrollerEl] = useState<HTMLElement | null>(null);
+  const composerSteerRef = useRef<(() => Promise<void>) | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
-  const { t } = useI18n();
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatchCursor, setSearchMatchCursor] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const listWrapperRef = useRef<HTMLDivElement>(null);
+  const [activeTurnIdx, setActiveTurnIdx] = useState<number | null>(null);
+  const [quoteSelection, setQuoteSelection] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [hostTasks, setHostTasks] = useState<HostSessionBackgroundTask[]>([]);
+  const [internalEvents, setInternalEvents] = useState<HostSessionInternalEvent[]>([]);
+  const [activeRules, setActiveRules] = useState<HostActiveRuleFile[]>([]);
+  const [tasksExpanded, setTasksExpanded] = useState(false);
+  const [confirmKillTaskId, setConfirmKillTaskId] = useState<string | null>(null);
+  const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
+  const confirmKillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTasksSigRef = useRef('');
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+
+  // Reset search and ephemeral state when switching sessions
+  useEffect(() => {
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchMatchCursor(0);
+    setQuoteSelection(null);
+    setHostTasks([]);
+    setInternalEvents([]);
+    setActiveRules([]);
+    setTasksExpanded(false);
+    setConfirmKillTaskId(null);
+    setKillingTaskIds(new Set());
+    lastTasksSigRef.current = '';
+  }, [sessionId]);
+
+  const chatSearchRequest = workbenchUiStore((s) => s.chatSearchRequest);
+  const lastHandledSearchSeqRef = useRef(0);
+  useEffect(() => {
+    if (!chatSearchRequest || chatSearchRequest.seq === lastHandledSearchSeqRef.current) return;
+    if (chatSearchRequest.sessionId && chatSearchRequest.sessionId !== sessionId) return;
+    lastHandledSearchSeqRef.current = chatSearchRequest.seq;
+    setSearchOpen(true);
+    window.setTimeout(() => searchInputRef.current?.focus(), 0);
+  }, [chatSearchRequest, sessionId]);
+
+  useEffect(() => {
+    const onOpenSearch = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sessionId?: string }>).detail;
+      if (detail?.sessionId && detail.sessionId !== sessionId) return;
+      setSearchOpen(true);
+      window.setTimeout(() => searchInputRef.current?.focus(), 0);
+    };
+    window.addEventListener('acp:open-chat-search', onOpenSearch);
+    return () => window.removeEventListener('acp:open-chat-search', onOpenSearch);
+  }, [sessionId]);
+
+  // Event-driven host background task refresh when standalone runtime bars are enabled
+  // (driven by WS activity revision bumps and streaming transitions — zero timer polling).
+  const runtimeRevision = sessionActivityStore((s) => (sessionId ? s.runtimeRevisions[sessionId] ?? 0 : 0));
+  useEffect(() => {
+    if (!showRuntimeBars || !sessionId || isDraftSessionId(sessionId) || !sessionInspector || isLoadingHistory) return;
+    let cancelled = false;
+    void sessionInspector
+      .getRuntime(sessionId)
+      .then((info) => {
+        if (cancelled) return;
+        const nextTasks = info.tasks ?? [];
+        const sig = JSON.stringify(nextTasks);
+        if (sig !== lastTasksSigRef.current) {
+          lastTasksSigRef.current = sig;
+          setHostTasks(nextTasks);
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showRuntimeBars, sessionId, sessionInspector, isLoadingHistory, isStreaming, runtimeRevision]);
+
+  // Live in-flight commands from ACP tool_calls / terminals + host background tasks
+  const activeCommands = useMemo(() => {
+    if (!showRuntimeBars || isLoadingHistory) return [];
+    return mergeSessionTasks(pendingToolCalls, terminals, hostTasks, 'Running command').map(
+      (item) => ({
+        ...item,
+        label: item.shortId ? `${item.shortId}: ${item.label}` : item.label,
+      }),
+    );
+  }, [showRuntimeBars, isLoadingHistory, pendingToolCalls, terminals, hostTasks]);
+
+  const handleKillInlineTask = useCallback(
+    async (cmd: { id: string; commandLine?: string }) => {
+      if (!sessionId || !sessionInspector?.killTask) return;
+      const capturedSessionId = sessionId;
+      if (confirmKillTaskId !== cmd.id) {
+        setConfirmKillTaskId(cmd.id);
+        if (confirmKillTimerRef.current) clearTimeout(confirmKillTimerRef.current);
+        confirmKillTimerRef.current = setTimeout(() => {
+          setConfirmKillTaskId((cur) => (cur === cmd.id ? null : cur));
+        }, 3500);
+        return;
+      }
+      if (confirmKillTimerRef.current) {
+        clearTimeout(confirmKillTimerRef.current);
+        confirmKillTimerRef.current = null;
+      }
+      setConfirmKillTaskId(null);
+      setKillingTaskIds((prev) => new Set(prev).add(cmd.id));
+      try {
+        const res = await sessionInspector.killTask(capturedSessionId, cmd.id, cmd.commandLine);
+        if (res && res.ok === false) {
+          showToast({
+            kind: 'warning',
+            message: res.message || (isZh ? '未找到可终止的后台任务进程' : 'Task process not found or already exited'),
+          });
+        } else {
+          const resolvedStatus: 'completed' | 'cancelled' =
+            res?.status ?? (res?.alreadyExited ? 'completed' : 'cancelled');
+          const nowIso = new Date().toISOString();
+          const normTargetCmd = (cmd.commandLine ?? '').replace(/\s+/g, ' ').trim();
+          if (sessionIdRef.current === capturedSessionId) {
+            setHostTasks((prev) =>
+              prev.map((ht) => {
+                const idHit = ht.taskId === cmd.id;
+                const cmdHit =
+                  ht.status === 'running' &&
+                  Boolean(normTargetCmd) &&
+                  (ht.commandLine ?? '').replace(/\s+/g, ' ').trim() === normTargetCmd;
+                return idHit || cmdHit
+                  ? { ...ht, status: resolvedStatus, completedAt: ht.completedAt ?? nowIso }
+                  : ht;
+              }),
+            );
+            lastTasksSigRef.current = '';
+          }
+          resolveSessionLocalTask(capturedSessionId, [cmd.id], cmd.commandLine, resolvedStatus);
+          const prevAct = sessionActivityStore.getState().bySession[capturedSessionId];
+          sessionActivityStore.getState().setSessionActivity(capturedSessionId, {
+            runningTasks: Math.max(0, (prevAct?.runningTasks ?? 1) - 1),
+            runningSubagents: prevAct?.runningSubagents ?? 0,
+            activePrompt: Boolean(prevAct?.activePrompt),
+            ...(prevAct?.pendingPermission ? { pendingPermission: true } : {}),
+          });
+          sessionActivityStore.getState().bumpRuntimeRevision(capturedSessionId);
+          showToast({
+            kind: res?.alreadyExited ? 'info' : 'success',
+            message: res?.alreadyExited
+              ? isZh
+                ? '进程已不存在，已将该任务更新为已退出'
+                : 'Process already exited; task marked as completed'
+              : isZh
+                ? '已发送终止信号'
+                : 'Sent termination signal to task',
+          });
+        }
+        try {
+          const refreshed = await sessionInspector.getRuntime(capturedSessionId);
+          if (refreshed?.tasks) {
+            if (sessionIdRef.current === capturedSessionId) {
+              setHostTasks(refreshed.tasks);
+              lastTasksSigRef.current = JSON.stringify(refreshed.tasks);
+            }
+            sessionActivityStore.getState().setSessionActivity(capturedSessionId, {
+              runningTasks: refreshed.tasks.filter((t) => t.status === 'running').length,
+              runningSubagents: (refreshed.subagents ?? []).filter((s) => s.status === 'running').length,
+              activePrompt: Boolean(refreshed.activePrompt),
+            });
+          }
+        } catch {
+          // Non-fatal: optimistic state already applied
+        }
+      } catch (err) {
+        console.error('Failed to kill task:', err);
+        showToast({
+          kind: 'error',
+          message: isZh ? '终止后台任务失败' : 'Failed to kill background task',
+        });
+      } finally {
+        if (sessionIdRef.current === capturedSessionId) {
+          setKillingTaskIds((prev) => {
+            const next = new Set(prev);
+            next.delete(cmd.id);
+            return next;
+          });
+        }
+      }
+    },
+    [sessionId, sessionInspector, confirmKillTaskId, isZh],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (confirmKillTimerRef.current) clearTimeout(confirmKillTimerRef.current);
+    };
+  }, []);
+
+  const runningCommandCount = useMemo(
+    () => activeCommands.filter((c) => c.status === 'running').length,
+    [activeCommands],
+  );
+
+  // Auto-expand running commands bar when an async command becomes active
+  const prevRunningCountRef = useRef(0);
+  useEffect(() => {
+    if (runningCommandCount > 0 && prevRunningCountRef.current === 0) {
+      setTasksExpanded(true);
+    } else if (runningCommandCount === 0 && prevRunningCountRef.current > 0) {
+      setTasksExpanded(false);
+    }
+    prevRunningCountRef.current = runningCommandCount;
+  }, [runningCommandCount]);
 
   // Intent-based auto-scroll tracking: only stop following when the user
   // *explicitly* scrolls up (wheel/touch). Content growth alone never stops it.
@@ -210,55 +787,1083 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
   // chunk. Cancelled if we return to bottom within the window.
   const showBtnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const { draft: composerValue, setDraft: setComposerValue, history: composerHistory, pushHistory } = useComposerStorage(sessionId);
+  const {
+    draft: composerValue,
+    setDraft: setComposerValue,
+    history: composerHistory,
+    pushHistory,
+    hydrated: composerHydrated,
+  } = useComposerStorage(sessionId);
+
+  // Auto-discard an unsent local draft session when leaving this session page
+  // (switching to another session or unmounting ChatView) if the composer has no
+  // text or attachments. Deferring to a microtask keeps React StrictMode mounts safe.
+  useEffect(() => {
+    if (!sessionId || !isDraftSessionId(sessionId) || readOnlySubagent) return;
+    registerDraftMount(sessionId);
+    return () => {
+      unregisterDraftMount(sessionId);
+      queueMicrotask(() => {
+        maybeDiscardEmptyDraft(sessionId);
+      });
+    };
+  }, [sessionId, readOnlySubagent]);
 
   const rounds = useRounds(messages, sessionId);
 
-  // Stable ref for rounds.length so itemContent callback doesn't invalidate
+  // Stable ref for rounds.length so itemContent and send handlers don't invalidate
   // when a new round starts (avoids Virtuoso re-rendering all visible items).
   const roundsLengthRef = useRef(rounds.length);
   roundsLengthRef.current = rounds.length;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+
+  const pendingScrollToBottomRef = useRef(false);
+
+  const scrollConversationToBottom = useCallback(() => {
+    const el = scrollerElRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+    virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' });
+  }, []);
+
+  // When sending a message: if the last character of the conversation is visible
+  // in the viewport, focus the newly sent message by scrolling to the bottom and
+  // re-enabling auto-follow. Otherwise preserve the user's reading position.
+  const syncScrollIntentOnSend = useCallback(() => {
+    const endVisible = isConversationEndVisible(
+      scrollerElRef.current,
+      loadedFromRoundRef.current + roundsLengthRef.current,
+    );
+    if (endVisible) {
+      userScrolledUpRef.current = false;
+      if (showBtnTimerRef.current) {
+        clearTimeout(showBtnTimerRef.current);
+        showBtnTimerRef.current = null;
+      }
+      setIsAtBottom(true);
+      pendingScrollToBottomRef.current = true;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => {
+          if (!userScrolledUpRef.current) {
+            scrollConversationToBottom();
+          }
+        });
+      }
+    } else {
+      userScrolledUpRef.current = true;
+      pendingScrollToBottomRef.current = false;
+    }
+    return endVisible;
+  }, [scrollConversationToBottom]);
+
+  const turnNavEntries = useMemo<TurnNavigatorEntry[]>(() => {
+    const pickFirstText = (msg?: Message): string => {
+      if (!msg) return '';
+      for (const part of msg.parts) {
+        if (part.type === 'content') {
+          for (const b of part.content) {
+            if (b.type === 'text') {
+              const txt = (b as { text: string }).text.trim();
+              if (txt) return txt.replace(/\s+/g, ' ').slice(0, 120);
+            }
+          }
+        }
+      }
+      return '';
+    };
+    const buildLocalEntry = (r: Round, globalIdx: number): TurnNavigatorEntry => {
+      let agentPreview = '';
+      let hasError = false;
+      for (const am of r.agentMessages) {
+        if (!agentPreview) agentPreview = pickFirstText(am);
+        if (am.stopReason && am.stopReason !== 'end_turn') hasError = true;
+      }
+      return {
+        index: globalIdx,
+        userPreview: pickFirstText(r.userMessage),
+        agentPreview,
+        hasError,
+      };
+    };
+
+    const totalCount = Math.max(serverTurnIndex.length, loadedFromRound + rounds.length);
+    if (totalCount < 2) return [];
+
+    if (serverTurnIndex.length === 0 && loadedFromRound === 0) {
+      return rounds.map((r, idx) => buildLocalEntry(r, idx));
+    }
+
+    const merged: TurnNavigatorEntry[] = [];
+    for (let i = 0; i < totalCount; i++) {
+      const serverEntry = serverTurnIndex[i];
+      const localIdx = i - loadedFromRound;
+      if (localIdx >= 0 && localIdx < rounds.length) {
+        const localEntry = buildLocalEntry(rounds[localIdx], i);
+        merged.push({
+          index: i,
+          userPreview: localEntry.userPreview || serverEntry?.userPreview || '',
+          agentPreview: localEntry.agentPreview || serverEntry?.agentPreview || '',
+          hasError: localEntry.hasError || serverEntry?.hasError,
+        });
+      } else if (serverEntry) {
+        merged.push({ ...serverEntry, index: i });
+      } else {
+        merged.push({ index: i, userPreview: '', agentPreview: '' });
+      }
+    }
+    return merged;
+  }, [rounds, serverTurnIndex, loadedFromRound]);
+
+  /**
+   * Silently warm the next window of earlier rounds into IndexedDB without
+   * mutating React state or DOM. When the user scrolls up into that range,
+   * `loadRoundRange` hits local IndexedDB (~2ms) with zero network stall.
+   */
+  const warmRoundsCache = useCallback(
+    (sid: string, fromRound: number, toRoundExclusive: number) => {
+      const start = Math.max(0, Math.floor(fromRound));
+      const end = Math.max(start, Math.floor(toRoundExclusive));
+      if (start >= end) return;
+      const client = agent ? getClient(agent.id) : null;
+      if (!client) return;
+
+      const key = `${sid}:${start}:${end}`;
+      if (warmingRoundsInFlightRef.current.has(key)) return;
+
+      const wanted: number[] = [];
+      for (let i = start; i < end; i++) wanted.push(i);
+
+      const task = (async () => {
+        try {
+          const cached = await getCachedRounds(sid, wanted);
+          const missing = wanted.filter((idx) => !cached.has(idx));
+          if (missing.length === 0) return;
+          const fetched = await fetchHistoricalRounds(client, sid, missing);
+          if (fetched.size > 0) {
+            const toCache: Array<{ index: number; messages: Message[] }> = [];
+            for (const [idx, msgs] of fetched) {
+              toCache.push({ index: idx, messages: msgs });
+            }
+            await putCachedRounds(sid, toCache);
+          }
+        } catch {
+          // Best-effort silent cache warming
+        } finally {
+          warmingRoundsInFlightRef.current.delete(key);
+        }
+      })();
+
+      warmingRoundsInFlightRef.current.set(key, task);
+    },
+    [agent, getClient],
+  );
+
+  const loadRoundRange = useCallback(
+    async (
+      targetFromRound: number,
+      options?: { preserveAnchor?: boolean; warmNext?: boolean },
+    ): Promise<boolean> => {
+      if (!sessionId) return false;
+      const sid = sessionId;
+      const target = Math.max(0, Math.floor(targetFromRound));
+      const preserveAnchor = options?.preserveAnchor !== false;
+      const warmNext = options?.warmNext !== false;
+
+      const run = async (): Promise<boolean> => {
+        const currentFrom = sessionStore.getState().sessions.get(sid)?.loadedFromRound ?? 0;
+        if (target >= currentFrom) return true;
+
+        // If a background cache warm overlaps `[target, currentFrom)`, await it
+        // first so we reuse its result instead of issuing duplicate RPCs.
+        const overlappingWarms: Promise<void>[] = [];
+        for (const [key, promise] of warmingRoundsInFlightRef.current) {
+          const parts = key.split(':');
+          if (parts.length !== 3 || parts[0] !== sid) continue;
+          const wStart = Number(parts[1]);
+          const wEnd = Number(parts[2]);
+          if (wStart < currentFrom && wEnd > target) {
+            overlappingWarms.push(promise);
+          }
+        }
+        if (overlappingWarms.length > 0) {
+          await Promise.allSettled(overlappingWarms);
+        }
+
+        const wanted: number[] = [];
+        for (let i = target; i < currentFrom; i++) wanted.push(i);
+
+        const cached = await getCachedRounds(sid, wanted);
+        const missing = wanted.filter((idx) => !cached.has(idx));
+
+        if (missing.length > 0) {
+          const client = agent ? getClient(agent.id) : null;
+          if (!client) return false;
+          const fetched = await fetchHistoricalRounds(client, sid, missing);
+          if (fetched.size > 0) {
+            const toCache: Array<{ index: number; messages: Message[] }> = [];
+            for (const [idx, msgs] of fetched) {
+              cached.set(idx, msgs);
+              toCache.push({ index: idx, messages: msgs });
+            }
+            void putCachedRounds(sid, toCache);
+          }
+        }
+
+        // Only advance `loadedFromRound` over a contiguous suffix ending at `currentFrom - 1`
+        // so we never skip over a missing round if a network call failed partway.
+        let effectiveTarget = currentFrom;
+        for (let i = currentFrom - 1; i >= target; i--) {
+          if (!cached.has(i)) break;
+          effectiveTarget = i;
+        }
+        if (effectiveTarget >= currentFrom) return false;
+
+        const toPrepend: Message[] = [];
+        for (let i = effectiveTarget; i < currentFrom; i++) {
+          const msgs = cached.get(i);
+          if (msgs) toPrepend.push(...msgs);
+        }
+
+        // Capture exact visual anchor right before state commit so the viewport
+        // stays pixel-locked across variable-height prepends.
+        if (preserveAnchor && activeSessionIdRef.current === sid) {
+          const anchor = captureScrollAnchor(scrollerElRef.current);
+          if (anchor) {
+            pendingPrependAnchorRef.current = {
+              sessionId: sid,
+              anchor,
+              prevEarlierRounds: totalEarlierRoundsRef.current,
+            };
+          }
+        }
+
+        sessionStore.getState().prependHistoricalMessages(sid, toPrepend, effectiveTarget);
+
+        // Proactively warm the NEXT batch into IndexedDB in the background so
+        // continued upward scrolling hits local cache with zero wait.
+        if (warmNext && effectiveTarget > 0) {
+          warmRoundsCache(
+            sid,
+            Math.max(0, effectiveTarget - PREFETCH_ROUNDS_STEP),
+            effectiveTarget,
+          );
+        }
+
+        return effectiveTarget <= target;
+      };
+
+      const prev = loadingRoundsInFlightRef.current;
+      const task = (async () => {
+        if (prev) {
+          try {
+            await prev;
+          } catch {
+            // Continue with fresh range attempt
+          }
+        }
+        if (activeSessionIdRef.current === sid) {
+          setLoadingEarlierRounds(true);
+        }
+        try {
+          return await run();
+        } finally {
+          if (activeSessionIdRef.current === sid) {
+            setLoadingEarlierRounds(false);
+          }
+        }
+      })();
+
+      loadingRoundsInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        if (loadingRoundsInFlightRef.current === task) {
+          loadingRoundsInFlightRef.current = null;
+        }
+      }
+    },
+    [sessionId, agent, getClient, warmRoundsCache],
+  );
+
+  // Quietly prefetch one window of earlier rounds right after initial tail paint
+  // (using local per-round IndexedDB cache first, only fetching cache misses).
+  useEffect(() => {
+    if (!sessionId || isLoadingHistory) {
+      prefetchedSessionRef.current = null;
+      return;
+    }
+    if (loadedFromRound <= 0 || prefetchedSessionRef.current === sessionId) return;
+    prefetchedSessionRef.current = sessionId;
+    const timer = window.setTimeout(() => {
+      const currentFrom = sessionStore.getState().sessions.get(sessionId)?.loadedFromRound ?? 0;
+      if (currentFrom > 0) {
+        void loadRoundRange(Math.max(0, currentFrom - PREFETCH_ROUNDS_STEP));
+      }
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [sessionId, isLoadingHistory, loadedFromRound, loadRoundRange]);
+
+  // Selection-to-Quote: capture selected text inside the chat message list.
+  const handleListMouseUp = useCallback(() => {
+    if (readOnlySubagent || !sessionId) {
+      setQuoteSelection(null);
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setQuoteSelection(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (text.length < 2) {
+      setQuoteSelection(null);
+      return;
+    }
+    const wrapper = listWrapperRef.current;
+    if (!wrapper) return;
+    const range = sel.getRangeAt(0);
+    if (!wrapper.contains(range.commonAncestorContainer)) {
+      setQuoteSelection(null);
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    const wrapRect = wrapper.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setQuoteSelection(null);
+      return;
+    }
+    const top = Math.max(8, rect.top - wrapRect.top - 34);
+    const left = Math.max(12, Math.min(wrapRect.width - 96, rect.left - wrapRect.left + rect.width / 2 - 40));
+    setQuoteSelection({ text: text.slice(0, 1600), top, left });
+  }, [readOnlySubagent, sessionId]);
+
+  const handleApplyQuote = useCallback(() => {
+    if (!quoteSelection || !sessionId) return;
+    const quoted = quoteSelection.text
+      .split(/\r?\n/)
+      .map((line) => `> ${line}`)
+      .join('\n') + '\n\n';
+    workbenchUiStore.getState().insertToComposer(sessionId, quoted, 'quote');
+    setQuoteSelection(null);
+    window.getSelection()?.removeAllRanges();
+  }, [quoteSelection, sessionId]);
+
+  const handleRetryRound = useCallback(
+    (round: Round) => {
+      if (!sessionId || readOnlySubagent || !round.userMessage) return;
+      const blocks: ContentBlock[] = [];
+      for (const part of round.userMessage.parts) {
+        if (part.type === 'content') {
+          for (const b of part.content) blocks.push(b);
+        }
+      }
+      if (blocks.length === 0) return;
+      syncScrollIntentOnSend();
+      void send(blocks).catch(() => {});
+    },
+    [sessionId, readOnlySubagent, send, syncScrollIntentOnSend],
+  );
+
+  // Anchor the hidden-round prefix on session switch / history load completion
+  // so appending new rounds (user sends or steer commits) never evicts top items
+  // or shifts Virtuoso's `firstItemIndex` upward (which would cause layout jumps
+  // and re-render every visible round).
+  const [windowAnchor, setWindowAnchor] = useState<{
+    sessionId: string | null;
+    wasLoading: boolean;
+    hiddenCount: number;
+  }>(() => ({
+    sessionId,
+    wasLoading: isLoadingHistory,
+    hiddenCount: Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS),
+  }));
+
+  let hiddenRoundCount = windowAnchor.hiddenCount;
+  if (
+    windowAnchor.sessionId !== sessionId ||
+    (windowAnchor.wasLoading && !isLoadingHistory)
+  ) {
+    hiddenRoundCount = Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS);
+    setWindowAnchor({
+      sessionId,
+      wasLoading: isLoadingHistory,
+      hiddenCount: hiddenRoundCount,
+    });
+  } else if (windowAnchor.wasLoading !== isLoadingHistory) {
+    setWindowAnchor({
+      sessionId,
+      wasLoading: isLoadingHistory,
+      hiddenCount: windowAnchor.hiddenCount,
+    });
+  } else if (hiddenRoundCount > 0 && hiddenRoundCount >= rounds.length) {
+    hiddenRoundCount = Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS);
+    setWindowAnchor({
+      sessionId,
+      wasLoading: isLoadingHistory,
+      hiddenCount: hiddenRoundCount,
+    });
+  }
+
+  const visibleRounds = useMemo(() => {
+    if (hiddenRoundCount <= 0) return rounds;
+    return rounds.slice(hiddenRoundCount);
+  }, [rounds, hiddenRoundCount]);
+
+  const totalEarlierRounds = loadedFromRound + hiddenRoundCount;
+
+  // Keep Virtuoso's `firstItemIndex` strictly locked to the EXACT delta of
+  // prepended `visibleRounds.length` (even if an archived round materialized 0
+  // messages), preventing off-by-one scroll offsets during prepends.
+  const virtuosoIndexStateRef = useRef<{
+    sessionId: string | null;
+    wasLoading: boolean;
+    firstIndex: number;
+    prevVisibleLen: number;
+    prevEarlierRounds: number;
+  }>({
+    sessionId,
+    wasLoading: isLoadingHistory,
+    firstIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
+    prevVisibleLen: visibleRounds.length,
+    prevEarlierRounds: totalEarlierRounds,
+  });
+
+  if (
+    virtuosoIndexStateRef.current.sessionId !== sessionId ||
+    (virtuosoIndexStateRef.current.wasLoading && !isLoadingHistory)
+  ) {
+    virtuosoIndexStateRef.current = {
+      sessionId,
+      wasLoading: isLoadingHistory,
+      firstIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
+      prevVisibleLen: visibleRounds.length,
+      prevEarlierRounds: totalEarlierRounds,
+    };
+  } else {
+    virtuosoIndexStateRef.current.wasLoading = isLoadingHistory;
+    if (totalEarlierRounds < virtuosoIndexStateRef.current.prevEarlierRounds) {
+      const prependedCount = Math.max(
+        0,
+        visibleRounds.length - virtuosoIndexStateRef.current.prevVisibleLen,
+      );
+      virtuosoIndexStateRef.current.firstIndex = Math.max(
+        0,
+        virtuosoIndexStateRef.current.firstIndex - prependedCount,
+      );
+    }
+    virtuosoIndexStateRef.current.prevVisibleLen = visibleRounds.length;
+    virtuosoIndexStateRef.current.prevEarlierRounds = totalEarlierRounds;
+  }
+
+  const firstItemIndex = virtuosoIndexStateRef.current.firstIndex;
+  const firstItemIndexRef = useRef(firstItemIndex);
+  firstItemIndexRef.current = firstItemIndex;
+  const totalEarlierRoundsRef = useRef(totalEarlierRounds);
+  totalEarlierRoundsRef.current = totalEarlierRounds;
+
+  const matchedRoundIndices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!searchOpen || !q) return [];
+    const hits: number[] = [];
+    for (let i = 0; i < rounds.length; i++) {
+      if (extractRoundSearchText(rounds[i]).includes(q)) {
+        hits.push(loadedFromRound + i);
+      }
+    }
+    return hits;
+  }, [searchOpen, searchQuery, rounds, loadedFromRound]);
+
+  const activeMatchedRoundIdx =
+    matchedRoundIndices.length > 0
+      ? matchedRoundIndices[Math.min(searchMatchCursor, matchedRoundIndices.length - 1)]
+      : null;
+
+  useEffect(() => {
+    setSearchMatchCursor(matchedRoundIndices.length > 0 ? matchedRoundIndices.length - 1 : 0);
+  }, [searchQuery, matchedRoundIndices.length]);
+
+  const jumpToMatchedRound = useCallback(
+    (roundIdx: number) => {
+      cancelActiveJump();
+      const token = jumpTokenRef.current;
+      // Always pause auto-follow to bottom when jumping to a round's start
+      // (even for the latest round, whose model reply may be taller than the viewport).
+      userScrolledUpRef.current = true;
+      isJumpingRef.current = true;
+      pendingPrependAnchorRef.current = null;
+      prependCooldownUntilRef.current =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 800;
+      setActiveTurnIdx(roundIdx);
+      pendingJumpRef.current = { token, sessionId, roundIdx };
+
+      if (roundIdx < loadedFromRound) {
+        void loadRoundRange(roundIdx, { preserveAnchor: false, warmNext: false })
+          .then((ok) => {
+            if (
+              jumpTokenRef.current !== token ||
+              !sessionId ||
+              activeSessionIdRef.current !== sessionId
+            ) {
+              return;
+            }
+            const nowFrom = sessionStore.getState().sessions.get(sessionId)?.loadedFromRound ?? 0;
+            if (!ok && nowFrom > roundIdx) {
+              cancelActiveJump();
+              return;
+            }
+            if (hiddenRoundCount > 0) {
+              setWindowAnchor((prev) => ({ ...prev, hiddenCount: 0 }));
+            }
+            setJumpRequestSeq((n) => n + 1);
+          })
+          .catch(() => {
+            if (jumpTokenRef.current === token) {
+              cancelActiveJump();
+            }
+          });
+        return;
+      }
+
+      const localInLoaded = roundIdx - loadedFromRound;
+      if (localInLoaded < hiddenRoundCount) {
+        setWindowAnchor((prev) => ({ ...prev, hiddenCount: Math.max(0, localInLoaded) }));
+      }
+      setJumpRequestSeq((n) => n + 1);
+    },
+    [cancelActiveJump, loadedFromRound, hiddenRoundCount, loadRoundRange, sessionId],
+  );
+
+  // Align the target round's `<UserMessage>` cleanly to the top of the viewport
+  // (with the model output flowing right below it), absorbing Virtuoso's initial
+  // variable-height estimate error across a short, user-cancellable rAF settle loop.
+  useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending || pending.sessionId !== sessionId) return;
+    if (pending.roundIdx < totalEarlierRounds) return;
+
+    const { token, roundIdx } = pending;
+    const localIdx = roundIdx - totalEarlierRounds;
+    pendingJumpRef.current = null;
+
+    if (localIdx < 0 || localIdx >= visibleRounds.length) {
+      if (jumpTokenRef.current === token) {
+        cancelActiveJump();
+      }
+      return;
+    }
+
+    const JUMP_TOP_PADDING = 16;
+    const MAX_SETTLE_FRAMES = 14;
+
+    const initialAlign = alignRoundToViewportTop(
+      scrollerElRef.current,
+      roundIdx,
+      JUMP_TOP_PADDING,
+    );
+    if (initialAlign === 'not_mounted') {
+      virtuosoRef.current?.scrollToIndex({
+        index: localIdx,
+        align: 'start',
+        offset: -JUMP_TOP_PADDING,
+        behavior: 'auto',
+      });
+    } else if (scrollerElRef.current) {
+      prevScrollTopRef.current = scrollerElRef.current.scrollTop;
+    }
+
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      if (jumpTokenRef.current === token) {
+        isJumpingRef.current = false;
+      }
+      return;
+    }
+
+    let frame = 0;
+    let consecutiveAligned = initialAlign === 'aligned' ? 1 : 0;
+
+    const step = () => {
+      jumpRafIdRef.current = null;
+      if (jumpTokenRef.current !== token || activeSessionIdRef.current !== sessionId) {
+        return;
+      }
+      frame += 1;
+      const scroller = scrollerElRef.current;
+      const status = alignRoundToViewportTop(scroller, roundIdx, JUMP_TOP_PADDING);
+      if (status === 'not_mounted') {
+        consecutiveAligned = 0;
+        const currentLocalIdx = roundIdx - totalEarlierRoundsRef.current;
+        if (currentLocalIdx >= 0) {
+          virtuosoRef.current?.scrollToIndex({
+            index: currentLocalIdx,
+            align: 'start',
+            offset: -JUMP_TOP_PADDING,
+            behavior: 'auto',
+          });
+        }
+      } else {
+        if (scroller) {
+          prevScrollTopRef.current = scroller.scrollTop;
+        }
+        setActiveTurnIdx(roundIdx);
+        consecutiveAligned = status === 'aligned' ? consecutiveAligned + 1 : 0;
+      }
+
+      if (consecutiveAligned >= 2 || frame >= MAX_SETTLE_FRAMES) {
+        if (jumpTokenRef.current === token) {
+          isJumpingRef.current = false;
+          prependCooldownUntilRef.current =
+            (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 250;
+        }
+        return;
+      }
+      jumpRafIdRef.current = window.requestAnimationFrame(step);
+    };
+
+    jumpRafIdRef.current = window.requestAnimationFrame(step);
+  }, [jumpRequestSeq, sessionId, totalEarlierRounds, visibleRounds.length, cancelActiveJump]);
+
+  useEffect(() => {
+    if (activeMatchedRoundIdx !== null) {
+      jumpToMatchedRound(activeMatchedRoundIdx);
+    }
+  }, [activeMatchedRoundIdx, jumpToMatchedRound]);
+
+  const handleForkAtRound = useCallback(
+    async (round: Round, roundIdx: number) => {
+      if (!sessionId || readOnlySubagent || !round.userMessage) return;
+      if (loadedFromRound > 0) {
+        await loadRoundRange(0);
+      }
+      const msgs = sessionStore.getState().sessions.get(sessionId)?.messages ?? messagesRef.current;
+      const pos = msgs.findIndex((m) => m.id === round.userMessage!.id);
+      if (pos <= 0) return;
+      try {
+        const newId = await branchSessionAtMessage(
+          sessionId,
+          pos,
+          'fork',
+          roundIdx + 1,
+        );
+        setActiveSession(newId);
+      } catch (err) {
+        console.error('Failed to fork before round:', err);
+      }
+    },
+    [sessionId, readOnlySubagent, loadedFromRound, loadRoundRange, branchSessionAtMessage, setActiveSession],
+  );
+
+  const handleUnwindAtRound = useCallback(
+    async (round: Round, roundIdx: number, promptText: string) => {
+      if (!sessionId || readOnlySubagent || !round.userMessage) return;
+      if (loadedFromRound > 0) {
+        await loadRoundRange(0);
+      }
+      const msgs = sessionStore.getState().sessions.get(sessionId)?.messages ?? messagesRef.current;
+      const pos = msgs.findIndex((m) => m.id === round.userMessage!.id);
+      if (pos < 0) return;
+      try {
+        const newId = await branchSessionAtMessage(
+          sessionId,
+          pos,
+          'unwind',
+          roundIdx + 1,
+        );
+        if (promptText) {
+          seedComposerDraft(newId, promptText);
+        }
+        setActiveSession(newId);
+      } catch (err) {
+        console.error('Failed to unwind to round:', err);
+      }
+    },
+    [sessionId, readOnlySubagent, loadedFromRound, loadRoundRange, branchSessionAtMessage, setActiveSession],
+  );
+
+  const focusComposerEnd = useCallback((textLength: number) => {
+    setTimeout(() => {
+      const ta =
+        chatViewRef.current?.querySelector<HTMLTextAreaElement>('textarea') ??
+        window.document.querySelector<HTMLTextAreaElement>(`.${styles.acpChatView} textarea`);
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(textLength, textLength);
+      }
+    }, 0);
+  }, []);
 
   const handleUserMessageEdit = useCallback((text: string) => {
     setComposerValue(text);
     // Focus the composer so the user can edit immediately.
-    setTimeout(() => {
-      const ta = window.document.querySelector<HTMLTextAreaElement>(
-        `.${styles.acpChatView} textarea`,
-      );
-      if (ta) {
-        ta.focus();
-        ta.setSelectionRange(text.length, text.length);
+    focusComposerEnd(text.length);
+  }, [setComposerValue, focusComposerEnd]);
+
+  // Handle cross-component quote/insert requests targeting this session's composer.
+  const composerInsert = workbenchUiStore((s) => s.composerInsert);
+  useEffect(() => {
+    if (!composerInsert || readOnlySubagent || !sessionId || !composerHydrated) return;
+    if (composerInsert.sessionId && composerInsert.sessionId !== sessionId) return;
+    const { seq, text, mode } = composerInsert;
+    workbenchUiStore.getState().clearComposerInsert(seq);
+    const nextValue =
+      mode === 'quote'
+        ? composerValue.trim()
+          ? `${composerValue.replace(/\s+$/, '')}\n\n${text}`
+          : text
+        : composerValue.length > 0 && !/\s$/.test(composerValue)
+          ? `${composerValue} ${text}`
+          : `${composerValue}${text}`;
+    setComposerValue(nextValue);
+    focusComposerEnd(nextValue.length);
+  }, [composerInsert, composerHydrated, readOnlySubagent, sessionId, composerValue, setComposerValue, focusComposerEnd]);
+
+  const handleRecallQueuedFrom = useCallback(
+    (queuedId: string) => {
+      if (!sessionId) return;
+      const recalledItems = dequeuePromptsFrom(sessionId, queuedId);
+      if (recalledItems.length === 0) return;
+      const parts = recalledItems
+        .map(
+          (item) =>
+            extractQueuedEditableText(item.content).trim() ||
+            extractQueuedPreview(item.content, { image: t('chat.queueImage'), file: t('chat.queueFile') }),
+        )
+        .filter(Boolean);
+      if (composerValue.trim()) {
+        parts.push(composerValue);
       }
-    }, 0);
-  }, [setComposerValue]);
+      const nextValue = parts.join('\n\n');
+      setComposerValue(nextValue);
+      focusComposerEnd(nextValue.length);
+    },
+    [sessionId, composerValue, setComposerValue, focusComposerEnd, t],
+  );
+
+  const runningSubagentCount = hostActivity?.runningSubagents ?? 0;
+  const runningBackgroundTaskCount = Math.max(hostActivity?.runningTasks ?? 0, runningCommandCount);
+  const hasRunningBackgroundWork = runningSubagentCount > 0 || runningBackgroundTaskCount > 0;
+
+  // Fetch compaction checkpoints, agent-to-agent messages, and active rule files
+  // when history settles or runtime activity changes (no polling loop).
+  useEffect(() => {
+    if (!sessionId || !sessionInspector?.getInternalEvents || isLoadingHistory) return;
+    let cancelled = false;
+    void sessionInspector
+      .getInternalEvents(sessionId, workspaceCwd)
+      .then((res) => {
+        if (cancelled) return;
+        setInternalEvents(res.events ?? []);
+        setActiveRules(res.rules ?? []);
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    sessionId,
+    workspaceCwd,
+    sessionInspector,
+    isLoadingHistory,
+    isStreaming,
+    runtimeRevision,
+    runningSubagentCount,
+  ]);
+
+  const handleLoadInternalEventFullContent = useCallback(
+    async (stepIndex: number): Promise<string | null> => {
+      if (!sessionId || !sessionInspector?.getInternalEventFullContent) return null;
+      return sessionInspector.getInternalEventFullContent(sessionId, stepIndex);
+    },
+    [sessionId, sessionInspector],
+  );
+
+  const internalEventsByRound = useMemo(
+    () => groupInternalEventsByRound(rounds, internalEvents, loadedFromRound),
+    [rounds, internalEvents, loadedFromRound],
+  );
+
+  useEffect(() => {
+    setConfirmInterruptSteer(false);
+    if (confirmInterruptTimerRef.current) {
+      clearTimeout(confirmInterruptTimerRef.current);
+      confirmInterruptTimerRef.current = null;
+    }
+  }, [sessionId, pendingSteers.length]);
+
+  useEffect(() => {
+    return () => {
+      if (confirmInterruptTimerRef.current) {
+        clearTimeout(confirmInterruptTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleInterruptSteers = useCallback(async () => {
+    if (!sessionId || interruptingSteer) return;
+    if (hasRunningBackgroundWork && !confirmInterruptSteer) {
+      setConfirmInterruptSteer(true);
+      if (confirmInterruptTimerRef.current) clearTimeout(confirmInterruptTimerRef.current);
+      confirmInterruptTimerRef.current = setTimeout(() => {
+        setConfirmInterruptSteer(false);
+        confirmInterruptTimerRef.current = null;
+      }, 4500);
+      return;
+    }
+    if (confirmInterruptTimerRef.current) {
+      clearTimeout(confirmInterruptTimerRef.current);
+      confirmInterruptTimerRef.current = null;
+    }
+    setConfirmInterruptSteer(false);
+    syncScrollIntentOnSend();
+    setInterruptingSteer(true);
+    try {
+      await interruptSteers();
+    } catch (err) {
+      console.error('Failed to interrupt and send steer:', err);
+    } finally {
+      setInterruptingSteer(false);
+    }
+  }, [
+    sessionId,
+    interruptingSteer,
+    hasRunningBackgroundWork,
+    confirmInterruptSteer,
+    interruptSteers,
+    syncScrollIntentOnSend,
+  ]);
+
+  const handlePromptSendError = useCallback(
+    (
+      capturedSid: SessionId,
+      blocks: ContentBlock[],
+      prevLastAgent: Message | undefined,
+      err: unknown,
+    ) => {
+      if (
+        usesReceipts ||
+        (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === -32800)
+      ) {
+        return;
+      }
+      const curMsgs = sessionStore.getState().sessions.get(capturedSid)?.messages ?? [];
+      let curLastAgent: Message | undefined;
+      for (let i = curMsgs.length - 1; i >= 0; i--) {
+        if (curMsgs[i].role === 'agent') {
+          curLastAgent = curMsgs[i];
+          break;
+        }
+      }
+      const receivedAgentReply = curLastAgent !== prevLastAgent;
+      if (receivedAgentReply) {
+        showToast({
+          kind: 'warning',
+          message: isZh
+            ? '连接中断，正在等待重连恢复会话'
+            : 'Connection lost mid-turn; waiting to reconnect',
+        });
+        return;
+      }
+      const editableText = extractQueuedEditableText(blocks);
+      let restored = false;
+      if (editableText && !getComposerDraft(capturedSid).trim()) {
+        seedComposerDraft(capturedSid, editableText);
+        if (sessionIdRef.current === capturedSid) {
+          setComposerValue(editableText);
+        }
+        restored = true;
+      }
+      showToast({
+        kind: 'error',
+        message: restored
+          ? isZh
+            ? '消息发送失败（连接中断），已退回输入框，请重发'
+            : 'Failed to send message (connection lost); restored to input'
+          : isZh
+            ? '消息发送失败（连接中断），请重试'
+            : 'Failed to send message (connection lost); please retry',
+      });
+    },
+    [usesReceipts, isZh, setComposerValue],
+  );
+
+  const materializeDraftAndSend = useCallback(
+    async (draftId: SessionId, blocks: ContentBlock[]): Promise<boolean> => {
+      if (isDraftMaterializing(draftId)) return false;
+      const state = acpStore.getState();
+      const cwd = findWorkspaceBySession(state.workspaces, draftId);
+      const meta = cwd ? state.workspaces.get(cwd)?.sessions.get(draftId) : undefined;
+      if (!meta || !cwd) return false;
+      const client = getClient(meta.agentId);
+      if (!client) return false;
+
+      markDraftMaterializing(draftId, true);
+      try {
+        const overrides = getDraftConfigOverrides(draftId);
+        const realId = await createSession(meta.agentId, cwd);
+        for (const [configId, cfgVal] of overrides) {
+          try {
+            await setSessionConfigOption(client, realId, configId, cfgVal);
+          } catch {
+            // Non-fatal: continue sending prompt with default option
+          }
+        }
+        setComposerValue('');
+        workbenchUiStore.getState().migrateSessionTerminal(draftId, realId);
+        workbenchUiStore.getState().migrateSessionFilePanel(draftId, realId);
+        fileViewerStore.getState().migrateSession(draftId, realId);
+        gitDiffViewerStore.getState().migrateSession(draftId, realId);
+        setActiveSession(realId);
+        discardDraftSession(draftId);
+        void sendPrompt(client, realId, blocks).catch((err) => {
+          handlePromptSendError(realId, blocks, undefined, err);
+        });
+        return true;
+      } catch (err) {
+        markDraftMaterializing(draftId, false);
+        showToast({
+          kind: 'error',
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : isZh ? '创建会话失败，请重试' : 'Failed to create session',
+        });
+        return false;
+      }
+    },
+    [getClient, createSession, setComposerValue, setActiveSession, handlePromptSendError, isZh],
+  );
 
   const handleComposerSend = useCallback(
     async (blocks: ContentBlock[]) => {
       if (!sessionId) return;
+      const singleText =
+        blocks.length === 1 && blocks[0].type === 'text'
+          ? blocks[0].text.trim()
+          : '';
+      if (supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
+        setComposerValue('');
+        try {
+          const newId = await forkSession(sessionId);
+          setActiveSession(newId);
+          showToast({ kind: 'success', message: isZh ? '已分叉为新会话' : 'Session forked' });
+        } catch (err) {
+          console.error('Failed to fork session:', err);
+        }
+        return;
+      }
+      if (singleText === '/export') {
+        setComposerValue('');
+        if (loadedFromRound > 0) {
+          await loadRoundRange(0);
+        }
+        exportSessionToMarkdown(sessionId, sessionTitle);
+        showToast({ kind: 'success', message: isZh ? '已导出 Markdown' : 'Exported Markdown' });
+        return;
+      }
+      if (singleText === '/new' && agent && workspaceCwd) {
+        setComposerValue('');
+        const newId = createDraftSession(agent.id, workspaceCwd);
+        setActiveSession(newId);
+        focusComposerEnd(0);
+        showToast({ kind: 'info', message: isZh ? '已在当前工作区新建会话' : 'Started new session in workspace' });
+        return;
+      }
+      if (isDraftSessionId(sessionId)) {
+        return materializeDraftAndSend(sessionId, blocks);
+      }
+      const capturedSid = sessionId;
+      const prevMsgs = sessionStore.getState().sessions.get(capturedSid)?.messages ?? [];
+      let prevLastAgent: Message | undefined;
+      for (let i = prevMsgs.length - 1; i >= 0; i--) {
+        if (prevMsgs[i].role === 'agent') {
+          prevLastAgent = prevMsgs[i];
+          break;
+        }
+      }
+      syncScrollIntentOnSend();
       setComposerValue('');
-      await send(blocks).catch(() => {
-        // The submission record carries the failure or disconnect outcome.
+      void send(blocks).catch((err) => {
+        handlePromptSendError(capturedSid, blocks, prevLastAgent, err);
       });
     },
-    [sessionId, send, setComposerValue],
+    [sessionId, supportsFork, forkSession, setActiveSession, materializeDraftAndSend, focusComposerEnd, agent, workspaceCwd, sessionTitle, isZh, loadedFromRound, loadRoundRange, send, setComposerValue, syncScrollIntentOnSend, handlePromptSendError],
   );
+
+  const handleComposerSteer = useCallback(
+    async (blocks: ContentBlock[]) => {
+      if (!sessionId) return;
+      if (isDraftSessionId(sessionId)) {
+        if (blocks.length === 0) return;
+        await materializeDraftAndSend(sessionId, blocks);
+        return;
+      }
+      const capturedSid = sessionId;
+      const prevMsgs = sessionStore.getState().sessions.get(capturedSid)?.messages ?? [];
+      let prevLastAgent: Message | undefined;
+      for (let i = prevMsgs.length - 1; i >= 0; i--) {
+        if (prevMsgs[i].role === 'agent') {
+          prevLastAgent = prevMsgs[i];
+          break;
+        }
+      }
+      syncScrollIntentOnSend();
+      if (blocks.length > 0 || !composerValue.trim()) {
+        setComposerValue('');
+      }
+      void steer(blocks).catch((err) => {
+        handlePromptSendError(capturedSid, blocks, prevLastAgent, err);
+      });
+    },
+    [sessionId, composerValue, setComposerValue, steer, materializeDraftAndSend, syncScrollIntentOnSend, handlePromptSendError],
+  );
+
+  const handleSteerQueueBar = useCallback(() => {
+    if (!sessionId) return;
+    if (composerSteerRef.current) {
+      void composerSteerRef.current();
+      return;
+    }
+    const draftText = composerValue.trim();
+    const draftBlocks: ContentBlock[] = draftText
+      ? [{ type: 'text', text: composerValue, _meta: null, annotations: null }]
+      : [];
+    if (draftText) {
+      pushHistory(composerValue);
+    }
+    void handleComposerSteer(draftBlocks);
+  }, [sessionId, composerValue, pushHistory, handleComposerSteer]);
 
   const handleComposerCancel = useCallback(() => {
     void cancel().catch((error: unknown) => console.error('ACP cancellation failed:', error));
   }, [cancel]);
 
-  // Listen for user-initiated scroll events (wheel / touch) to detect when
-  // the user explicitly scrolls up — only then do we stop auto-following.
+  const handleScrollerRef = useCallback((el: HTMLElement | Window | null) => {
+    const next = el instanceof HTMLElement ? el : null;
+    scrollerElRef.current = next;
+    setScrollerEl((prev) => (prev === next ? prev : next));
+  }, []);
+
+  // Listen for user-initiated scroll events (wheel / touch / scrollbar drag / keys)
+  // to detect when the user explicitly scrolls up — only then stop auto-following.
   useEffect(() => {
-    const scroller = scrollerElRef.current;
+    const scroller = scrollerEl;
     if (!scroller) return;
 
     let touchStartY = 0;
+    prevScrollTopRef.current = scroller.scrollTop;
 
     const handleWheel = (e: WheelEvent) => {
       if (e.deltaY < 0) {
         userScrolledUpRef.current = true;
+      }
+      if (isPrependingRef.current) {
+        userScrolledDuringSettleRef.current = true;
+      }
+      if (isJumpingRef.current) {
+        cancelActiveJump();
       }
     };
 
@@ -273,22 +1878,62 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
         // finger moved downward → scrolling up in content
         userScrolledUpRef.current = true;
       }
+      if (isPrependingRef.current && Math.abs(deltaY) > 3) {
+        userScrolledDuringSettleRef.current = true;
+      }
+      if (isJumpingRef.current && Math.abs(deltaY) > 3) {
+        cancelActiveJump();
+      }
+    };
+
+    let activeTurnRafId: number | null = null;
+    const handleScroll = () => {
+      const curTop = scroller.scrollTop;
+      if (!isPrependingRef.current && !isJumpingRef.current && curTop < prevScrollTopRef.current - 4) {
+        // Catches scrollbar drags, PageUp/Home, and keyboard scroll upward too.
+        userScrolledUpRef.current = true;
+      }
+      prevScrollTopRef.current = curTop;
+      setQuoteSelection((prev) => (prev ? null : prev));
+
+      if (!isJumpingRef.current && activeTurnRafId === null) {
+        const updateActiveTurn = () => {
+          activeTurnRafId = null;
+          if (isJumpingRef.current) return;
+          const topRound = findTopVisibleRoundIndex(scroller);
+          if (topRound !== null) {
+            setActiveTurnIdx((prev) => (prev === topRound ? prev : topRound));
+          }
+        };
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          activeTurnRafId = window.requestAnimationFrame(updateActiveTurn);
+        } else {
+          updateActiveTurn();
+        }
+      }
     };
 
     scroller.addEventListener('wheel', handleWheel, { passive: true });
     scroller.addEventListener('touchstart', handleTouchStart, { passive: true });
     scroller.addEventListener('touchmove', handleTouchMove, { passive: true });
+    scroller.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
+      if (activeTurnRafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(activeTurnRafId);
+      }
       scroller.removeEventListener('wheel', handleWheel);
       scroller.removeEventListener('touchstart', handleTouchStart);
       scroller.removeEventListener('touchmove', handleTouchMove);
+      scroller.removeEventListener('scroll', handleScroll);
     };
-  }, [sessionId]);
+  }, [scrollerEl, cancelActiveJump]);
 
-  // When switching sessions, reset scroll intent.
+  // When switching sessions (or unmounting), reset scroll intent and cancel any pending jump.
   useEffect(() => {
     userScrolledUpRef.current = false;
-  }, [sessionId]);
+    cancelActiveJump();
+    return () => cancelActiveJump();
+  }, [sessionId, cancelActiveJump]);
 
   // Clean up the debounce timer on unmount.
   useEffect(() => {
@@ -312,8 +1957,14 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
       return;
     }
 
-    if (userScrolledUpRef.current) {
-      // User explicitly scrolled up — show the button immediately, no debounce.
+    if (isPrependingRef.current) {
+      // Never force-scroll to bottom while prepending historical rounds above.
+      return;
+    }
+
+    if (userScrolledUpRef.current || !isStreamingRef.current) {
+      // User scrolled up (or we're idle and not streaming new content at bottom)
+      // — never teleport them back to the bottom.
       if (showBtnTimerRef.current) {
         clearTimeout(showBtnTimerRef.current);
         showBtnTimerRef.current = null;
@@ -322,7 +1973,7 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
       return;
     }
 
-    // Content grew and we fell off the bottom before followOutput caught up —
+    // Content grew mid-stream and we fell off the bottom before followOutput caught up —
     // scroll the native scroller element directly to catch up. Unlike
     // Virtuoso's scrollToIndex (which computes its target from the item-size
     // tree that lags behind the real DOM mid-stream), scrollHeight stays
@@ -348,11 +1999,85 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
   }, [isStreaming]);
 
 
+  // Pixel-exact scroll anchoring across historical prepends: synchronously
+  // restore the topmost visible round's viewport offset before browser paint,
+  // plus a single rAF settle check to absorb Virtuoso's ResizeObserver pass.
+  useLayoutEffect(() => {
+    const pending = pendingPrependAnchorRef.current;
+    if (!pending || pending.sessionId !== sessionId) return;
+    if (totalEarlierRounds >= pending.prevEarlierRounds) return;
+
+    pendingPrependAnchorRef.current = null;
+    const scroller = scrollerElRef.current;
+    if (!scroller) return;
+
+    isPrependingRef.current = true;
+    userScrolledDuringSettleRef.current = false;
+    prependCooldownUntilRef.current =
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 180;
+
+    if (!userScrolledUpRef.current) {
+      // User was reading at the bottom during initial background prefetch:
+      // keep them cleanly pinned to the bottom without flicker.
+      scroller.scrollTop = scroller.scrollHeight;
+    } else {
+      restoreScrollAnchor(scroller, pending.anchor);
+    }
+    prevScrollTopRef.current = scroller.scrollTop;
+
+    let rafId: number | null = null;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (!userScrolledDuringSettleRef.current && scrollerElRef.current === scroller) {
+          if (!userScrolledUpRef.current) {
+            scroller.scrollTop = scroller.scrollHeight;
+          } else {
+            restoreScrollAnchor(scroller, pending.anchor);
+          }
+          prevScrollTopRef.current = scroller.scrollTop;
+        }
+        isPrependingRef.current = false;
+      });
+    } else {
+      isPrependingRef.current = false;
+    }
+
+    return () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
+      isPrependingRef.current = false;
+    };
+  }, [sessionId, totalEarlierRounds, visibleRounds.length]);
+
+  // Keep scroll anchored to the bottom before browser paint when the pending-steer
+  // bar unmounts into the transcript, when an atomic incremental sync completes,
+  // or when the user sends a message while the last character is visible.
+  const prevPendingSteersLenRef = useRef(pendingSteers.length);
+  const prevIsSyncingRef = useRef(isSyncing);
+  useLayoutEffect(() => {
+    const prevLen = prevPendingSteersLenRef.current;
+    prevPendingSteersLenRef.current = pendingSteers.length;
+    const steersCollapsed = prevLen > pendingSteers.length;
+    const wasSyncing = prevIsSyncingRef.current;
+    prevIsSyncingRef.current = isSyncing;
+    const syncJustFinished = wasSyncing && !isSyncing;
+    const focusAfterSend = pendingScrollToBottomRef.current;
+    if (focusAfterSend) {
+      pendingScrollToBottomRef.current = false;
+    }
+    if ((steersCollapsed || syncJustFinished || focusAfterSend) && !userScrolledUpRef.current) {
+      scrollConversationToBottom();
+    }
+  }, [pendingSteers.length, queuedMessages.length, isSyncing, rounds.length, messages.length, scrollConversationToBottom]);
+
   const followOutput = useCallback(
     (_isAtBottom: boolean) => {
-      return isStreaming ? 'smooth' : 'auto';
+      if (userScrolledUpRef.current) return false;
+      return 'auto';
     },
-    [isStreaming],
+    [],
   );
 
   const computeItemKey = useCallback(
@@ -364,28 +2089,205 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
   );
 
   const itemContent = useCallback(
-    (_index: number, round: Round) => {
-      const isLastRound = _index === roundsLengthRef.current - 1;
+    (virtuosoIndex: number, round: Round) => {
+      const localIndex = virtuosoIndex - firstItemIndexRef.current;
+      const actualRoundIdx = totalEarlierRoundsRef.current + localIndex;
+      const isLastRound = actualRoundIdx === loadedFromRoundRef.current + roundsLengthRef.current - 1;
+      const isSearchHit = activeMatchedRoundIdx === actualRoundIdx;
+      const canBranch = !readOnlySubagent && !!agent;
+      const roundEvents = internalEventsByRound.get(actualRoundIdx) ?? [];
+      const segments = interleaveRoundItems(round.agentMessages, roundEvents);
+      let lastMessageSegmentIdx = -1;
+      for (let i = segments.length - 1; i >= 0; i--) {
+        if (segments[i].type === 'messages') {
+          lastMessageSegmentIdx = i;
+          break;
+        }
+      }
       return (
         <div className={styles.acpVirtuosoItem}>
-          <div className={styles.acpRound}>
+          <div
+            data-acp-round-index={actualRoundIdx}
+            className={`${styles.acpRound}${isSearchHit ? ` ${styles.acpRoundSearchMatch}` : ''}`}
+          >
             {round.userMessage && (
-              <UserMessage message={round.userMessage} onEdit={handleUserMessageEdit} />
-            )}
-            {round.agentMessages.length > 0 && (
-              <MessageBubble
-                sessionId={sessionId}
-                messages={round.agentMessages}
-                isStreaming={isLastRound && isStreaming}
+              <UserMessage
+                message={round.userMessage}
                 onNavigateFile={navigateFile}
+                cwd={workspaceCwd}
+                onEdit={readOnlySubagent ? undefined : handleUserMessageEdit}
+                onForkHere={
+                  canBranch && actualRoundIdx > 0
+                    ? () => void handleForkAtRound(round, actualRoundIdx)
+                    : undefined
+                }
+                onUnwindHere={
+                  canBranch
+                    ? (text) => void handleUnwindAtRound(round, actualRoundIdx, text)
+                    : undefined
+                }
               />
             )}
-            {isLastRound && isStreaming && <StreamingIndicator />}
+            {segments.map((seg, segIdx) =>
+              seg.type === 'event' ? (
+                <InternalEventBlock
+                  key={seg.key}
+                  event={seg.event}
+                  isZh={Boolean(isZh)}
+                  cwd={workspaceCwd}
+                  onNavigateFile={navigateFile}
+                  onLoadFullContent={handleLoadInternalEventFullContent}
+                />
+              ) : (
+                <MessageBubble
+                  key={seg.key}
+                  sessionId={sessionId}
+                  messages={seg.messages}
+                  isStreaming={isLastRound && isStreaming && segIdx === lastMessageSegmentIdx}
+                  onNavigateFile={navigateFile}
+                  onRetry={
+                    isLastRound &&
+                    segIdx === lastMessageSegmentIdx &&
+                    !readOnlySubagent &&
+                    round.userMessage
+                      ? () => handleRetryRound(round)
+                      : undefined
+                  }
+                />
+              ),
+            )}
           </div>
         </div>
       );
     },
-    [sessionId, isStreaming, handleUserMessageEdit, navigateFile],
+    [
+      activeMatchedRoundIdx,
+      readOnlySubagent,
+      agent,
+      internalEventsByRound,
+      isZh,
+      handleLoadInternalEventFullContent,
+      sessionId,
+      isStreaming,
+      handleUserMessageEdit,
+      handleForkAtRound,
+      handleUnwindAtRound,
+      handleRetryRound,
+      navigateFile,
+      workspaceCwd,
+    ],
+  );
+
+  const handleLoadEarlier = useCallback(() => {
+    if (hiddenRoundCount > 0) {
+      if (sessionId) {
+        const anchor = captureScrollAnchor(scrollerElRef.current);
+        if (anchor) {
+          pendingPrependAnchorRef.current = {
+            sessionId,
+            anchor,
+            prevEarlierRounds: totalEarlierRoundsRef.current,
+          };
+        }
+      }
+      setWindowAnchor((prev) => ({
+        ...prev,
+        hiddenCount: Math.max(0, prev.hiddenCount - LOAD_MORE_ROUNDS_STEP),
+      }));
+      return;
+    }
+    if (loadedFromRound > 0 && !loadingEarlierRounds) {
+      void loadRoundRange(Math.max(0, loadedFromRound - LOAD_MORE_ROUNDS_STEP));
+    }
+  }, [sessionId, hiddenRoundCount, loadedFromRound, loadingEarlierRounds, loadRoundRange]);
+
+  const handleStartReached = useCallback(() => {
+    if (totalEarlierRounds <= 0 || loadingEarlierRounds || isJumpingRef.current) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now < prependCooldownUntilRef.current) return;
+    const el = scrollerElRef.current;
+    // Only auto-load on scroll-up when the conversation actually overflows the
+    // viewport (avoids an unbounded cascade on short screens while initial
+    // background prefetch already fills the first screen).
+    if (!el || el.scrollHeight <= el.clientHeight + 40) return;
+    handleLoadEarlier();
+  }, [totalEarlierRounds, loadingEarlierRounds, handleLoadEarlier]);
+
+  const streamingStatusInfo = useMemo(() => {
+    if (!isStreaming || !hasRunningBackgroundWork || pendingSteers.length > 0) {
+      return { label: undefined, hint: undefined };
+    }
+    const lastMsg = messages[messages.length - 1];
+    const lastPart = lastMsg?.parts[lastMsg.parts.length - 1];
+    const hasActiveForegroundTool = pendingToolCalls.some(
+      (tc) =>
+        (tc.status === 'pending' || tc.status === 'in_progress') &&
+        !/^(?:run_command|invoke_subagent|schedule)$/i.test(tc.name ?? ''),
+    );
+    // When the parent agent has already outputted text (or has no foreground tool
+    // running) while subagents/async tasks run in the background, clarify that it
+    // is parked in reactive wait rather than busy-waiting.
+    if (hasActiveForegroundTool || lastPart?.type === 'thought') {
+      return { label: undefined, hint: undefined };
+    }
+    let label: string;
+    if (runningSubagentCount > 0 && runningBackgroundTaskCount > 0) {
+      label = isZh
+        ? `等待子代理 (${runningSubagentCount}) 与后台任务 (${runningBackgroundTaskCount}) 完成`
+        : `Waiting for ${runningSubagentCount} subagent(s) and ${runningBackgroundTaskCount} background task(s)`;
+    } else if (runningSubagentCount > 0) {
+      label = isZh
+        ? `等待子代理完成 (${runningSubagentCount})`
+        : `Waiting for ${runningSubagentCount} subagent(s)`;
+    } else {
+      label = isZh
+        ? `等待后台任务完成 (${runningBackgroundTaskCount})`
+        : `Waiting for ${runningBackgroundTaskCount} background task(s)`;
+    }
+    const hint = isZh
+      ? '· 按 Ctrl+Enter 可直接插话唤醒（不打断后台）'
+      : '· Press Ctrl+Enter to wake agent without interrupting background work';
+    return { label, hint };
+  }, [
+    isStreaming,
+    hasRunningBackgroundWork,
+    pendingSteers.length,
+    messages,
+    pendingToolCalls,
+    runningSubagentCount,
+    runningBackgroundTaskCount,
+    isZh,
+  ]);
+
+  const virtuosoContext = useMemo<ChatVirtuosoContext>(
+    () => ({
+      hiddenRoundCount: totalEarlierRounds,
+      loadingEarlierRounds,
+      isZh: Boolean(isZh),
+      isStreaming,
+      isLoadingHistory,
+      streamingLabel: streamingStatusInfo.label,
+      streamingHint: streamingStatusInfo.hint,
+      activeRules,
+      webPromptAppend,
+      cwd: workspaceCwd,
+      onNavigateFile: navigateFile,
+      onLoadEarlier: handleLoadEarlier,
+    }),
+    [
+      totalEarlierRounds,
+      loadingEarlierRounds,
+      isZh,
+      isStreaming,
+      isLoadingHistory,
+      streamingStatusInfo.label,
+      streamingStatusInfo.hint,
+      activeRules,
+      webPromptAppend,
+      workspaceCwd,
+      navigateFile,
+      handleLoadEarlier,
+    ],
   );
 
   if (!sessionId) {
@@ -399,37 +2301,257 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
   }
 
   return (
-    <div className={styles.acpChatView}>
-      {showHeader && (
-        <div className={styles.acpChatHeader}>
-          <span className={styles.acpChatHeaderTitle}>{sessionTitle || t('chat.title')}</span>
-        </div>
-      )}
-      <div className={styles.acpMessageListWrapper}>
-        <Virtuoso
-          key={sessionId} // reset virtuoso state when sessionId changes
-          ref={virtuosoRef}
-          scrollerRef={(el) => { scrollerElRef.current = el as HTMLElement | null; }}
-          className={styles.acpMessageList}
-          data={rounds}
-          computeItemKey={computeItemKey}
-          itemContent={itemContent}
-          followOutput={followOutput}
-          atBottomStateChange={handleAtBottomStateChange}
-          initialTopMostItemIndex={{ index: 'LAST', align: 'end' }}
-        />
-        {!isAtBottom && (
-          <button
-            className={styles.acpScrollToBottom}
-            onClick={handleScrollToBottom}
-            aria-label={t('chat.scrollToBottom')}
-            type="button"
-          >
-            <span className={styles.acpScrollToBottomArrow} />
-          </button>
+    <FileNavigationProvider onNavigateFile={navigateFile} cwd={workspaceCwd}>
+      <div ref={chatViewRef} className={styles.acpChatView}>
+        {showHeader && (
+          <div className={styles.acpChatHeader}>
+            <span className={styles.acpChatHeaderTitle}>{sessionTitle || t('chat.title')}</span>
+          </div>
         )}
-      </div>
-      <div className={styles.acpChatBottom}>
+        {searchOpen && (
+          <div className={styles.acpChatSearchBar} role="search">
+            <SearchOutlined className={styles.acpChatSearchIcon} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className={styles.acpChatSearchInput}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={isZh ? '在当前对话内搜索…' : 'Search in conversation…'}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setSearchOpen(false);
+                  setSearchQuery('');
+                } else if (e.key === 'Enter' && matchedRoundIndices.length > 0) {
+                  e.preventDefault();
+                  setSearchMatchCursor((c) =>
+                    e.shiftKey
+                      ? (c - 1 + matchedRoundIndices.length) % matchedRoundIndices.length
+                      : (c + 1) % matchedRoundIndices.length,
+                  );
+                }
+              }}
+            />
+            {searchQuery.trim() && (
+              <span className={styles.acpChatSearchCount}>
+                {matchedRoundIndices.length > 0
+                  ? `${Math.min(searchMatchCursor + 1, matchedRoundIndices.length)} / ${matchedRoundIndices.length}`
+                  : '0 / 0'}
+              </span>
+            )}
+            <button
+              type="button"
+              className={styles.acpChatSearchBtn}
+              disabled={matchedRoundIndices.length === 0}
+              onClick={() =>
+                setSearchMatchCursor(
+                  (c) => (c - 1 + matchedRoundIndices.length) % matchedRoundIndices.length,
+                )
+              }
+              title={isZh ? '上一条匹配' : 'Previous match'}
+            >
+              <UpOutlined />
+            </button>
+            <button
+              type="button"
+              className={styles.acpChatSearchBtn}
+              disabled={matchedRoundIndices.length === 0}
+              onClick={() =>
+                setSearchMatchCursor((c) => (c + 1) % matchedRoundIndices.length)
+              }
+              title={isZh ? '下一条匹配' : 'Next match'}
+            >
+              <DownOutlined />
+            </button>
+            <button
+              type="button"
+              className={styles.acpChatSearchBtn}
+              onClick={() => {
+                setSearchOpen(false);
+                setSearchQuery('');
+              }}
+              title={isZh ? '关闭搜索' : 'Close search'}
+            >
+              <CloseOutlined />
+            </button>
+          </div>
+        )}
+        <div
+          ref={listWrapperRef}
+          className={styles.acpMessageListWrapper}
+          onMouseUp={handleListMouseUp}
+          onMouseDown={() => {
+            if (quoteSelection) setQuoteSelection(null);
+          }}
+        >
+          {isLoadingHistory ? (
+            <div className={styles.acpChatLoading}>
+              <LoadingOutlined spin />
+              <span>{isZh ? '正在加载会话历史…' : 'Loading session history…'}</span>
+            </div>
+          ) : (
+            <Virtuoso
+              key={sessionId} // reset virtuoso state when sessionId changes
+              ref={virtuosoRef}
+              scrollerRef={handleScrollerRef}
+              className={styles.acpMessageList}
+              firstItemIndex={firstItemIndex}
+              data={visibleRounds}
+              increaseViewportBy={VIRTUOSO_OVERSCAN}
+              computeItemKey={computeItemKey}
+              itemContent={itemContent}
+              context={virtuosoContext}
+              components={CHAT_VIRTUOSO_COMPONENTS}
+              followOutput={followOutput}
+              atBottomStateChange={handleAtBottomStateChange}
+              startReached={totalEarlierRounds > 0 ? handleStartReached : undefined}
+              rangeChanged={(range) => {
+                const localStart = range.startIndex - firstItemIndex;
+                if (!isJumpingRef.current) {
+                  const topRound = findTopVisibleRoundIndex(scrollerElRef.current);
+                  const maxIdx = Math.max(0, loadedFromRound + rounds.length - 1);
+                  const fallbackStart = Math.max(
+                    0,
+                    Math.min(maxIdx, totalEarlierRounds + Math.max(0, localStart)),
+                  );
+                  const nextActive = topRound ?? fallbackStart;
+                  setActiveTurnIdx((prev) => (prev === nextActive ? prev : nextActive));
+                }
+
+                // Proactive lookahead prefetch while scrolling up: trigger before
+                // hitting the very top so cached/prefetched rounds prepend seamlessly.
+                if (
+                  userScrolledUpRef.current &&
+                  !isJumpingRef.current &&
+                  totalEarlierRounds > 0 &&
+                  !loadingEarlierRounds &&
+                  localStart <= SCROLL_PREFETCH_LOOKAHEAD_ROUNDS
+                ) {
+                  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                  const el = scrollerElRef.current;
+                  if (
+                    now >= prependCooldownUntilRef.current &&
+                    el &&
+                    el.scrollHeight > el.clientHeight + 40
+                  ) {
+                    handleLoadEarlier();
+                  }
+                }
+              }}
+              initialTopMostItemIndex={
+                visibleRounds.length > 0
+                  ? { index: visibleRounds.length - 1, align: 'end' }
+                  : undefined
+              }
+            />
+          )}
+          {!isLoadingHistory && turnNavEntries.length >= 2 && (
+            <TurnNavigator
+              entries={turnNavEntries}
+              activeIndex={activeTurnIdx}
+              onJump={jumpToMatchedRound}
+            />
+          )}
+          {quoteSelection && (
+            <button
+              type="button"
+              className={styles.acpQuoteFloatingBtn}
+              style={{ top: quoteSelection.top, left: quoteSelection.left }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                handleApplyQuote();
+              }}
+            >
+              <MessageOutlined />
+              <span>{isZh ? '引用回复' : 'Quote'}</span>
+            </button>
+          )}
+          {!isLoadingHistory && !isAtBottom && (
+            <button
+              className={styles.acpScrollToBottom}
+              onClick={handleScrollToBottom}
+              aria-label={t('chat.scrollToBottom')}
+              type="button"
+            >
+              <span className={styles.acpScrollToBottomArrow} />
+            </button>
+          )}
+        </div>
+        <div className={styles.acpChatBottom}>
+        {showRuntimeBars && !isLoadingHistory && activeCommands.length > 0 && (
+          <div className={styles.acpAsyncTasksBar}>
+            <button
+              type="button"
+              className={styles.acpAsyncTasksHeader}
+              onClick={() => setTasksExpanded((v) => !v)}
+              aria-expanded={tasksExpanded}
+            >
+              <span
+                className={`${styles.acpAsyncTasksChevron}${tasksExpanded ? ` ${styles.acpAsyncTasksChevronOpen}` : ''}`}
+              >
+                <RightOutlined />
+              </span>
+              <span className={styles.acpAsyncTasksIcon}>
+                {runningCommandCount > 0 ? <SyncOutlined spin /> : <CodeOutlined />}
+              </span>
+              <span className={styles.acpAsyncTasksTitle}>
+                {runningCommandCount > 0
+                  ? (isZh ? `正在执行异步命令 (${runningCommandCount})` : `Running commands (${runningCommandCount})`)
+                  : (isZh ? `最近后台任务 (${activeCommands.length})` : `Recent background tasks (${activeCommands.length})`)}
+              </span>
+            </button>
+            {tasksExpanded && (
+              <div className={styles.acpAsyncTasksBody}>
+                {activeCommands.map((cmd) => (
+                  <div key={cmd.id} className={styles.acpAsyncTaskItem}>
+                    <div className={styles.acpAsyncTaskRow}>
+                      <span
+                        className={`${styles.acpAsyncTaskDot}${
+                          cmd.status === 'running' ? ` ${styles.acpAsyncTaskDotRunning}` : ''
+                        }`}
+                      />
+                      <span className={styles.acpAsyncTaskLabel} title={cmd.label}>
+                        {cmd.label}
+                      </span>
+                      {cmd.status === 'running' && sessionInspector?.killTask && (
+                        <button
+                          type="button"
+                          className={styles.acpAsyncTaskKillBtn}
+                          disabled={killingTaskIds.has(cmd.id)}
+                          onClick={() => void handleKillInlineTask(cmd)}
+                        >
+                          <StopOutlined />
+                          <span>
+                            {killingTaskIds.has(cmd.id)
+                              ? isZh ? '终止中…' : 'Killing…'
+                              : confirmKillTaskId === cmd.id
+                                ? isZh ? '确认终止?' : 'Confirm?'
+                                : 'Kill'}
+                          </span>
+                        </button>
+                      )}
+                      {cmd.logPath && navigateFile && (
+                        <button
+                          type="button"
+                          className={styles.acpAsyncTaskLogBtn}
+                          onClick={() => navigateFile(cmd.logPath!)}
+                          title={cmd.logPath}
+                        >
+                          <FileTextOutlined />
+                          <span>{isZh ? '日志' : 'Log'}</span>
+                        </button>
+                      )}
+                    </div>
+                    {cmd.tail && cmd.status === 'running' && (
+                      <pre className={styles.acpAsyncTaskTail}>{cmd.tail}</pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {usesReceipts && unconfirmedSubmissions.length > 0 && (
           <div className={styles.acpChatQueue} aria-label={t('chat.submissions')}>
             {unconfirmedSubmissions.map(({ id, content, state }) => (
@@ -456,51 +2578,226 @@ export function ChatView({ sessionId, onNavigateFile, showHeader = true }: ChatV
         )}
         {(foregroundState === 'unknown' || foregroundState === 'unconfirmed') && <div role="status">{t('chat.activityUnconfirmed')}</div>}
         {foregroundError && <div role="alert">{foregroundError}</div>}
-        {plan.some((e) => e.status !== 'completed') && (
+        {showRuntimeBars && !isLoadingHistory && plan.length > 0 && (
           <PlanView entries={plan} isStreaming={isStreaming} />
         )}
-        {queuedMessages.length > 0 && (
-          <div className={styles.acpChatQueue} aria-label={t('chat.queueAriaLabel')}>
-            {queuedMessages.map((q) => (
-              <div key={q.id} className={styles.acpChatQueueItem}>
-                <span className={styles.acpChatQueueText}>
-                  {extractQueuedPreview(q.content, { image: t('chat.queueImage'), file: t('chat.queueFile') })}
-                </span>
+        {readOnlySubagent ? (
+          <div className={styles.acpReadOnlyBanner} role="status">
+            <div className={styles.acpChatFooterLeft}>
+              <span>
+                {isZh
+                  ? '正在查看子代理对话记录（只读）'
+                  : 'Viewing subagent transcript (read-only)'}
+              </span>
+              {workspaceCwd && (
                 <button
                   type="button"
-                  className={styles.acpChatQueueRemove}
-                  aria-label={t('chat.dequeueMessageAriaLabel')}
-                  title={t('chat.dequeueMessage')}
-                  onClick={() => sessionId && dequeuePrompt(sessionId, q.id)}
+                  className={styles.acpChatFooterCwd}
+                  onClick={() => void handleCopyCwd()}
+                  title={isZh ? `工作目录：${workspaceCwd}（点击复制）` : `CWD: ${workspaceCwd} (click to copy)`}
+                  aria-label={isZh ? `复制工作目录 ${workspaceCwd}` : `Copy CWD ${workspaceCwd}`}
                 >
-                  <CloseOutlined />
+                  <FolderOutlined className={styles.acpChatFooterCwdIcon} />
+                  <span className={styles.acpChatFooterCwdText}>{workspaceCwd}</span>
                 </button>
-              </div>
-            ))}
+              )}
+            </div>
+            <UsageBar sessionId={sessionId} readOnly={readOnlySubagent} />
           </div>
-        )}
-        {pendingPermissions.length > 0 ? (
-          <PermissionPrompt sessionId={sessionId} />
         ) : (
-          <ChatComposer
-            value={composerValue}
-            onChange={setComposerValue}
-            onSend={handleComposerSend}
-            onCancel={handleComposerCancel}
-            isStreaming={isStreaming || usesReceipts && submissions.some(({ state }) => state.status === 'pending')}
-            allowSendWhileStreaming={usesReceipts}
-            disabled={!sessionId || agent?.status === 'disconnected'}
-            promptCapabilities={promptCapabilities}
-            availableCommands={availableCommands}
-            history={composerHistory}
-            onSent={pushHistory}
-          />
+          <>
+            {pendingSteers.length > 0 && (
+              <div
+                className={`${styles.acpChatQueue} ${styles.acpChatQueueSteerGroup}`}
+                aria-label={isZh ? '已插话待吸收消息' : 'Pending steer messages'}
+              >
+                <div className={styles.acpChatQueueHeader}>
+                  <span className={styles.acpChatQueueSteerDot} aria-hidden="true" />
+                  <span className={styles.acpChatQueueTitle}>
+                    {isZh
+                      ? `已插话 (${pendingSteers.length})`
+                      : `Steering (${pendingSteers.length})`}
+                  </span>
+                  <span className={styles.acpChatQueueHint}>
+                    {hasRunningBackgroundWork
+                      ? isZh
+                        ? '已发给 ACP 唤醒模型，等待首字响应（普通插话不会打断后台子代理/任务）'
+                        : 'Sent to ACP to wake model · waiting for first token (keeps background work alive)'
+                      : isZh
+                        ? '已发送给 ACP，将在模型下一步读取'
+                        : 'Sent to ACP · waiting for next model step'}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.acpChatQueueInterruptBtn}
+                    disabled={interruptingSteer}
+                    onClick={() => void handleInterruptSteers()}
+                    title={
+                      hasRunningBackgroundWork
+                        ? isZh
+                          ? '注意：强行打断会同时终止当前运行中的子代理和后台任务；通常只需等待几秒普通插话即可自动唤醒'
+                          : 'Warning: Force-interrupting stops all running subagents and background tasks; normally waiting a few seconds wakes the model safely'
+                        : isZh
+                          ? '强行打断当前轮次并立刻发送插话消息'
+                          : 'Force-interrupt current turn and send steer immediately'
+                    }
+                  >
+                    <ThunderboltOutlined />
+                    <span>
+                      {interruptingSteer
+                        ? isZh ? '发送中…' : 'Sending…'
+                        : confirmInterruptSteer
+                          ? isZh ? '确认强行打断？（将终止后台）' : 'Confirm? (stops background)'
+                          : isZh ? '立即发送' : 'Send now'}
+                    </span>
+                  </button>
+                </div>
+                {pendingSteers.map((st) => (
+                  <div
+                    key={st.id}
+                    className={`${styles.acpChatQueueItem} ${styles.acpChatQueueItemSteer}`}
+                    role="status"
+                  >
+                    <ThunderboltOutlined className={styles.acpChatQueueSteerIcon} />
+                    <span className={styles.acpChatQueueText}>
+                      {extractQueuedPreview(st.content, { image: t('chat.queueImage'), file: t('chat.queueFile') })}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {queuedMessages.length > 0 && (
+              <div className={styles.acpChatQueue} aria-label={t('chat.queueAriaLabel')}>
+                <div className={styles.acpChatQueueHeader}>
+                  <span className={styles.acpChatQueueTitle}>
+                    {isZh
+                      ? `待发送队列 (${queuedMessages.length})`
+                      : `Queued (${queuedMessages.length})`}
+                  </span>
+                  {queuePaused && (
+                    <span className={styles.acpChatQueuePausedTag}>
+                      {isZh ? '已暂停' : 'Paused'}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.acpChatQueueModeBtn}
+                    onClick={() =>
+                      setQueueFlushMode(queueFlushMode === 'all' ? 'one-by-one' : 'all')
+                    }
+                    title={
+                      isZh
+                        ? '切换队列发送方式：合并发送 / 逐条发送'
+                        : 'Switch queue flush mode: send all together / one by one'
+                    }
+                  >
+                    {queueFlushMode === 'all'
+                      ? isZh ? '合并发送' : 'Send all'
+                      : isZh ? '逐条发送' : 'One by one'}
+                  </button>
+                  <span className={styles.acpChatQueueHint}>
+                    {isZh ? 'Ctrl+Enter 全部转为插话' : 'Ctrl+Enter to steer all'}
+                  </span>
+                  {queuePaused && !isStreaming ? (
+                    <button
+                      type="button"
+                      className={styles.acpChatQueueSteerAll}
+                      onClick={resumeQueue}
+                      title={isZh ? '继续发送队列中的消息' : 'Resume sending queued messages'}
+                    >
+                      <ThunderboltOutlined />
+                      <span>{isZh ? '继续发送' : 'Resume'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={styles.acpChatQueueSteerAll}
+                      onClick={handleSteerQueueBar}
+                      title={t('composer.steer')}
+                    >
+                      <ThunderboltOutlined />
+                      <span>{isZh ? '转为插话' : 'Steer all'}</span>
+                    </button>
+                  )}
+                </div>
+                {queuedMessages.map((q, idx) => (
+                  <div key={q.id} className={styles.acpChatQueueItem}>
+                    {queuedMessages.length > 1 && (
+                      <span className={styles.acpChatQueueIdx}>#{idx + 1}</span>
+                    )}
+                    <span className={styles.acpChatQueueText}>
+                      {extractQueuedPreview(q.content, { image: t('chat.queueImage'), file: t('chat.queueFile') })}
+                    </span>
+                    <button
+                      type="button"
+                      className={styles.acpChatQueueEdit}
+                      aria-label={t('chat.editQueuedMessageAriaLabel')}
+                      title={
+                        isZh
+                          ? '撤回此条及之后全部队列到输入框编辑'
+                          : 'Withdraw this and subsequent queued messages to editor'
+                      }
+                      onClick={() => handleRecallQueuedFrom(q.id)}
+                    >
+                      <EditOutlined />
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.acpChatQueueRemove}
+                      aria-label={t('chat.dequeueMessageAriaLabel')}
+                      title={t('chat.dequeueMessage')}
+                      onClick={() => sessionId && dequeuePrompt(sessionId, q.id)}
+                    >
+                      <CloseOutlined />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {pendingPermissions.length > 0 && (
+              <PermissionPrompt sessionId={sessionId} />
+            )}
+            <ElicitationPrompt sessionId={sessionId} />
+            <ChatComposer
+              sessionId={sessionId}
+              value={composerValue}
+              onChange={setComposerValue}
+              onSend={handleComposerSend}
+              onSteer={handleComposerSteer}
+              steerTriggerRef={composerSteerRef}
+              queuedCount={queuedMessages.length}
+              onCancel={handleComposerCancel}
+              isStreaming={isStreaming || usesReceipts && submissions.some(({ state }) => state.status === 'pending')}
+              allowSendWhileStreaming={true}
+              disabled={!sessionId || agent?.status === 'disconnected'}
+              promptCapabilities={promptCapabilities}
+              availableCommands={mergedCommands}
+              history={composerHistory}
+              onSent={pushHistory}
+              workspaceCwd={workspaceCwd}
+              toolbarLeft={
+                <>
+                  <SessionConfigPanel sessionId={sessionId} />
+                  {workspaceCwd && (
+                    <button
+                      type="button"
+                      className={styles.acpChatFooterCwd}
+                      onClick={() => void handleCopyCwd()}
+                      title={isZh ? `工作目录：${workspaceCwd}（点击复制）` : `CWD: ${workspaceCwd} (click to copy)`}
+                      aria-label={isZh ? `复制工作目录 ${workspaceCwd}` : `Copy CWD ${workspaceCwd}`}
+                    >
+                      <FolderOutlined className={styles.acpChatFooterCwdIcon} />
+                      <span className={styles.acpChatFooterCwdText}>{workspaceCwd}</span>
+                    </button>
+                  )}
+                </>
+              }
+              toolbarRight={<UsageBar sessionId={sessionId} readOnly={readOnlySubagent} />}
+            />
+          </>
         )}
-        <div className={styles.acpChatFooter}>
-          <SessionConfigPanel sessionId={sessionId} />
-          <UsageBar sessionId={sessionId} />
-        </div>
       </div>
     </div>
+    </FileNavigationProvider>
   );
 }

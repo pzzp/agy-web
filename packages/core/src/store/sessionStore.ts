@@ -1,13 +1,20 @@
 import { createStore } from 'zustand/vanilla';
-import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage, ForegroundState, PromptSubmission, SubmissionState } from '../types';
+import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage, PendingSteerMessage, ForegroundState, PromptSubmission, SubmissionState, SessionSnapshotData } from '../types';
 import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent,
-  ForegroundActivity, Subagent, SessionEvent } from '../types';
+  ForegroundActivity, Subagent, SessionEvent, SessionSyncCursor, TurnIndexEntry } from '../types';
 import { generateId } from '../utils/id';
 import { mergeMetadata } from '../protocol/metadata';
 
 export interface SessionData {
   messages: Message[];
   isStreaming: boolean;
+  isLoadingHistory: boolean;
+  isSyncing: boolean;
+  syncCursor: SessionSyncCursor | null;
+  /** Lightweight full-session turn index supplied by tail-first bridge loads. */
+  turnIndex: TurnIndexEntry[];
+  /** First global round index currently present in `messages` (0 when full history loaded). */
+  loadedFromRound: number;
   foregroundState: ForegroundState;
   foregroundError: string | null;
   foreground: ForegroundActivity;
@@ -22,6 +29,8 @@ export interface SessionData {
   configOptions: SessionConfigOption[];
   availableCommands: AvailableCommand[];
   queuedMessages: QueuedMessage[];
+  pendingSteers: PendingSteerMessage[];
+  queuePaused: boolean;
   terminals: Map<string, AgentTerminalState>;
 }
 
@@ -31,6 +40,7 @@ export interface SessionStoreState {
   ensureSession: (id: SessionId) => void;
   removeSession: (id: SessionId) => void;
   resetSession: (id: SessionId) => void;
+  resetSessionForReload: (id: SessionId, options?: { isLoadingHistory?: boolean }) => void;
 
   addMessage: (sessionId: SessionId, msg: Message) => void;
   updateMessage: (sessionId: SessionId, id: string, update: Partial<Message>) => void;
@@ -39,6 +49,19 @@ export interface SessionStoreState {
   replaceContent: (sessionId: SessionId, messageId: string, role: Message['role'], content: ContentBlock[] | null | undefined) => void;
   replaceThought: (sessionId: SessionId, messageId: string, content: ContentBlock[] | null | undefined) => void;
   setIsStreaming: (sessionId: SessionId, v: boolean) => void;
+  setIsLoadingHistory: (sessionId: SessionId, v: boolean) => void;
+  setIsSyncing: (sessionId: SessionId, v: boolean) => void;
+  setSyncCursor: (sessionId: SessionId, cursor: SessionSyncCursor | null) => void;
+  setWindowedHistoryMeta: (
+    sessionId: SessionId,
+    meta: { turnIndex: TurnIndexEntry[]; loadedFromRound: number },
+  ) => void;
+  prependHistoricalMessages: (
+    sessionId: SessionId,
+    messages: Message[],
+    newLoadedFromRound: number,
+  ) => void;
+  hydrateSessionSnapshot: (sessionId: SessionId, snapshot: SessionSnapshotData) => boolean;
   setForegroundState: (sessionId: SessionId, state: ForegroundState, error?: string | null) => void;
   setForegroundActivity: (sessionId: SessionId, activity: ForegroundActivity) => void;
   updateSubagent: (sessionId: SessionId, subagent: Subagent) => void;
@@ -62,6 +85,14 @@ export interface SessionStoreState {
    * (it pins the SDK `RequestResponder` and leaves a stale dialog in the UI).
    */
   rejectAllPermissions: (sessionId: SessionId) => void;
+  /**
+   * Locally dismiss matching pending permission(s) for a session WITHOUT
+   * invoking `reject()` / sending `{ outcome: 'cancelled' }` over the wire.
+   * Used when another tab/client already resolved the permission (notified via
+   * `_acp/permission_resolved`). When `toolCallId` is omitted, clears all
+   * pending permissions for `sessionId`.
+   */
+  dismissPendingPermissionsLocally: (sessionId: SessionId, toolCallId?: string) => void;
   setPlan: (sessionId: SessionId, entries: PlanEntry[]) => void;
   upsertPlan: (sessionId: SessionId, planId: string, entries: PlanEntry[], markdown?: string, path?: string | null) => void;
   removePlan: (sessionId: SessionId, planId: string) => void;
@@ -72,8 +103,17 @@ export interface SessionStoreState {
   setToolCallExpanded: (sessionId: SessionId, toolCallId: string, expanded: boolean) => void;
   enqueueMessage: (sessionId: SessionId, msg: QueuedMessage) => void;
   dequeueMessage: (sessionId: SessionId, queuedId: string) => void;
+  /** Remove and return the target queued message and every message after it (FIFO order). */
+  dequeueMessagesFrom: (sessionId: SessionId, queuedId: string) => QueuedMessage[];
   /** Remove and return the head of the queue (FIFO). Returns undefined when empty. */
   shiftQueuedMessage: (sessionId: SessionId) => QueuedMessage | undefined;
+  /** Remove and return all queued messages (FIFO). Returns an empty array when none. */
+  drainQueuedMessages: (sessionId: SessionId) => QueuedMessage[];
+  setQueuePaused: (sessionId: SessionId, paused: boolean) => void;
+  addPendingSteer: (sessionId: SessionId, msg: PendingSteerMessage) => void;
+  removePendingSteer: (sessionId: SessionId, steerId: string) => void;
+  /** Commit all pending steer messages into `messages` (as user bubbles) and clear `pendingSteers`. */
+  commitPendingSteers: (sessionId: SessionId) => PendingSteerMessage[];
   updateTerminal: (sessionId: SessionId, update: AgentTerminalState) => void;
   appendTerminalOutput: (sessionId: SessionId, terminalId: string, data: string) => void;
 }
@@ -82,6 +122,11 @@ function createSessionData(): SessionData {
   return {
     messages: [],
     isStreaming: false,
+    isLoadingHistory: false,
+    isSyncing: false,
+    syncCursor: null,
+    turnIndex: [],
+    loadedFromRound: 0,
     foregroundState: 'idle',
     foregroundError: null,
     foreground: { state: 'idle' },
@@ -95,6 +140,8 @@ function createSessionData(): SessionData {
     configOptions: [],
     availableCommands: [],
     queuedMessages: [],
+    pendingSteers: [],
+    queuePaused: false,
     terminals: new Map(),
   };
 }
@@ -261,6 +308,28 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const next = new Map(s.sessions);
       next.set(id, createSessionData());
+      return { sessions: next };
+    });
+  },
+
+  resetSessionForReload: (id, options) => {
+    // Clear local pendingPermissions WITHOUT calling `rejectPendingPermissions`
+    // so reloading a session never sends `{ outcome: 'cancelled' }` over the
+    // wire for an active permission prompt (the bridge will re-flush live
+    // pending permissions or another tab may answer it). Preserve user-queued
+    // follow-up messages so reload/reconnect never wipes unsent prompts.
+    set((s) => {
+      const existing = s.sessions.get(id);
+      const next = new Map(s.sessions);
+      const fresh = createSessionData();
+      if (existing && existing.queuedMessages.length > 0) {
+        fresh.queuedMessages = [...existing.queuedMessages];
+        fresh.queuePaused = existing.queuePaused;
+      }
+      if (options?.isLoadingHistory) {
+        fresh.isLoadingHistory = true;
+      }
+      next.set(id, fresh);
       return { sessions: next };
     });
   },
@@ -698,6 +767,21 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     });
   },
 
+  dismissPendingPermissionsLocally: (sessionId, toolCallId) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data || data.pendingPermissions.length === 0) return s;
+      const remaining = toolCallId
+        ? data.pendingPermissions.filter(
+            (r) => r.toolCall?.toolCallId !== toolCallId && r.subject?.toolCallId !== toolCallId,
+          )
+        : [];
+      if (remaining.length === data.pendingPermissions.length) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, pendingPermissions: remaining });
+      return { sessions: next };
+    }),
+
   setPlan: (sessionId, entries) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
@@ -755,6 +839,155 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       next.set(sessionId, { ...data, messages, plan: remainingPlans.at(-1) ?? [] });
       return { sessions: next };
     }),
+
+  setIsLoadingHistory: (sessionId, v) =>
+    set((s) => {
+      if (!v && !s.sessions.has(sessionId)) return s;
+      const data = s.sessions.get(sessionId) ?? createSessionData();
+      if (data.isLoadingHistory === v && s.sessions.has(sessionId)) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, isLoadingHistory: v });
+      return { sessions: next };
+    }),
+
+  setIsSyncing: (sessionId, v) =>
+    set((s) => {
+      if (!v && !s.sessions.has(sessionId)) return s;
+      const data = s.sessions.get(sessionId) ?? createSessionData();
+      if (data.isSyncing === v && s.sessions.has(sessionId)) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, isSyncing: v });
+      return { sessions: next };
+    }),
+
+  setSyncCursor: (sessionId, cursor) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      // Within the same (epoch, generation), syncCursor.seq is strictly monotonic:
+      // never allow a settled sync/load reply to roll back live updates already applied.
+      let effectiveCursor = cursor;
+      if (
+        data.syncCursor &&
+        cursor &&
+        data.syncCursor.epoch === cursor.epoch &&
+        data.syncCursor.generation === cursor.generation &&
+        cursor.seq < data.syncCursor.seq
+      ) {
+        effectiveCursor = { ...cursor, seq: data.syncCursor.seq };
+      }
+      if (
+        data.syncCursor === effectiveCursor ||
+        (data.syncCursor &&
+          effectiveCursor &&
+          data.syncCursor.epoch === effectiveCursor.epoch &&
+          data.syncCursor.generation === effectiveCursor.generation &&
+          data.syncCursor.seq === effectiveCursor.seq &&
+          data.syncCursor.clientId === effectiveCursor.clientId)
+      ) {
+        return s;
+      }
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, syncCursor: effectiveCursor });
+      return { sessions: next };
+    }),
+
+  setWindowedHistoryMeta: (sessionId, meta) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const loadedFromRound = Math.max(0, Math.floor(meta.loadedFromRound));
+      const next = new Map(s.sessions);
+      next.set(sessionId, {
+        ...data,
+        turnIndex: meta.turnIndex,
+        loadedFromRound,
+      });
+      return { sessions: next };
+    }),
+
+  prependHistoricalMessages: (sessionId, messages, newLoadedFromRound) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const targetFrom = Math.max(0, Math.floor(newLoadedFromRound));
+      if (targetFrom >= data.loadedFromRound) return s;
+
+      const existingIds = new Set(data.messages.map((m) => m.id));
+      const uniqueNew = messages.filter((m) => !existingIds.has(m.id));
+      let pendingToolCalls = data.pendingToolCalls;
+      for (const msg of uniqueNew) {
+        for (const part of msg.parts) {
+          if (part.type === 'tool_calls') {
+            for (const tc of part.toolCalls) {
+              if (!pendingToolCalls.has(tc.toolCallId)) {
+                if (pendingToolCalls === data.pendingToolCalls) {
+                  pendingToolCalls = new Map(data.pendingToolCalls);
+                }
+                pendingToolCalls.set(tc.toolCallId, tc);
+              }
+            }
+          }
+        }
+      }
+
+      const next = new Map(s.sessions);
+      next.set(sessionId, {
+        ...data,
+        messages: uniqueNew.length > 0 ? [...uniqueNew, ...data.messages] : data.messages,
+        pendingToolCalls,
+        loadedFromRound: targetFrom,
+      });
+      return { sessions: next };
+    }),
+
+  hydrateSessionSnapshot: (sessionId, snapshot) => {
+    let hydrated = false;
+    set((s) => {
+      const existing = s.sessions.get(sessionId);
+      // Never overwrite a session that already has live/loaded messages or is actively loading.
+      if (existing && (existing.messages.length > 0 || existing.isLoadingHistory || existing.isSyncing)) {
+        return s;
+      }
+      const base = existing ?? createSessionData();
+      const pendingToolCalls = new Map<string, ToolCallState>();
+      if (Array.isArray(snapshot.pendingToolCalls)) {
+        for (const [id, tc] of snapshot.pendingToolCalls) {
+          if (id && tc) pendingToolCalls.set(id, tc);
+        }
+      } else {
+        for (const msg of snapshot.messages) {
+          for (const part of msg.parts) {
+            if (part.type === 'tool_calls') {
+              for (const tc of part.toolCalls) {
+                pendingToolCalls.set(tc.toolCallId, tc);
+              }
+            }
+          }
+        }
+      }
+      const next = new Map(s.sessions);
+      next.set(sessionId, {
+        ...base,
+        messages: snapshot.messages,
+        pendingToolCalls,
+        plan: snapshot.plan ?? base.plan,
+        usage: snapshot.usage !== undefined ? snapshot.usage : base.usage,
+        configOptions:
+          snapshot.configOptions && snapshot.configOptions.length > 0
+            ? snapshot.configOptions
+            : base.configOptions,
+        availableCommands:
+          snapshot.availableCommands && snapshot.availableCommands.length > 0
+            ? snapshot.availableCommands
+            : base.availableCommands,
+        syncCursor: snapshot.syncCursor,
+      });
+      hydrated = true;
+      return { sessions: next };
+    });
+    return hydrated;
+  },
 
   setUsage: (sessionId, usage) =>
     set((s) => {
@@ -849,13 +1082,38 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
+      const remaining = data.queuedMessages.filter((m) => m.id !== queuedId);
       const next = new Map(s.sessions);
       next.set(sessionId, {
         ...data,
-        queuedMessages: data.queuedMessages.filter((m) => m.id !== queuedId),
+        queuedMessages: remaining,
+        queuePaused: remaining.length === 0 ? false : data.queuePaused,
       });
       return { sessions: next };
     }),
+
+  dequeueMessagesFrom: (sessionId, queuedId): QueuedMessage[] => {
+    const data: SessionData | undefined = sessionStore.getState().sessions.get(sessionId);
+    if (!data || data.queuedMessages.length === 0) return [];
+    const idx = data.queuedMessages.findIndex((m) => m.id === queuedId);
+    if (idx < 0) return [];
+    const removed = data.queuedMessages.slice(idx);
+    set((s) => {
+      const current = s.sessions.get(sessionId);
+      if (!current) return s;
+      const curIdx = current.queuedMessages.findIndex((m) => m.id === queuedId);
+      if (curIdx < 0) return s;
+      const nextRemaining = current.queuedMessages.slice(0, curIdx);
+      const next = new Map(s.sessions);
+      next.set(sessionId, {
+        ...current,
+        queuedMessages: nextRemaining,
+        queuePaused: nextRemaining.length === 0 ? false : current.queuePaused,
+      });
+      return { sessions: next };
+    });
+    return removed;
+  },
 
   shiftQueuedMessage: (sessionId): QueuedMessage | undefined => {
     const data: SessionData | undefined = sessionStore.getState().sessions.get(sessionId);
@@ -864,11 +1122,83 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const current = s.sessions.get(sessionId);
       if (!current) return s;
+      const remaining = current.queuedMessages.slice(1);
       const next = new Map(s.sessions);
-      next.set(sessionId, { ...current, queuedMessages: current.queuedMessages.slice(1) });
+      next.set(sessionId, {
+        ...current,
+        queuedMessages: remaining,
+        queuePaused: remaining.length === 0 ? false : current.queuePaused,
+      });
       return { sessions: next };
     });
     return head;
+  },
+
+  drainQueuedMessages: (sessionId): QueuedMessage[] => {
+    const data: SessionData | undefined = sessionStore.getState().sessions.get(sessionId);
+    if (!data || data.queuedMessages.length === 0) return [];
+    const drained = [...data.queuedMessages];
+    set((s) => {
+      const current = s.sessions.get(sessionId);
+      if (!current || current.queuedMessages.length === 0) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...current, queuedMessages: [], queuePaused: false });
+      return { sessions: next };
+    });
+    return drained;
+  },
+
+  setQueuePaused: (sessionId, paused) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data || data.queuePaused === paused) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, queuePaused: paused });
+      return { sessions: next };
+    }),
+
+  addPendingSteer: (sessionId, msg) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, pendingSteers: [...data.pendingSteers, msg] });
+      return { sessions: next };
+    }),
+
+  removePendingSteer: (sessionId, steerId) =>
+    set((s) => {
+      const data = s.sessions.get(sessionId);
+      if (!data) return s;
+      const remaining = data.pendingSteers.filter((m) => m.id !== steerId);
+      if (remaining.length === data.pendingSteers.length) return s;
+      const next = new Map(s.sessions);
+      next.set(sessionId, { ...data, pendingSteers: remaining });
+      return { sessions: next };
+    }),
+
+  commitPendingSteers: (sessionId): PendingSteerMessage[] => {
+    const data: SessionData | undefined = sessionStore.getState().sessions.get(sessionId);
+    if (!data || data.pendingSteers.length === 0) return [];
+    const committed = [...data.pendingSteers];
+    set((s) => {
+      const current = s.sessions.get(sessionId);
+      if (!current || current.pendingSteers.length === 0) return s;
+      const userMsgs: Message[] = current.pendingSteers.map((st) => ({
+        id: st.id,
+        role: 'user',
+        parts: [{ type: 'content', content: st.content }],
+        timestamp: st.sentAt,
+      }));
+      const next = new Map(s.sessions);
+      next.set(sessionId, {
+        ...current,
+        messages: [...current.messages, ...userMsgs],
+        pendingSteers: [],
+      });
+      return { sessions: next };
+    });
+    return committed;
   },
 
   updateTerminal: (sessionId, update) =>

@@ -4,47 +4,12 @@
 // =============================================================================
 
 // ---------------------------------------------------------------------------
-// Root container — relative anchor for absolute content positioning
+// Root container — inline wrapper for trigger
 // ---------------------------------------------------------------------------
 .acp-dropdown {
   position: relative;
   display: inline-flex;
   overflow: visible;
-}
-
-// ---------------------------------------------------------------------------
-// Placement variants — control where Content appears relative to Trigger
-// ---------------------------------------------------------------------------
-.acp-dropdown-placement-bottom-start {
-  .acp-dropdown__content {
-    top: calc(100% + 8px);
-    left: 0;
-    transform-origin: top left;
-  }
-}
-
-.acp-dropdown-placement-bottom-end {
-  .acp-dropdown__content {
-    top: calc(100% + 8px);
-    right: 0;
-    transform-origin: top right;
-  }
-}
-
-.acp-dropdown-placement-top-start {
-  .acp-dropdown__content {
-    bottom: calc(100% + 8px);
-    left: 0;
-    transform-origin: bottom left;
-  }
-}
-
-.acp-dropdown-placement-top-end {
-  .acp-dropdown__content {
-    bottom: calc(100% + 8px);
-    right: 0;
-    transform-origin: bottom right;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -57,28 +22,34 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
+
+  &--active {
+    background: var(--acp-color-bg-hover);
+    color: var(--acp-color-text-primary);
+  }
 }
 
-// Active state — consumers target inner elements via descendant selectors
-// e.g. `.acp-dropdown__trigger--active .my-icon { transform: rotate(90deg) }`
-
 // ---------------------------------------------------------------------------
-// Content — floating glassmorphic panel
+// Content — floating panel (portaled to document.body to prevent clipping)
 // ---------------------------------------------------------------------------
 .acp-dropdown__content {
-  position: absolute;
+  position: fixed;
   padding: 4px;
   border-radius: var(--acp-radius-md);
-  background: var(--acp-color-bg-secondary);
+  background: var(--acp-color-bg-elevated, var(--acp-color-bg-secondary));
   border: 1px solid var(--acp-color-border);
   box-shadow: var(--acp-shadow-md);
-  z-index: 100;
+  z-index: 1000;
   animation: acp-dropdown-content-in var(--acp-duration-normal) var(--acp-ease-spring) both;
 }
 
 // ---------------------------------------------------------------------------
 // Section — grouped items with optional label header
 // ---------------------------------------------------------------------------
+.acp-dropdown__section {
+  display: flex;
+  flex-direction: column;
+}
 .acp-dropdown__section-label {
   padding: 6px 10px 8px;
   font-size: 10px;
@@ -150,7 +121,7 @@
   font-size: 11px;
   color: var(--acp-color-text-muted);
   font-weight: 500;
-  letter-spacing: -0.01em;
+  letter-spacing: var(--acp-letter-spacing, 0.02em);
 }
 
 // ---------------------------------------------------------------------------
@@ -189,11 +160,24 @@
   width: 130px;
   padding: 4px;
   border-radius: var(--acp-radius-md);
-  background: var(--acp-color-bg-secondary);
+  background: var(--acp-color-bg-elevated, var(--acp-color-bg-secondary));
   border: 1px solid var(--acp-color-border);
   box-shadow: var(--acp-shadow-md);
-  z-index: 101;
+  z-index: 1001;
   animation: acp-dropdown-submenu-in var(--acp-duration-fast) var(--acp-ease-out) both;
+
+  &--left {
+    left: auto;
+    right: calc(100% + 6px);
+  }
+
+  &--inline {
+    position: static;
+    width: auto;
+    margin: 4px 0 4px 16px;
+    box-shadow: none;
+    animation: none;
+  }
 }
 
 .acp-dropdown__submenu-item {

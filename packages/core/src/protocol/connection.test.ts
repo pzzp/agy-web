@@ -76,4 +76,118 @@ describe('explicit protocol connection', () => {
     expect(createStream).toHaveBeenCalledOnce();
     expect(connection.version).toBe(2);
   });
+
+  it('forwards _acp/prompt_finished custom notification over v1 wire without Zod rejection', async () => {
+    let controller!: ReadableStreamDefaultController;
+    const onSessionEvent = vi.fn();
+    const createStream = vi.fn(async () => ({
+      readable: new ReadableStream({
+        start(value) {
+          controller = value;
+        },
+      }),
+      writable: new WritableStream({
+        write(message: { id?: number; method?: string }) {
+          if (message.method === 'initialize' && message.id !== undefined) {
+            controller.enqueue({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: { protocolVersion: 1, agentInfo: { name: 'bridge', version: '1' } },
+            });
+          }
+        },
+      }),
+    }));
+    const connection = new ProtocolConnection({
+      protocol: 'v1',
+      createStream,
+      onSessionUpdate: vi.fn(),
+      onSessionEvent,
+      onPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
+    });
+    cleanups.push(() => connection.close());
+    await connection.connect();
+    await connection.initialize();
+
+    controller.enqueue({
+      jsonrpc: '2.0',
+      method: '_acp/prompt_finished',
+      params: { sessionId: 'sess-1', stopReason: 'end_turn' },
+    });
+
+    await vi.waitFor(() => {
+      expect(onSessionEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 'sess-1',
+          update: {
+            type: 'unhandled',
+            name: '_acp_prompt_finished',
+            data: { sessionId: 'sess-1', stopReason: 'end_turn' },
+          },
+        }),
+      );
+    });
+  });
+
+  it('forwards _acp/permission_resolved custom notification over v1 wire without Zod rejection', async () => {
+    let controller!: ReadableStreamDefaultController;
+    const onSessionUpdate = vi.fn();
+    const onSessionEvent = vi.fn();
+    const createStream = vi.fn(async () => ({
+      readable: new ReadableStream({
+        start(value) {
+          controller = value;
+        },
+      }),
+      writable: new WritableStream({
+        write(message: { id?: number; method?: string }) {
+          if (message.method === 'initialize' && message.id !== undefined) {
+            controller.enqueue({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: { protocolVersion: 1, agentInfo: { name: 'bridge', version: '1' } },
+            });
+          }
+        },
+      }),
+    }));
+    const connection = new ProtocolConnection({
+      protocol: 'v1',
+      createStream,
+      onSessionUpdate,
+      onSessionEvent,
+      onPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
+    });
+    cleanups.push(() => connection.close());
+    await connection.connect();
+    await connection.initialize();
+
+    controller.enqueue({
+      jsonrpc: '2.0',
+      method: '_acp/permission_resolved',
+      params: { sessionId: 'sess-1', toolCallId: 'tc-42' },
+    });
+
+    await vi.waitFor(() => {
+      expect(onSessionUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 'sess-1',
+          update: {
+            sessionUpdate: '_acp_permission_resolved',
+            toolCallId: 'tc-42',
+          },
+        }),
+      );
+      expect(onSessionEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 'sess-1',
+          update: {
+            type: 'unhandled',
+            name: '_acp_permission_resolved',
+            data: { sessionId: 'sess-1', toolCallId: 'tc-42' },
+          },
+        }),
+      );
+    });
+  });
 });

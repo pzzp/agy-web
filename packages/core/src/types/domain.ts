@@ -212,6 +212,24 @@ export type SessionUpdate =
   | { type: 'subagent'; subagent: Subagent }
   | { type: 'unhandled'; name: string; data: unknown };
 
+export interface SessionSyncCursor {
+  /** Unique bridge process instance ID. */
+  epoch: string;
+  /** Per-session reload generation on the bridge. */
+  generation: number;
+  /** Highest sequenced `session/update` already applied locally. */
+  seq: number;
+  /** Originating browser tab ID (for deduping synthesized v1 user prompt echoes). */
+  clientId?: string;
+}
+
+export interface TurnIndexEntry {
+  index: number;
+  userPreview: string;
+  agentPreview: string;
+  hasError?: boolean;
+}
+
 export interface SessionEvent {
   sessionId: SessionId;
   update: SessionUpdate;

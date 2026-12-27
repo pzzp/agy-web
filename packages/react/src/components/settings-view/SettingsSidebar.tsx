@@ -1,7 +1,8 @@
 import React from 'react';
 import { ArrowLeftOutlined } from '@ant-design/icons';
+import { usePlatform } from '../../context/PlatformContext';
 import { useI18n } from '../../i18n';
-import { SETTINGS_SECTIONS } from './SettingsView';
+import { SETTINGS_SECTIONS, SETTINGS_SECTION_ANTIGRAVITY } from './SettingsView';
 import styles from './settings-sidebar.module.scss';
 
 // ---------------------------------------------------------------------------
@@ -78,6 +79,10 @@ export function SettingsSidebar({
   className,
 }: SettingsSidebarProps) {
   const { t } = useI18n();
+  const { hostSettings } = usePlatform();
+  const visibleSections = SETTINGS_SECTIONS.filter(
+    (def) => def.id !== SETTINGS_SECTION_ANTIGRAVITY || !!hostSettings,
+  );
 
   return (
     <div className={`${styles.acpSettingsSidebar}${className ? ` ${className}` : ''}`}>
@@ -91,7 +96,7 @@ export function SettingsSidebar({
           label={t('settingsView.back')}
           onClick={onBack}
         />
-        {SETTINGS_SECTIONS.map((def) => (
+        {visibleSections.map((def) => (
           <NavRow
             key={def.id}
             icon={def.icon}

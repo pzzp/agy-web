@@ -1,8 +1,10 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import React, { useState } from 'react';
 import { ChatComposer } from './ChatComposer';
 import type { ChatComposerProps } from './ChatComposer';
+import { PlatformContext } from '../../context/PlatformContext';
+import { __resetComposerStorageForTests } from '../../hooks/useComposerStorage';
 
 /** Stateful wrapper so keyboard-driven value changes are observable. */
 function Controlled({
@@ -28,15 +30,46 @@ function Controlled({
         rest.onChange?.(val);
       }}
       onSend={onSend}
+      onSteer={rest.onSteer}
+      queuedCount={rest.queuedCount}
     />
   );
 }
 
 describe('ChatComposer', () => {
-  it('offers send and cancel together for receipt-based foreground work', () => {
-    render(<Controlled initial="follow up" isStreaming allowSendWhileStreaming onCancel={() => {}} />);
+  it('renders a single action button that becomes cancel only while streaming with an empty composer', () => {
+    const onCancel = vi.fn();
+    const { unmount } = render(
+      <Controlled
+        initial=""
+        isStreaming
+        allowSendWhileStreaming
+        onCancel={onCancel}
+        onSteer={async () => {}}
+        queuedCount={1}
+      />,
+    );
+
+    // Streaming + empty input: single button is Cancel (no separate Send or Steer button)
+    const cancelBtn = screen.getByRole('button', { name: /cancel|取消/i });
+    expect(cancelBtn).toBeDefined();
+    expect(screen.queryByRole('button', { name: /send|发送/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /steer|插话/i })).toBeNull();
+    fireEvent.click(cancelBtn);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    // Typing content switches the single button to Send
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'follow up' } });
     expect(screen.getByRole('button', { name: /send|发送/i })).toBeDefined();
+    expect(screen.queryByRole('button', { name: /cancel|取消/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /steer|插话/i })).toBeNull();
+
+    // Clearing content switches the single button back to Cancel
+    fireEvent.change(textarea, { target: { value: '   ' } });
     expect(screen.getByRole('button', { name: /cancel|取消/i })).toBeDefined();
+    expect(screen.queryByRole('button', { name: /send|发送/i })).toBeNull();
+    unmount();
   });
   afterEach(() => {
     // Flush any pending React scheduler microtasks from the auto-resize
@@ -78,18 +111,69 @@ describe('ChatComposer', () => {
     unmount();
   });
 
-  it('does NOT call onSend when Ctrl+Enter is pressed', () => {
+  it('calls onSteer (not onSend) when Ctrl+Enter is pressed with input', async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
+    const onSteer = vi.fn().mockResolvedValue(undefined);
     const { unmount } = render(
       <ChatComposer
-        value="hello"
+        value="hello steer"
         onChange={() => {}}
         onSend={onSend}
-        isStreaming={false}
+        onSteer={onSteer}
+        isStreaming={true}
       />,
     );
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    await vi.waitFor(() => {
+      expect(onSteer).toHaveBeenCalledTimes(1);
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSteer.mock.calls[0][0]).toEqual([
+      { type: 'text', text: 'hello steer', _meta: null, annotations: null },
+    ]);
+    unmount();
+  });
+
+  it('flushes queued messages on Ctrl+Enter even when composer input is empty', async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const onSteer = vi.fn().mockResolvedValue(undefined);
+    const { unmount } = render(
+      <ChatComposer
+        value=""
+        onChange={() => {}}
+        onSend={onSend}
+        onSteer={onSteer}
+        queuedCount={2}
+        isStreaming={true}
+      />,
+    );
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    await vi.waitFor(() => {
+      expect(onSteer).toHaveBeenCalledTimes(1);
+    });
+    expect(onSteer).toHaveBeenCalledWith([]);
+    expect(onSend).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it('is a no-op on Ctrl+Enter when both input and queue are empty', () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const onSteer = vi.fn().mockResolvedValue(undefined);
+    const { unmount } = render(
+      <ChatComposer
+        value="   "
+        onChange={() => {}}
+        onSend={onSend}
+        onSteer={onSteer}
+        queuedCount={0}
+        isStreaming={true}
+      />,
+    );
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    expect(onSteer).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
     unmount();
   });
@@ -181,35 +265,22 @@ describe('ChatComposer', () => {
   });
 });
 
-describe('ChatComposer — prompt history', () => {
-  it('recalls the latest entry on ArrowUp and walks back', () => {
-    const { unmount } = render(<Controlled history={['first', 'second']} />);
+describe('ChatComposer — arrow keys preserve caret editing', () => {
+  it('does NOT hijack ArrowUp or ArrowDown to cycle prompt history', () => {
+    const { unmount } = render(<Controlled initial="draft text" history={['first', 'second']} />);
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     fireEvent.keyDown(textarea, { key: 'ArrowUp' });
-    expect(textarea.value).toBe('second');
-    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
-    expect(textarea.value).toBe('first');
-    unmount();
-  });
-
-  it('walks forward on ArrowDown and restores the draft at the end', () => {
-    const { unmount } = render(<Controlled history={['first', 'second']} />);
-    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: 'wip' } });
-    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
-    expect(textarea.value).toBe('second');
+    expect(textarea.value).toBe('draft text');
     fireEvent.keyDown(textarea, { key: 'ArrowDown' });
-    expect(textarea.value).toBe('wip');
+    expect(textarea.value).toBe('draft text');
     unmount();
   });
 
-  it('does NOT hijack ArrowUp when the cursor is not on the first line', () => {
-    const { unmount } = render(<Controlled history={['entry']} />);
+  it('does NOT overwrite empty composer on ArrowUp even when history is provided', () => {
+    const { unmount } = render(<Controlled history={['first', 'second']} />);
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: 'line1\nline2' } });
-    // jsdom places the caret at the end (second line) after change.
     fireEvent.keyDown(textarea, { key: 'ArrowUp' });
-    expect(textarea.value).toBe('line1\nline2');
+    expect(textarea.value).toBe('');
     unmount();
   });
 
@@ -233,6 +304,294 @@ describe('ChatComposer — queue while streaming', () => {
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await vi.waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    unmount();
+  });
+});
+
+describe('ChatComposer — slash commands', () => {
+  it('inserts the selected slash command on Enter instead of sending immediately', async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const commands = [
+      { name: 'plan', description: 'Plan carefully' },
+      { name: 'daily-report', description: 'Daily summary' },
+    ];
+    const { unmount } = render(
+      <Controlled availableCommands={commands} onSend={onSend} />,
+    );
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '/pl' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    expect(textarea.value).toBe('/plan ');
+    expect(onSend).not.toHaveBeenCalled();
+
+    // User types arguments and presses Enter to send
+    fireEvent.change(textarea, { target: { value: '/plan build feature' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    unmount();
+  });
+
+  it('triggers slash command autocomplete after a newline', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const commands = [{ name: 'compact', description: 'Compact context' }];
+    const { unmount } = render(<Controlled availableCommands={commands} />);
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'first line\n/comp' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(textarea.value).toBe('first line\n/compact ');
+    unmount();
+  });
+
+  it('queues on Enter, steers on Ctrl+Enter, and stops on double Escape while streaming', async () => {
+    const onCancel = vi.fn();
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const onSteer = vi.fn().mockResolvedValue(undefined);
+    const { unmount } = render(
+      <Controlled initial="follow up" isStreaming onSend={onSend} onSteer={onSteer} onCancel={onCancel} />,
+    );
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSteer).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    await vi.waitFor(() => expect(onSteer).toHaveBeenCalledTimes(1));
+
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+});
+
+describe('ChatComposer — session isolation', () => {
+  beforeEach(() => {
+    __resetComposerStorageForTests();
+  });
+
+  it('isolates attached files per sessionId and restores them when switching back', () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const { container, rerender, unmount } = render(
+      <ChatComposer
+        sessionId="sess-a"
+        value=""
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+
+    const root = container.firstChild as HTMLElement;
+    const fileA = new File(['alpha'], 'alpha.txt', { type: 'text/plain' });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [fileA], types: ['Files'] } as unknown as DataTransfer,
+    });
+    expect(screen.getByText('alpha.txt')).toBeDefined();
+
+    // Switch to Session B: alpha.txt must NOT leak into Session B.
+    rerender(
+      <ChatComposer
+        sessionId="sess-b"
+        value=""
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+    expect(screen.queryByText('alpha.txt')).toBeNull();
+
+    const fileB = new File(['beta'], 'beta.txt', { type: 'text/plain' });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [fileB], types: ['Files'] } as unknown as DataTransfer,
+    });
+    expect(screen.getByText('beta.txt')).toBeDefined();
+
+    // Switch back to Session A: alpha.txt is restored, beta.txt is hidden.
+    rerender(
+      <ChatComposer
+        sessionId="sess-a"
+        value=""
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+    expect(screen.getByText('alpha.txt')).toBeDefined();
+    expect(screen.queryByText('beta.txt')).toBeNull();
+    unmount();
+  });
+
+  it('keeps arrow keys inert across session switches without leaking prior drafts', () => {
+    const onChange = vi.fn();
+    const { rerender, unmount } = render(
+      <ChatComposer
+        sessionId="sess-a"
+        value="draft A"
+        onChange={onChange}
+        onSend={async () => {}}
+        history={['old prompt']}
+        isStreaming={false}
+      />,
+    );
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.keyDown(textarea, { key: 'ArrowUp' });
+    expect(onChange).not.toHaveBeenCalled();
+
+    rerender(
+      <ChatComposer
+        sessionId="sess-b"
+        value="draft B"
+        onChange={onChange}
+        onSend={async () => {}}
+        history={['old prompt']}
+        isStreaming={false}
+      />,
+    );
+    fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+    expect(onChange).not.toHaveBeenCalled();
+    unmount();
+  });
+});
+
+describe('ChatComposer — embeddedContext upload & inline text delivery', () => {
+  beforeEach(() => {
+    __resetComposerStorageForTests();
+  });
+
+  it('uploads dropped text files to .acp-uploads and sends resource.text (not resource.blob)', async () => {
+    const uploadFile = vi.fn(async (dir: string, file: File) => ({
+      path: `${dir}/${file.name}`,
+      size: file.size,
+    }));
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const { container, unmount } = render(
+      <PlatformContext.Provider value={{ fs: { uploadFile } } as never}>
+        <ChatComposer
+          sessionId="sess-embed-txt"
+          workspaceCwd="/ws/project"
+          promptCapabilities={{ embeddedContext: true }}
+          value="check this"
+          onChange={() => {}}
+          onSend={onSend}
+          isStreaming={false}
+        />
+      </PlatformContext.Provider>,
+    );
+
+    const root = container.firstChild as HTMLElement;
+    const file = new File(['line 1\nline 2'], 'analysis.md', { type: 'text/markdown' });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [file], types: ['Files'] } as unknown as DataTransfer,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'composer.sendAriaLabel' }));
+
+    await vi.waitFor(() => {
+      expect(onSend).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFile).toHaveBeenCalledWith('/ws/project/.acp-uploads', file);
+    const blocks = onSend.mock.calls[0][0] as Array<Record<string, any>>;
+    const resBlock = blocks.find((b) => b.type === 'resource');
+    expect(resBlock).toBeDefined();
+    expect(resBlock?.resource.uri).toBe('file:///ws/project/.acp-uploads/analysis.md');
+    expect(resBlock?.resource.blob).toBeUndefined();
+    expect(resBlock?.resource.text).toContain('[Attached file: /ws/project/.acp-uploads/analysis.md]');
+    expect(resBlock?.resource.text).toContain('line 1\nline 2');
+    unmount();
+  });
+
+  it('uploads dropped binary/PDF files to .acp-uploads and sends an on-disk path resource.text pointer', async () => {
+    const uploadFile = vi.fn(async (dir: string, file: File) => ({
+      path: `${dir}/${file.name}`,
+      size: file.size,
+    }));
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const { container, unmount } = render(
+      <PlatformContext.Provider value={{ fs: { uploadFile } } as never}>
+        <ChatComposer
+          sessionId="sess-embed-pdf"
+          workspaceCwd="/ws/project"
+          promptCapabilities={{ embeddedContext: true }}
+          value="summarize"
+          onChange={() => {}}
+          onSend={onSend}
+          isStreaming={false}
+        />
+      </PlatformContext.Provider>,
+    );
+
+    const root = container.firstChild as HTMLElement;
+    const pdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00])], 'paper.pdf', {
+      type: 'application/pdf',
+    });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [pdf], types: ['Files'] } as unknown as DataTransfer,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'composer.sendAriaLabel' }));
+
+    await vi.waitFor(() => {
+      expect(onSend).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadFile).toHaveBeenCalledWith('/ws/project/.acp-uploads', pdf);
+    const blocks = onSend.mock.calls[0][0] as Array<Record<string, any>>;
+    const resBlock = blocks.find((b) => b.type === 'resource');
+    expect(resBlock).toBeDefined();
+    expect(resBlock?.resource.uri).toBe('file:///ws/project/.acp-uploads/paper.pdf');
+    expect(resBlock?.resource.blob).toBeUndefined();
+    expect(resBlock?.resource.text).toContain('/ws/project/.acp-uploads/paper.pdf');
+    expect(resBlock?.resource.text).toContain('read_file');
+    unmount();
+  });
+
+  it('clears sent attachments immediately on dispatch while preserving a newer file added mid-upload', async () => {
+    let resolveUpload!: (v: { path: string; size: number }) => void;
+    const uploadFile = vi.fn(
+      () =>
+        new Promise<{ path: string; size: number }>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const { container, unmount } = render(
+      <PlatformContext.Provider value={{ fs: { uploadFile } } as never}>
+        <ChatComposer
+          sessionId="sess-clear-sent"
+          workspaceCwd="/ws/project"
+          promptCapabilities={{ embeddedContext: true }}
+          value="first msg"
+          onChange={() => {}}
+          onSend={onSend}
+          isStreaming={false}
+        />
+      </PlatformContext.Provider>,
+    );
+
+    const root = container.firstChild as HTMLElement;
+    const file1 = new File(['one'], 'first.txt', { type: 'text/plain' });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [file1], types: ['Files'] } as unknown as DataTransfer,
+    });
+    expect(screen.getByText('first.txt')).toBeDefined();
+
+    fireEvent.click(screen.getByRole('button', { name: 'composer.sendAriaLabel' }));
+    await vi.waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(1));
+
+    // Attach a second file while first upload is still in flight
+    const file2 = new File(['two'], 'second.txt', { type: 'text/plain' });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [file2], types: ['Files'] } as unknown as DataTransfer,
+    });
+    expect(screen.getByText('second.txt')).toBeDefined();
+
+    resolveUpload({ path: '/ws/project/.acp-uploads/first.txt', size: 3 });
+
+    await vi.waitFor(() => {
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('first.txt')).toBeNull();
+    });
+    expect(screen.getByText('second.txt')).toBeDefined();
     unmount();
   });
 });

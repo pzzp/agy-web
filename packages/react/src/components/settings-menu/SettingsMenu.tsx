@@ -8,6 +8,7 @@ import { useI18n } from '../../i18n';
 import { useSettings } from '../../context/SettingsContext';
 import { usePlatform } from '../../context/PlatformContext';
 import { Dropdown } from '../dropdown';
+import { setUiCookie } from '../../utils/uiPrefs';
 import styles from './settings-menu.module.scss';
 
 export interface SettingsMenuProps {
@@ -44,6 +45,7 @@ export function SettingsMenu({ className, onOpenSettings }: SettingsMenuProps) {
 
   const switchLanguage = useCallback((lang: string) => {
     i18n.changeLanguage(lang);
+    setUiCookie('acp_locale', lang);
     storage('i18n').setItem('acp-i18n-locale', lang).catch(() => {});
   }, [i18n, storage]);
 
@@ -67,6 +69,7 @@ export function SettingsMenu({ className, onOpenSettings }: SettingsMenuProps) {
               label={t('settings.theme')}
               value={theme === 'dark' ? t('settings.themeDark') : t('settings.themeLight')}
               onClick={toggleTheme}
+              keepOpen
               role="switch"
               aria-checked={theme === 'dark'}
             >

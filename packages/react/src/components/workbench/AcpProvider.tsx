@@ -5,6 +5,7 @@ import { useAcpProvider } from '../../hooks/useAcpProvider';
 import type { AgentConfig } from '@acp-components/core';
 import { usePlatform } from '../../context/PlatformContext';
 import { loadAgents, saveAgents } from '../../utils/agentStorage';
+import { readUiPref, writeUiPref } from '../../utils/uiPrefs';
 import { useI18n } from '../../i18n';
 import styles from './loading.module.scss';
 
@@ -30,8 +31,17 @@ export function AcpProvider({
   const { t } = useI18n();
   const { storage } = usePlatform();
 
-  // Runtime theme state — initialized from prop, switchable via useSettings().setTheme()
-  const [theme, setTheme] = useState<'dark' | 'light'>(initialTheme);
+  // Runtime theme state — restored from cookie/localStorage when present,
+  // falling back to the host-supplied initialTheme prop.
+  const [theme, setThemeState] = useState<'dark' | 'light'>(() =>
+    readUiPref('acp_theme', 'acp:ui:theme', initialTheme, ['dark', 'light'] as const),
+  );
+  const prevInitialThemeRef = useRef(initialTheme);
+
+  const setTheme = useCallback((next: 'dark' | 'light') => {
+    setThemeState(next);
+    writeUiPref('acp_theme', 'acp:ui:theme', next);
+  }, []);
 
   // ── Agent config persistence ──────────────────────────────────────────
   // The store keeps only the live `AgentConnection` (status/info/capabilities),
@@ -114,18 +124,32 @@ export function AcpProvider({
     [provider, agentsStorage, builtinAgentIds],
   );
 
-  // Sync theme to <body> so portaled components (Select, etc.) inherit CSS variables
+  // Sync theme and saved typography preferences to <body> so portaled components inherit CSS variables
   React.useEffect(() => {
     document.body.setAttribute('data-acp-theme', theme);
+    const font = readUiPref('acp_font', 'acp:ui:font', 'sans', ['sans', 'system', 'mono'] as const);
+    const spacing = readUiPref(
+      'acp_spacing',
+      'acp:ui:spacing',
+      'comfortable',
+      ['standard', 'comfortable', 'wide'] as const,
+    );
+    const size = readUiPref('acp_font_size', 'acp:ui:font-size', 'md', ['sm', 'md', 'lg'] as const);
+    document.body.setAttribute('data-acp-font', font);
+    document.body.setAttribute('data-acp-spacing', spacing);
+    document.body.setAttribute('data-acp-font-size', size);
     return () => {
       document.body.removeAttribute('data-acp-theme');
     };
   }, [theme]);
 
-  // Sync if the parent changes the initialTheme prop after mount
+  // Sync only when the parent explicitly changes the initialTheme prop after mount
   React.useEffect(() => {
-    setTheme(initialTheme);
-  }, [initialTheme]);
+    if (initialTheme !== prevInitialThemeRef.current) {
+      prevInitialThemeRef.current = initialTheme;
+      setTheme(initialTheme);
+    }
+  }, [initialTheme, setTheme]);
 
   const settingsValue = useMemo(() => ({ theme, setTheme }), [theme]);
 
@@ -140,6 +164,7 @@ export function AcpProvider({
     agents: provider.agents,
     addAgent,
     removeAgent,
+    reconnectAgent: provider.reconnectAgent,
     builtinAgentIds,
     isReady: provider.isReady,
   }), [provider, addAgent, removeAgent, builtinAgentIds]);

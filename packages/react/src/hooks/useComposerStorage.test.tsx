@@ -1,0 +1,228 @@
+import React from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, renderHook } from '@testing-library/react';
+import type { PlatformStorage } from '@acp-components/core';
+import { PlatformContext } from '../context/PlatformContext';
+import type { Platform } from '../context/PlatformContext';
+import {
+  __resetComposerStorageForTests,
+  seedComposerDraft,
+  useComposerStorage,
+} from './useComposerStorage';
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+function makeWrapper(storageImpl: PlatformStorage) {
+  const platform: Platform = {
+    platform: 'web',
+    os: 'linux',
+    storage: () => storageImpl,
+  };
+  return ({ children }: { children: React.ReactNode }) =>
+    React.createElement(PlatformContext.Provider, { value: platform }, children);
+}
+
+describe('useComposerStorage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', createMemoryStorage());
+    __resetComposerStorageForTests();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('merges pre-hydration history with persisted history and isolates corrupt JSON payloads', async () => {
+    let resolveDrafts!: (v: string | null) => void;
+    let resolveHistory!: (v: string | null) => void;
+    const storageImpl: PlatformStorage = {
+      getItem: vi.fn((key: string) => {
+        if (key === 'composer-drafts') {
+          return new Promise<string | null>((r) => {
+            resolveDrafts = r;
+          });
+        }
+        return new Promise<string | null>((r) => {
+          resolveHistory = r;
+        });
+      }),
+      setItem: vi.fn(async () => {}),
+      removeItem: vi.fn(async () => {}),
+    };
+
+    const { result, unmount } = renderHook(() => useComposerStorage('s1'), {
+      wrapper: makeWrapper(storageImpl),
+    });
+
+    // Push a prompt before hydration completes
+    act(() => {
+      result.current.pushHistory('early prompt');
+    });
+    expect(storageImpl.setItem).not.toHaveBeenCalled();
+
+    // Corrupt drafts JSON must NOT discard valid persisted history; early prompt merges after persisted history
+    await act(async () => {
+      resolveDrafts('{not-valid-json');
+      resolveHistory(JSON.stringify(['old-1', 'old-2']));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.hydrated).toBe(true);
+    expect(result.current.history).toEqual(['old-1', 'old-2', 'early prompt']);
+    expect(storageImpl.setItem).toHaveBeenCalledWith(
+      'composer-history',
+      JSON.stringify(['old-1', 'old-2', 'early prompt']),
+    );
+    unmount();
+  });
+
+  it('deletes empty draft keys, flushes pending drafts on beforeunload & unmount, and persists seedComposerDraft', async () => {
+    const backed = new Map<string, string>([
+      ['composer-drafts', JSON.stringify({ s1: 'existing', s2: 'keep' })],
+    ]);
+    const storageImpl: PlatformStorage = {
+      getItem: vi.fn(async (key: string) => backed.get(key) ?? null),
+      setItem: vi.fn(async (key: string, val: string) => {
+        backed.set(key, val);
+      }),
+      removeItem: vi.fn(async (key: string) => {
+        backed.delete(key);
+      }),
+    };
+
+    const { result, unmount } = renderHook(() => useComposerStorage('s1'), {
+      wrapper: makeWrapper(storageImpl),
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.draft).toBe('existing');
+
+    // Clear s1 draft -> empty key must be omitted from serialized drafts
+    act(() => {
+      result.current.setDraft('');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(backed.get('composer-drafts')).toBe(JSON.stringify({ s2: 'keep' }));
+
+    // Type new draft and immediately trigger beforeunload BEFORE the 500ms debounce fires
+    act(() => {
+      result.current.setDraft('last-second edit');
+    });
+    act(() => {
+      window.dispatchEvent(new Event('beforeunload'));
+    });
+    expect(window.localStorage.getItem('acp:composer:composer-drafts')).toBe(
+      JSON.stringify({ s2: 'keep', s1: 'last-second edit' }),
+    );
+    expect(backed.get('composer-drafts')).toBe(
+      JSON.stringify({ s2: 'keep', s1: 'last-second edit' }),
+    );
+
+    // seedComposerDraft persists immediately once hydrated
+    act(() => {
+      seedComposerDraft('s3', 'seeded prompt');
+    });
+    expect(backed.get('composer-drafts')).toBe(
+      JSON.stringify({ s2: 'keep', s1: 'last-second edit', s3: 'seeded prompt' }),
+    );
+
+    // Unmount flushes any newly queued debounced draft immediately
+    act(() => {
+      result.current.setDraft('unmount flush');
+    });
+    unmount();
+    expect(backed.get('composer-drafts')).toBe(
+      JSON.stringify({ s2: 'keep', s1: 'unmount flush', s3: 'seeded prompt' }),
+    );
+  });
+
+  it('synchronously swaps draft on sessionId switch without a 1-render lag', async () => {
+    const backed = new Map<string, string>([
+      ['composer-drafts', JSON.stringify({ s1: 'draft-A', s2: 'draft-B' })],
+    ]);
+    const storageImpl: PlatformStorage = {
+      getItem: vi.fn(async (key: string) => backed.get(key) ?? null),
+      setItem: vi.fn(async (key: string, val: string) => {
+        backed.set(key, val);
+      }),
+      removeItem: vi.fn(async (key: string) => {
+        backed.delete(key);
+      }),
+    };
+
+    const renderObservations: Array<{ sid: string | null; draft: string }> = [];
+    const effectObservations: Array<{ sid: string | null; draft: string }> = [];
+
+    const { result, rerender, unmount } = renderHook(
+      ({ sid }: { sid: string | null }) => {
+        const res = useComposerStorage(sid);
+        renderObservations.push({ sid, draft: res.draft });
+        React.useEffect(() => {
+          effectObservations.push({ sid, draft: res.draft });
+        }, [sid, res.draft]);
+        return res;
+      },
+      {
+        initialProps: { sid: 's1' as string | null },
+        wrapper: makeWrapper(storageImpl),
+      },
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.hydrated).toBe(true);
+    expect(result.current.draft).toBe('draft-A');
+
+    renderObservations.length = 0;
+    effectObservations.length = 0;
+
+    // Switch session from s1 -> s2: neither render nor effect may EVER see 'draft-A' under 's2'
+    rerender({ sid: 's2' });
+    expect(result.current.draft).toBe('draft-B');
+    expect(renderObservations.every((o) => o.sid === 's2' && o.draft === 'draft-B')).toBe(true);
+    expect(effectObservations).toEqual([{ sid: 's2', draft: 'draft-B' }]);
+
+    // Switch session from s2 -> s3 (no cached draft): immediately '' with zero lag
+    renderObservations.length = 0;
+    effectObservations.length = 0;
+    rerender({ sid: 's3' });
+    expect(result.current.draft).toBe('');
+    expect(renderObservations.every((o) => o.sid === 's3' && o.draft === '')).toBe(true);
+    expect(effectObservations).toEqual([{ sid: 's3', draft: '' }]);
+
+    unmount();
+  });
+});

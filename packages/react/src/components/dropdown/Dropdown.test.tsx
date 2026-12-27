@@ -66,13 +66,28 @@ describe('Dropdown — open/close', () => {
 });
 
 describe('Dropdown — Item', () => {
-  it('invokes onClick and does NOT auto-close (Item is a plain button)', () => {
+  it('invokes onClick and closes the menu by default', () => {
     const onItem = vi.fn();
     renderDropdown({ onItem });
     fireEvent.click(screen.getByText('Open'));
     fireEvent.click(screen.getByText('First'));
     expect(onItem).toHaveBeenCalledTimes(1);
-    // A plain Item does not close the menu (only SubmenuItem does).
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('stays open on click when keepOpen is true', () => {
+    const onToggle = vi.fn();
+    render(
+      <Dropdown>
+        <Trigger>Open</Trigger>
+        <Content>
+          <Item label="Toggle" keepOpen onClick={onToggle} />
+        </Content>
+      </Dropdown>,
+    );
+    fireEvent.click(screen.getByText('Open'));
+    fireEvent.click(screen.getByText('Toggle'));
+    expect(onToggle).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('menu')).not.toBeNull();
   });
 
@@ -108,6 +123,37 @@ describe('Dropdown — Submenu', () => {
     expect(onSub).toHaveBeenCalledTimes(1);
     // SubmenuItem auto-closes the dropdown.
     expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('keeps submenu open on immediate mouseEnter + click and toggles closed on a second click', () => {
+    renderDropdown();
+    fireEvent.click(screen.getByText('Open'));
+
+    const moreBtn = screen.getByText('More').closest('button')!;
+    fireEvent.mouseEnter(moreBtn);
+    expect(screen.getByText('Deep')).toBeDefined();
+
+    // Immediate click after mouseEnter (desktop hover+click or mobile tap) must NOT double-toggle shut
+    fireEvent.click(moreBtn);
+    expect(screen.getByText('Deep')).toBeDefined();
+
+    // Subsequent explicit click toggles it closed
+    fireEvent.click(moreBtn);
+    expect(screen.queryByText('Deep')).toBeNull();
+  });
+
+  it('opens and closes cleanly on touch taps without synthetic mouseenter conflict', () => {
+    renderDropdown();
+    fireEvent.click(screen.getByText('Open'));
+
+    const moreBtn = screen.getByText('More').closest('button')!;
+    fireEvent.touchStart(moreBtn);
+    fireEvent.mouseEnter(moreBtn);
+    fireEvent.click(moreBtn);
+    expect(screen.getByText('Deep')).toBeDefined();
+
+    fireEvent.click(moreBtn);
+    expect(screen.queryByText('Deep')).toBeNull();
   });
 });
 

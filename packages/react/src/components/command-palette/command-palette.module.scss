@@ -142,14 +142,41 @@
   min-width: 0;
 }
 
+.acp-command-palette__item-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .acp-command-palette__item-name {
   font-weight: 600;
   font-size: 13px;
-  letter-spacing: -0.01em;
+  letter-spacing: var(--acp-letter-spacing, 0.02em);
   color: var(--acp-color-text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.acp-command-palette__item-badge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: 0.02em;
+
+  &--skill {
+    background: var(--acp-color-info-muted);
+    color: var(--acp-color-accent-text);
+  }
+
+  &--builtin {
+    background: var(--acp-color-bg-tertiary);
+    color: var(--acp-color-text-secondary);
+  }
 }
 
 .acp-command-palette__item-desc {

@@ -1,6 +1,6 @@
 import type { ContentBlock, SessionId, SessionInfo, StopReason, ToolCall, ToolCallUpdate, Implementation,
-  AgentCapabilities, AuthMethod, PermissionOption, PlanEntry, PromptResponse, PromptReceipt,
-  SessionConfigOption, TerminalPatch } from './domain';
+  AgentCapabilities, AuthMethod, AvailableCommand, PermissionOption, PlanEntry, PromptResponse, PromptReceipt,
+  SessionConfigOption, SessionSyncCursor, TerminalPatch, UsageUpdate } from './domain';
 export type * from './domain';
 export type * from './host';
 export { RequestError } from '@agentclientprotocol/sdk/unstable';
@@ -55,9 +55,36 @@ export interface QueuedMessage {
   queuedAt: number;
 }
 
+/**
+ * A steer prompt already dispatched to the agent via concurrent `session/prompt`
+ * while a turn was running (ACP v1). Kept in the composer buffer bar until the
+ * agent advances to the next model step (or the turn settles), then committed
+ * into `messages` right before the new agent response for a clean CLI-style timeline.
+ */
+export interface PendingSteerMessage {
+  id: string;
+  content: ContentBlock[];
+  sentAt: number;
+  /** Tool call IDs still `pending` or `in_progress` when this steer was sent. */
+  activeToolCallIdsAtSend: string[];
+}
+
+/** How queued messages flush once the active turn finishes. */
+export type QueueFlushMode = 'all' | 'one-by-one';
+
 export interface ToolCallState extends ToolCall {
   /** UI-only expanded state — not sent over the wire */
   expanded?: boolean;
+}
+
+export interface SessionSnapshotData {
+  messages: Message[];
+  pendingToolCalls?: Array<[string, ToolCallState]>;
+  plan?: PlanEntry[];
+  usage?: UsageUpdate | null;
+  configOptions?: SessionConfigOption[];
+  availableCommands?: AvailableCommand[];
+  syncCursor: SessionSyncCursor;
 }
 
 export interface Session extends SessionInfo {
@@ -116,6 +143,12 @@ export interface AgentConnection {
    * session has ever been created.
    */
   configOptions?: SessionConfigOption[];
+  /**
+   * Agent-level cache of the most recently observed `availableCommands`
+   * (slash commands and skills) so NewSessionView can offer `/` completion
+   * before the first session is created.
+   */
+  availableCommands?: AvailableCommand[];
 }
 
 export interface WorkspaceState {

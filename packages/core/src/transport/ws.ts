@@ -16,31 +16,62 @@ export class WebSocketTransport implements AcpTransport {
     this.ws = ws;
 
     await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error('WebSocket connection failed'));
+      let settled = false;
+      ws.onopen = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      ws.onerror = () => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('WebSocket connection failed'));
+      };
+      ws.onclose = () => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('WebSocket closed before open'));
+      };
     });
 
     const writable = new WritableStream<unknown>({
       write: (msg) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          throw new Error('WebSocket is not open');
+        }
         ws.send(JSON.stringify(msg));
       },
     });
 
     const readable = new ReadableStream<unknown>({
       start: (controller) => {
+        let streamClosed = false;
         ws.onmessage = (event) => {
+          if (streamClosed) return;
           try {
             const msg = JSON.parse(event.data as string) as unknown;
             controller.enqueue(msg);
           } catch (err) {
-            controller.error(err);
+            streamClosed = true;
+            try {
+              controller.error(err);
+            } catch {
+              // Ignore if stream was already closed
+            }
           }
         };
         ws.onerror = () => {
           for (const h of this.errorHandlers) h(new Error('WebSocket error'));
         };
         ws.onclose = () => {
-          controller.close();
+          if (!streamClosed) {
+            streamClosed = true;
+            try {
+              controller.close();
+            } catch {
+              // Ignore if stream was already cancelled/errored
+            }
+          }
           for (const h of this.closeHandlers) h();
         };
       },

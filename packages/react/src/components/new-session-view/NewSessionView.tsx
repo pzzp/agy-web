@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RobotOutlined } from '@ant-design/icons';
-import { sendPrompt, setSessionConfigOption } from '@acp-components/core';
-import type { ContentBlock, PromptCapabilities, SessionId, SessionConfigOption, SessionConfigSelectOptions, SessionConfigSelectGroup } from '@acp-components/core';
+import { probeAgentConfigOptions, sendPrompt, sessionStore, setSessionConfigOption } from '@acp-components/core';
+import type { AvailableCommand, ContentBlock, PromptCapabilities, SessionId, SessionConfigOption, SessionConfigSelectOptions, SessionConfigSelectGroup } from '@acp-components/core';
 import { useAcpContext } from '../../context/AcpContext';
 import { usePlatform } from '../../context/PlatformContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
 import { useSessions } from '../../hooks/useSessions';
+import { useSkills } from '../../hooks/useSkills';
 import { useWorkspaces } from '../../hooks/useWorkspaces';
+import { showToast } from '../../hooks/useToast';
 import { useI18n } from '../../i18n';
 import { Select } from '../select';
 import type { SelectOption, SelectOptionGroup } from '../select';
 import { ChatComposer } from '../chat-view';
+import { DirectoryPickerModal } from '../directory-picker/DirectoryPickerModal';
 import { getAgentName } from '../../utils/agentName';
 import styles from './new-session-view.module.scss';
 
@@ -40,28 +43,45 @@ function getWorkspaceName(cwd: string): string {
 /** Sentinel option value that opens the native folder picker instead of selecting. */
 const PICK_FOLDER_VALUE = '__acp_pick_folder__';
 
-/** Stable empty default so the cached-configOptions selector doesn't churn. */
+/** Stable empty defaults so store selectors don't churn. */
 const EMPTY_CONFIG_OPTIONS: SessionConfigOption[] = [];
+const EMPTY_COMMANDS: AvailableCommand[] = [];
 
 function isGroupedOptions(options: SessionConfigSelectOptions): options is SessionConfigSelectGroup[] {
   return options.length > 0 && 'options' in options[0];
 }
 
 /** Map ACP config select options → the shared <Select> options shape. */
-function mapConfigOptions(options: SessionConfigSelectOptions): (SelectOption | SelectOptionGroup)[] {
+function mapConfigOptions(
+  options: SessionConfigSelectOptions,
+  formatLabel?: (label: string) => string,
+): (SelectOption | SelectOptionGroup)[] {
+  const fmt = formatLabel ?? ((l: string) => l);
   if (isGroupedOptions(options)) {
     return options.map((group) => ({
       label: group.name,
-      options: group.options.map((o) => ({ value: o.value, label: o.name })),
+      options: group.options.map((o) => ({ value: o.value, label: fmt(o.name) })),
     }));
   }
-  return options.map((o) => ({ value: o.value, label: o.name }));
+  return options.map((o) => ({ value: o.value, label: fmt(o.name) }));
+}
+
+function collectOptionValues(options: SessionConfigSelectOptions): Set<string> {
+  const values = new Set<string>();
+  if (isGroupedOptions(options)) {
+    for (const group of options) {
+      for (const o of group.options) values.add(o.value);
+    }
+  } else {
+    for (const o of options) values.add(o.value);
+  }
+  return values;
 }
 
 /**
- * Find the first select-type config option whose `category` matches. ACP lets
- * agents expose model / mode / thought-level selectors as configOptions with a
- * semantic category; we drive the NewSessionView selectors off those.
+ * Find the first select-type config option whose `category` or `id` matches.
+ * ACP lets agents expose model / thought_level / mode selectors as
+ * configOptions; we drive the NewSessionView selectors off those.
  */
 function findSelectByCategory(
   options: SessionConfigOption[],
@@ -69,7 +89,7 @@ function findSelectByCategory(
 ): Extract<SessionConfigOption, { type: 'select' }> | undefined {
   return options.find(
     (o): o is Extract<SessionConfigOption, { type: 'select' }> =>
-      o.type === 'select' && o.category === category,
+      o.type === 'select' && (o.category === category || o.id === category),
   );
 }
 
@@ -78,10 +98,14 @@ function findSelectByCategory(
 // ---------------------------------------------------------------------------
 
 export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessionViewProps) {
-  const { t } = useI18n();
+  const { t, i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
   const { getClient } = useAcpContext();
-  const { dialogs } = usePlatform();
+  const { dialogs, fs } = usePlatform();
   const openFilePicker = dialogs?.openFilePicker;
+  const readDirectory = fs?.readDirectory;
+  const createDirectory = fs?.createDirectory;
+  const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const agents = useAcpStore((s) => s.agents);
   const { workspaces, activeWorkspaceCwd, addWorkspace } = useWorkspaces();
   const { createSession, setActiveSession } = useSessions();
@@ -129,8 +153,35 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
     agentId ? s.agents.get(agentId)?.configOptions : undefined,
   ) ?? EMPTY_CONFIG_OPTIONS;
 
+  const cachedCommands = useAcpStore((s) =>
+    agentId ? s.agents.get(agentId)?.availableCommands : undefined,
+  ) ?? EMPTY_COMMANDS;
+  const { agentSkills } = useSkills();
+
+  const availableCommands = useMemo<AvailableCommand[]>(() => {
+    const map = new Map<string, AvailableCommand>();
+    for (const c of cachedCommands) {
+      map.set(c.name, c);
+    }
+    for (const g of agentSkills) {
+      for (const s of g.skills) {
+        if (!map.has(s.name)) {
+          map.set(s.name, {
+            name: s.name,
+            description: s.description ? `[skill] ${s.description}` : '[skill]',
+          });
+        }
+      }
+    }
+    return map.size > 0 ? Array.from(map.values()) : EMPTY_COMMANDS;
+  }, [cachedCommands, agentSkills]);
+
   const modelOption = useMemo(
     () => findSelectByCategory(cachedConfigOptions, 'model'),
+    [cachedConfigOptions],
+  );
+  const thoughtOption = useMemo(
+    () => findSelectByCategory(cachedConfigOptions, 'thought_level'),
     [cachedConfigOptions],
   );
   const modeOption = useMemo(
@@ -139,14 +190,51 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
   );
 
   const [modelValue, setModelValue] = useState<string | null>(null);
+  const [thoughtValue, setThoughtValue] = useState<string | null>(null);
   const [modeValue, setModeValue] = useState<string | null>(null);
+  const modelProbeSeqRef = useRef(0);
 
-  // Reset model/mode selection when the agent changes — each agent has its
-  // own option set, so a stale value from another agent is meaningless.
+  // Reset model/thought/mode selection when the agent changes — each agent has
+  // its own option set, so stale values from another agent are meaningless.
   useEffect(() => {
     setModelValue(null);
+    setThoughtValue(null);
     setModeValue(null);
   }, [agentId]);
+
+  // Drop stale thought selection if switching models removed that option value.
+  useEffect(() => {
+    if (!thoughtValue) return;
+    if (!thoughtOption || !collectOptionValues(thoughtOption.options).has(thoughtValue)) {
+      setThoughtValue(null);
+    }
+  }, [thoughtOption, thoughtValue]);
+
+  const handleModelChange = useCallback(
+    (value: string) => {
+      setModelValue(value);
+      const activeAgentId = agentId ?? defaultAgentId;
+      if (!activeAgentId || !modelOption) return;
+      const client = getClient(activeAgentId);
+      if (!client) return;
+      const seq = ++modelProbeSeqRef.current;
+      void probeAgentConfigOptions(client, activeAgentId, cwd ?? defaultCwd ?? undefined, {
+        id: modelOption.id,
+        value,
+      }).then((updated) => {
+        if (seq !== modelProbeSeqRef.current || !updated) return;
+        const nextThought = findSelectByCategory(updated, 'thought_level');
+        if (!nextThought) {
+          setThoughtValue(null);
+          return;
+        }
+        setThoughtValue((prev) =>
+          prev && collectOptionValues(nextThought.options).has(prev) ? prev : null,
+        );
+      });
+    },
+    [agentId, defaultAgentId, modelOption, getClient, cwd, defaultCwd],
+  );
 
   const hasAgent = agentList.length > 0;
 
@@ -170,12 +258,16 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
   const handleWorkspaceChange = useCallback(
     (value: string) => {
       if (value === PICK_FOLDER_VALUE) {
-        void pickFolder();
+        if (readDirectory) {
+          setDirPickerOpen(true);
+        } else {
+          void pickFolder();
+        }
         return;
       }
       setCwd(value);
     },
-    [pickFolder],
+    [readDirectory, pickFolder],
   );
 
   // External send: create the session on submit, then send the first prompt
@@ -183,50 +275,81 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
   // usePrompt hook instance yet, so resolve the client the same way
   // useSessions/usePrompt do internally).
   const handleSend = useCallback(
-    async (blocks: ContentBlock[]) => {
+    async (blocks: ContentBlock[]): Promise<boolean> => {
       const activeAgentId = agentId ?? defaultAgentId;
-      if (!activeAgentId || submittingRef.current) return;
+      if (!activeAgentId || submittingRef.current) return false;
 
       submittingRef.current = true;
       setSubmitting(true);
       try {
         let activeCwd: string | null = cwd ?? defaultCwd;
         if (!activeCwd) {
+          if (readDirectory) {
+            setDirPickerOpen(true);
+            return false;
+          }
           activeCwd = await pickFolder();
         }
         // A session must always belong to a workspace. Cancelling the picker
-        // leaves the draft untouched so the user can try again later.
-        if (!activeCwd) return;
+        // leaves the draft and attachments untouched so the user can try again later.
+        if (!activeCwd) return false;
 
-        setComposerValue('');
         const id = await createSession(activeAgentId, activeCwd);
         setActiveSession(id);
         const client = getClient(activeAgentId);
         if (client) {
-          // Apply the user's model/mode selection before the first prompt.
-          // Both ride the configOption channel (category=model/mode select);
-          // failures are non-fatal — the turn still sends with the defaults.
+          // Compare user overrides against the FRESHLY CREATED session's actual
+          // configOptions (not the probe cache, which was mutated when picking a
+          // model!) so explicit model/thought/mode selections are never skipped.
+          const liveOptions = sessionStore.getState().sessions.get(id)?.configOptions ?? [];
+          const liveModel = findSelectByCategory(liveOptions, 'model') ?? modelOption;
+          const liveThought = findSelectByCategory(liveOptions, 'thought_level') ?? thoughtOption;
+          const liveMode = findSelectByCategory(liveOptions, 'mode') ?? modeOption;
           try {
-            if (modelOption && modelValue && modelValue !== modelOption.currentValue) {
-              await setSessionConfigOption(client, id, modelOption.id, modelValue);
+            const changedModel = Boolean(
+              liveModel && modelValue && modelValue !== liveModel.currentValue,
+            );
+            if (liveModel && modelValue && changedModel) {
+              await setSessionConfigOption(client, id, liveModel.id, modelValue);
             }
-            if (modeOption && modeValue && modeValue !== modeOption.currentValue) {
-              await setSessionConfigOption(client, id, modeOption.id, modeValue);
+            const refreshedOpts = sessionStore.getState().sessions.get(id)?.configOptions ?? liveOptions;
+            const currentThought = findSelectByCategory(refreshedOpts, 'thought_level') ?? liveThought;
+            if (
+              currentThought &&
+              thoughtValue &&
+              (thoughtValue !== currentThought.currentValue || changedModel)
+            ) {
+              await setSessionConfigOption(client, id, currentThought.id, thoughtValue);
+            }
+            if (liveMode && modeValue && modeValue !== liveMode.currentValue) {
+              await setSessionConfigOption(client, id, liveMode.id, modeValue);
             }
           } catch (cfgErr) {
-            console.warn('Failed to apply model/mode selection:', cfgErr);
+            console.warn('Failed to apply model/thought/mode selection:', cfgErr);
           }
-          await sendPrompt(client, id, blocks);
+          void sendPrompt(client, id, blocks).catch((err) => {
+            console.error('Failed to send initial prompt:', err);
+          });
         }
+        setComposerValue('');
         onSubmitted?.(id);
+        return true;
       } catch (err) {
         console.error('Failed to start new session:', err);
+        showToast({
+          kind: 'error',
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : isZh ? '发起新会话失败，请重试' : 'Failed to start session',
+        });
+        return false;
       } finally {
         submittingRef.current = false;
         setSubmitting(false);
       }
     },
-    [cwd, agentId, defaultCwd, defaultAgentId, pickFolder, createSession, setActiveSession, getClient, onSubmitted, modelOption, modelValue, modeOption, modeValue],
+    [cwd, agentId, defaultCwd, defaultAgentId, readDirectory, pickFolder, createSession, setActiveSession, getClient, onSubmitted, modelOption, modelValue, thoughtOption, thoughtValue, modeOption, modeValue, isZh],
   );
 
   const rootCls = [styles.acpNewSessionView, className || '']
@@ -262,63 +385,91 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
             onSend={handleSend}
             isStreaming={submitting}
             promptCapabilities={promptCapabilities}
+            availableCommands={availableCommands}
             placeholder={t('newSession.placeholder')}
+            workspaceCwd={cwd}
+            toolbarLeft={
+              <>
+                <Select
+                  className={styles.acpNewSessionViewSelect}
+                  borderless
+                  aria-label={t('newSession.selectWorkspace')}
+                  value={cwd ?? ''}
+                  placeholder={t('newSession.selectWorkspacePlaceholder')}
+                  onChange={handleWorkspaceChange}
+                  options={[
+                    ...workspaceList.map((ws) => ({
+                      value: ws.cwd,
+                      label: getWorkspaceName(ws.cwd),
+                    })),
+                    ...(openFilePicker || readDirectory
+                      ? [{ value: PICK_FOLDER_VALUE, label: t('newSession.pickFolder') }]
+                      : []),
+                  ]}
+                />
+                {agentList.length > 1 && (
+                  <Select
+                    className={styles.acpNewSessionViewSelect}
+                    borderless
+                    aria-label={t('newSession.selectAgent')}
+                    value={agentId ?? ''}
+                    onChange={setAgentId}
+                    options={agentList.map((a) => ({
+                      value: a.id,
+                      label: getAgentName(a),
+                    }))}
+                  />
+                )}
+                {modelOption && (
+                  <Select
+                    className={styles.acpNewSessionViewSelect}
+                    borderless
+                    aria-label={t('newSession.selectModel')}
+                    value={modelValue ?? modelOption.currentValue}
+                    onChange={handleModelChange}
+                    options={mapConfigOptions(modelOption.options)}
+                  />
+                )}
+                {thoughtOption && (
+                  <Select
+                    className={styles.acpNewSessionViewSelect}
+                    borderless
+                    aria-label={t('newSession.selectThoughtLevel')}
+                    value={thoughtValue ?? thoughtOption.currentValue}
+                    onChange={setThoughtValue}
+                    options={mapConfigOptions(thoughtOption.options, (label) =>
+                      t('newSession.thoughtLabel', { label }),
+                    )}
+                  />
+                )}
+                {modeOption && (
+                  <Select
+                    className={styles.acpNewSessionViewSelect}
+                    borderless
+                    aria-label={t('newSession.selectMode')}
+                    value={modeValue ?? modeOption.currentValue}
+                    onChange={setModeValue}
+                    options={mapConfigOptions(modeOption.options)}
+                  />
+                )}
+              </>
+            }
           />
         )}
-
-        {hasAgent && (
-          <div className={styles.acpNewSessionViewSelectors}>
-            <Select
-              className={styles.acpNewSessionViewSelect}
-              borderless
-              aria-label={t('newSession.selectWorkspace')}
-              value={cwd ?? ''}
-              placeholder={t('newSession.selectWorkspacePlaceholder')}
-              onChange={handleWorkspaceChange}
-              options={[
-                ...workspaceList.map((ws) => ({
-                  value: ws.cwd,
-                  label: getWorkspaceName(ws.cwd),
-                })),
-                ...(openFilePicker
-                  ? [{ value: PICK_FOLDER_VALUE, label: t('newSession.pickFolder') }]
-                  : []),
-              ]}
-            />
-            <Select
-              className={styles.acpNewSessionViewSelect}
-              borderless
-              aria-label={t('newSession.selectAgent')}
-              value={agentId ?? ''}
-              onChange={setAgentId}
-              options={agentList.map((a) => ({
-                value: a.id,
-                label: getAgentName(a),
-              }))}
-            />
-            {modelOption && (
-              <Select
-                className={styles.acpNewSessionViewSelect}
-                borderless
-                aria-label={t('newSession.selectModel')}
-                value={modelValue ?? modelOption.currentValue}
-                onChange={setModelValue}
-                options={mapConfigOptions(modelOption.options)}
-              />
-            )}
-            {modeOption && (
-              <Select
-                className={styles.acpNewSessionViewSelect}
-                borderless
-                aria-label={t('newSession.selectMode')}
-                value={modeValue ?? modeOption.currentValue}
-                onChange={setModeValue}
-                options={mapConfigOptions(modeOption.options)}
-              />
-            )}
-          </div>
-        )}
       </div>
+      {readDirectory && (
+        <DirectoryPickerModal
+          open={dirPickerOpen}
+          initialPath={cwd ?? defaultCwd ?? '/root'}
+          readDirectory={readDirectory}
+          createDirectory={createDirectory}
+          onSelect={(dir) => {
+            addWorkspace(dir);
+            setCwd(dir);
+          }}
+          onClose={() => setDirPickerOpen(false)}
+        />
+      )}
     </div>
   );
 }

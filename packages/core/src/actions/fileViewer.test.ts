@@ -74,4 +74,13 @@ describe('detectLanguage', () => {
     expect(detectLanguage('app.test.ts')).toBe('typescript');
     expect(detectLanguage('spec.bundle.js')).toBe('javascript');
   });
+
+  it('detects CUDA, XPU, config, and jsonl extensions', () => {
+    expect(detectLanguage('kernel.cu')).toBe('cpp');
+    expect(detectLanguage('kernel.cuh')).toBe('cpp');
+    expect(detectLanguage('op.xpu')).toBe('cpp');
+    expect(detectLanguage('nginx.conf')).toBe('ini');
+    expect(detectLanguage('events.jsonl')).toBe('json');
+    expect(detectLanguage('.bashrc')).toBe('shell');
+  });
 });

@@ -100,4 +100,41 @@ describe('explicit agent protocol', () => {
     expect(runner).toHaveBeenCalledOnce();
     expect(authenticate).not.toHaveBeenCalled();
   });
+
+  it('retains an already-aborted signal and fires onClose cleanly after disconnect()', async () => {
+    const outgoing = new TransformStream();
+    const incoming = new TransformStream();
+    const stream = { readable: outgoing.readable, writable: incoming.writable };
+    const peer = v1.agent()
+      .onRequest(v1.methods.agent.initialize, () => ({ protocolVersion: 1, agentInfo: { name: 'test', version: '1' } }))
+      .connect(stream);
+    const client = new AcpClient();
+    const onClose = vi.fn();
+    client.onClose(onClose);
+    cleanups.push(() => { client.disconnect(); peer.close(); });
+
+    await client.connect({
+      type: 'custom',
+      transport: {
+        connect: async () => ({ readable: incoming.readable, writable: outgoing.writable }),
+        disconnect: () => peer.close(),
+      },
+    }, 'v1');
+    await client.initialize();
+
+    expect(client.status).toBe('connected');
+    expect(client.signal?.aborted).toBe(false);
+
+    client.disconnect();
+
+    expect(client.status).toBe('disconnected');
+    expect(client.signal).toBeDefined();
+    expect(client.signal?.aborted).toBe(true);
+    expect(onClose).toHaveBeenCalledOnce();
+
+    // Calling disconnect() again is idempotent and preserves aborted signal.
+    client.disconnect();
+    expect(client.signal?.aborted).toBe(true);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

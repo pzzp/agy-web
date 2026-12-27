@@ -53,6 +53,57 @@ export class V1Adapter implements ProtocolAdapter {
         options.onSessionEvent?.({ sessionId: notification.sessionId, update: normalizeUpdate(notification.update), raw: { protocolVersion: 1, value: notification } });
         options.onSessionUpdate(notification);
       })
+      .onNotification(
+        '_acp/prompt_finished',
+        (raw: unknown) => raw as { sessionId?: string; stopReason?: string },
+        (ctx) => {
+          const sid = ctx.params?.sessionId;
+          if (typeof sid !== 'string' || !sid) return;
+          options.onSessionEvent?.({
+            sessionId: sid,
+            update: { type: 'unhandled', name: '_acp_prompt_finished', data: ctx.params },
+            raw: { protocolVersion: 1, value: ctx.params },
+          });
+        },
+      )
+      .onNotification(
+        '_acp/permission_resolved',
+        (raw: unknown) => raw as { sessionId?: string; toolCallId?: string },
+        (ctx) => {
+          const sid = ctx.params?.sessionId;
+          if (typeof sid !== 'string' || !sid) return;
+          const toolCallId =
+            typeof ctx.params?.toolCallId === 'string' && ctx.params.toolCallId
+              ? ctx.params.toolCallId
+              : undefined;
+          const update = {
+            sessionUpdate: '_acp_permission_resolved',
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+          };
+          const notification = {
+            sessionId: sid,
+            update,
+            protocolVersion: 1 as const,
+          };
+          options.onSessionEvent?.({
+            sessionId: sid,
+            update: { type: 'unhandled', name: '_acp_permission_resolved', data: ctx.params },
+            raw: { protocolVersion: 1, value: notification },
+          });
+          options.onSessionUpdate(notification as never);
+        },
+      )
+      .onNotification(
+        '_acp/activity_update',
+        (raw: unknown) => raw as { active?: Record<string, unknown> },
+        (ctx) => {
+          options.onSessionEvent?.({
+            sessionId: '__acp_global__',
+            update: { type: 'unhandled', name: '_acp_activity_update', data: ctx.params },
+            raw: { protocolVersion: 1, value: ctx.params },
+          });
+        },
+      )
       .onRequest(methods.client.session.requestPermission, (ctx) => {
         return options.onPermission({
           sessionId: ctx.params.sessionId,
@@ -91,8 +142,10 @@ export class V1Adapter implements ProtocolAdapter {
     };
   }
 
-  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
-    const response = await this.context.request(methods.agent.session.new, { cwd, mcpServers: toMcpServers(mcpServers) });
+  async newSession(cwd: string, mcpServers: McpServer[] = [], meta?: Record<string, unknown>): Promise<SessionCreated> {
+    const params: Record<string, unknown> = { cwd, mcpServers: toMcpServers(mcpServers) };
+    if (meta && Object.keys(meta).length > 0) params._meta = meta;
+    const response = await this.context.request(methods.agent.session.new, params as never);
     return { ...response, raw: { protocolVersion: 1, value: response } };
   }
 
@@ -101,8 +154,10 @@ export class V1Adapter implements ProtocolAdapter {
     return { ...response, raw: { protocolVersion: 1, value: response } };
   }
 
-  prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse> {
-    return this.context.request(methods.agent.session.prompt, { sessionId, prompt: prompt.map(toContent) });
+  prompt(sessionId: string, prompt: ContentBlock[], meta?: Record<string, unknown>): Promise<PromptResponse> {
+    const params: Record<string, unknown> = { sessionId, prompt: prompt.map(toContent) };
+    if (meta && Object.keys(meta).length > 0) params._meta = meta;
+    return this.context.request(methods.agent.session.prompt, params as never);
   }
 
   async cancel(sessionId: string): Promise<void> {

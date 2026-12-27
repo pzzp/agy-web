@@ -19,7 +19,7 @@ export function useAllAgentStatuses() {
   const agents = useAcpStore((s) => s.agents);
   const agentList = Array.from(agents.values());
 
-  const allConnected = agentList.every((a) => a.status === 'connected');
+  const allConnected = agentList.length > 0 && agentList.every((a) => a.status === 'connected');
   const anyConnecting = agentList.some((a) => a.status === 'connecting');
   const anyError = agentList.some((a) => a.status === 'error');
 

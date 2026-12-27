@@ -1,7 +1,8 @@
 import React from 'react';
-import { BgColorsOutlined, KeyOutlined, RobotOutlined } from '@ant-design/icons';
+import { BgColorsOutlined, ControlOutlined, KeyOutlined, RobotOutlined } from '@ant-design/icons';
 import { useI18n } from '../../i18n';
 import { AppearancePanel } from './AppearancePanel';
+import { AntigravityPanel } from './AntigravityPanel';
 import { AgentsPanel } from './AgentsPanel';
 import { KeyboardShortcutsPanel } from './KeyboardShortcutsPanel';
 import styles from './settings-view.module.scss';
@@ -36,12 +37,15 @@ export interface SettingsSectionDef {
 /** The built-in settings sections, in sidebar order. */
 export const SETTINGS_SECTIONS: SettingsSectionDef[] = [
   { id: 'appearance', labelKey: 'settingsView.sectionAppearance', icon: <BgColorsOutlined /> },
+  { id: 'antigravity', labelKey: 'settingsView.sectionAntigravity', icon: <ControlOutlined /> },
   { id: 'agents', labelKey: 'settingsView.sectionAgents', icon: <RobotOutlined /> },
   { id: 'shortcuts', labelKey: 'settingsView.sectionShortcuts', icon: <KeyOutlined /> },
 ];
 
 /** The active section when entering the settings view. */
 export const SETTINGS_SECTION_APPEARANCE = 'appearance';
+/** The Antigravity CLI configuration & quota section id. */
+export const SETTINGS_SECTION_ANTIGRAVITY = 'antigravity';
 
 /** The Agents management section id. WorkbenchShell jumps here from the
  * sidebar's Agents nav item. */
@@ -68,6 +72,8 @@ export function SettingsView({ activeSection = SETTINGS_SECTION_APPEARANCE, clas
   // this switch + SETTINGS_SECTIONS.
   const renderPanel = () => {
     switch (activeSection) {
+      case SETTINGS_SECTION_ANTIGRAVITY:
+        return <AntigravityPanel />;
       case SETTINGS_SECTION_AGENTS:
         return <AgentsPanel />;
       case SETTINGS_SECTION_SHORTCUTS:

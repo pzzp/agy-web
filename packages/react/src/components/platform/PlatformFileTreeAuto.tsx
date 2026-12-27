@@ -7,6 +7,7 @@ import {
   refreshNode,
 } from '@acp-components/core';
 import { usePlatform } from '../../context/PlatformContext';
+import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 
 type AcpStoreState = ReturnType<typeof acpStore.getState>;
 
@@ -67,9 +68,12 @@ export function PlatformFileTreeAuto() {
     const knownCwds = new Set<string>();
 
     // Register the directory reader for a workspace without triggering a load.
+    const wrappedReadDirectory = (dirPath: string) =>
+      readDirectory(dirPath, { showHidden: workbenchUiStore.getState().showHiddenFiles });
+
     const register = (cwd: string) => {
       knownCwds.add(cwd);
-      fileTreeStore.getState().initWorkspace(cwd, readDirectory);
+      fileTreeStore.getState().initWorkspace(cwd, wrappedReadDirectory);
     };
 
     // Load a workspace's root tree if it is not already loaded. Safe to call
@@ -119,8 +123,20 @@ export function PlatformFileTreeAuto() {
       lastActiveCwd = activeCwd;
     });
 
+    let lastShowHidden = workbenchUiStore.getState().showHiddenFiles;
+    const unsubHidden = workbenchUiStore.subscribe((ui) => {
+      if (ui.showHiddenFiles !== lastShowHidden) {
+        lastShowHidden = ui.showHiddenFiles;
+        const activeCwd = selectActiveCwd(acpStore.getState());
+        if (activeCwd) {
+          refreshFileTree(activeCwd).catch(() => {});
+        }
+      }
+    });
+
     return () => {
       unsubscribe();
+      unsubHidden();
       for (const cwd of knownCwds) {
         fileTreeStore.getState().removeWorkspace(cwd);
       }

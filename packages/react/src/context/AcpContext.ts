@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { AcpClient, AgentConfig, AgentConnection } from '@acp-components/core';
+import type { AcpClient, AgentConfig, AgentConnection, ReconnectAgentOptions } from '@acp-components/core';
 
 /**
  * Agent data-layer context: connection / session state for the configured
@@ -18,6 +18,7 @@ export interface AcpContextValue {
   agents: AgentConnection[];
   addAgent(config: AgentConfig): Promise<void>;
   removeAgent(agentId: string): Promise<void>;
+  reconnectAgent?(agentId: string, options?: ReconnectAgentOptions): Promise<void>;
   /**
    * Ids of agents supplied via the `AcpProvider` `agents` prop — the host's
    * built-in set. These are NOT user-managed: they cannot be removed through

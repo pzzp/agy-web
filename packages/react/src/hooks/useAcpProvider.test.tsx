@@ -15,7 +15,6 @@ function makeFakeProvider() {
     ready: false,
     _setReady(v: boolean) {
       _ready = v;
-      // @ts-expect-error readonly mirror — tests flip ready to simulate connect
       this.ready = v;
       for (const fn of readyListeners) fn();
     },
@@ -30,6 +29,7 @@ function makeFakeProvider() {
     getClient: vi.fn((agentId: string) => ({ id: agentId, __fake: true })),
     addAgent: vi.fn(async () => {}),
     removeAgent: vi.fn(async () => {}),
+    reconnectAgent: vi.fn(async () => {}),
   };
 }
 
@@ -71,7 +71,7 @@ beforeEach(() => {
   fakeProvider.getClient.mockClear();
   fakeProvider.addAgent.mockClear();
   fakeProvider.removeAgent.mockClear();
-  // @ts-expect-error readonly mirror — reset ready for the next test
+  fakeProvider.reconnectAgent.mockClear();
   fakeProvider.ready = false;
 });
 
@@ -112,5 +112,17 @@ describe('useAcpProvider — singleton lifecycle (StrictMode-safe)', () => {
     expect(result.current.isReady).toBe(false);
     act(() => fakeProvider._setReady(true));
     expect(result.current.isReady).toBe(true);
+  });
+
+  it('forwards optional ReconnectAgentOptions through reconnectAgent', async () => {
+    const { result, unmount } = renderHook(() => useAcpProvider({ agents: [] }));
+    const preserveSessionIds = new Set(['s1', 's2']);
+    await act(async () => {
+      await result.current.reconnectAgent('agy', { preserveSessionIds });
+    });
+    expect(fakeProvider.reconnectAgent).toHaveBeenCalledWith('agy', {
+      preserveSessionIds,
+    });
+    unmount();
   });
 });

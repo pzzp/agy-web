@@ -3,8 +3,16 @@ import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpCli
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, ToolCallState, ToolCallUpdate } from './types';
+import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, SessionEvent, SessionId, ToolCallState, ToolCallUpdate } from './types';
 import { mergeMetadata } from './protocol/metadata';
+import {
+  getClientTabId,
+  probeAgentConfigOptions,
+  registerSessionBatcherFlusher,
+  registerSessionSyncBufferController,
+  registerSessionUpdateResetHook,
+} from './actions/sessions';
+import { rebindAllQueuedPromptClients } from './actions/prompt';
 
 function generateMsgId(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -30,6 +38,24 @@ function isTextBlock(block: ContentBlock): block is ContentBlock & { type: 'text
   return block.type === 'text' && !('annotations' in block && block.annotations != null);
 }
 
+function extractStepsPlan(toolCall: ToolCallUpdate): Array<{ content: string; priority: string; status: string }> | null {
+  const name = toolCall.name ?? '';
+  const title = toolCall.title ?? '';
+  if (name !== 'update_steps' && title !== 'Run update_steps') return null;
+  const input = (toolCall.rawInput ?? (toolCall as Record<string, unknown>).args) as
+    | { steps?: Array<{ title?: unknown; status?: unknown }> }
+    | undefined;
+  if (!input || !Array.isArray(input.steps)) return null;
+  const entries: Array<{ content: string; priority: string; status: string }> = [];
+  for (const step of input.steps) {
+    if (!step || typeof step.title !== 'string') continue;
+    const rawStatus = typeof step.status === 'string' ? step.status : 'pending';
+    const status = rawStatus === 'done' ? 'completed' : rawStatus;
+    entries.push({ content: step.title, priority: 'medium', status });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
 function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
   const { title, kind, status, content, locations, canCancel, ...rest } = update;
   return {
@@ -43,6 +69,30 @@ function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
   };
 }
 
+export interface HostActivityEntry {
+  runningTasks: number;
+  runningSubagents: number;
+  activePrompt: boolean;
+  pendingPermission?: boolean;
+}
+
+export type HostActivityMap = Record<string, HostActivityEntry>;
+
+const hostActivityListeners = new Set<(active: HostActivityMap) => void>();
+
+export function subscribeHostActivity(listener: (active: HostActivityMap) => void): () => void {
+  hostActivityListeners.add(listener);
+  return () => {
+    hostActivityListeners.delete(listener);
+  };
+}
+
+export function emitHostActivityUpdate(active: HostActivityMap): void {
+  for (const listener of hostActivityListeners) {
+    listener(active);
+  }
+}
+
 export interface MultiAgentProviderOptions {
   /**
    * Initial built-in agent set supplied by the host (e.g. its default agent
@@ -53,6 +103,11 @@ export interface MultiAgentProviderOptions {
   agents?: AgentConfig[];
 }
 
+export interface ReconnectAgentOptions {
+  /** Session IDs to preserve across the page-1 refresh (e.g. visible split panes). */
+  preserveSessionIds?: ReadonlySet<SessionId>;
+}
+
 export interface MultiAgentProviderInstance {
   ready: boolean;
   subscribe(fn: () => void): () => void;
@@ -60,9 +115,10 @@ export interface MultiAgentProviderInstance {
   getClient(agentId: string): AcpClient | null;
   addAgent(config: AgentConfig): Promise<void>;
   removeAgent(agentId: string): Promise<void>;
+  reconnectAgent(agentId: string, options?: ReconnectAgentOptions): Promise<void>;
 }
 
-function setupSessionUpdateHandler(client: AcpClient): () => void {
+function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => void {
   // 追踪每个 session+role 的当前 messageId
   // 只有连续的同类型 chunk 才复用，中间插入其他类型消息时清除缓存
   const lastMsgIdBySession = new Map<string, Record<string, string>>();
@@ -82,10 +138,15 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     /** Keyed by "messageId:role:batchType" */
     buffer: Map<string, ChunkBatch>;
     timer: ReturnType<typeof setTimeout> | null;
+    unregister: () => void;
   }
   /** 仅持有「有待 flush 文本」的 session，flush 后即移除，避免长期驻留泄漏。 */
   const batchers = new Map<string, SessionBatcher>();
+  const syncBuffers = new Map<string, SessionEvent[]>();
+  const hiddenTabBuffers = new Map<string, SessionEvent[]>();
+  const MAX_HIDDEN_TAB_BUFFERED_EVENTS = 5000;
   const activeForeground = new Map<string, number>();
+  const lastAgentStreamAtBySession = new Map<string, number>();
 
   function makeBatchKey(messageId: string, role: string, batchType: 'content' | 'thought'): string {
     return `${messageId}:${role}:${batchType}`;
@@ -99,8 +160,9 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
       clearTimeout(batcher.timer);
       batcher.timer = null;
     }
+    batchers.delete(sessionId);
+    batcher.unregister();
     if (batcher.buffer.size === 0) {
-      batchers.delete(sessionId);
       return;
     }
 
@@ -119,7 +181,6 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
       }
     }
     batcher.buffer.clear();
-    batchers.delete(sessionId);
   }
 
   function scheduleFlush(sessionId: string, batcher: SessionBatcher): void {
@@ -141,7 +202,8 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
   ): void {
     let batcher = batchers.get(sessionId);
     if (!batcher) {
-      batcher = { buffer: new Map(), timer: null };
+      const unregister = registerSessionBatcherFlusher(sessionId, () => flushSessionBatcher(sessionId));
+      batcher = { buffer: new Map(), timer: null, unregister };
       batchers.set(sessionId, batcher);
     }
     const key = makeBatchKey(messageId, role, batchType);
@@ -154,6 +216,19 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     scheduleFlush(sessionId, batcher);
   }
 
+  /** Discard pending buffered text for a session without committing it (used before reload reset). */
+  function discardSessionBatcher(sessionId: string): void {
+    const batcher = batchers.get(sessionId);
+    if (!batcher) return;
+    if (batcher.timer) {
+      clearTimeout(batcher.timer);
+      batcher.timer = null;
+    }
+    batchers.delete(sessionId);
+    batcher.unregister();
+    batcher.buffer.clear();
+  }
+
   /** Teardown：冲掉所有 session 的待处理文本（防丢失）并清空 timer（防泄漏/串扰）。 */
   function destroyAllBatchers(): void {
     for (const sessionId of [...batchers.keys()]) {
@@ -161,6 +236,15 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     }
     batchers.clear();
   }
+
+  const unsubResetHook = registerSessionUpdateResetHook((sid) => {
+    discardSessionBatcher(sid);
+    syncBuffers.delete(sid);
+    hiddenTabBuffers.delete(sid);
+    lastMsgIdBySession.delete(sid);
+    activeForeground.delete(sid);
+    lastAgentStreamAtBySession.delete(sid);
+  });
 
   function resolveMsgId(sessionId: string, role: string, messageId?: string): string {
     // 如果 chunk 自带 messageId，直接使用并更新缓存
@@ -171,8 +255,28 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     }
 
     // 尝试从缓存复用
-    const tracked = lastMsgIdBySession.get(sessionId)?.[role];
+    const sessionCache = lastMsgIdBySession.get(sessionId);
+    const tracked = sessionCache?.[role];
     if (tracked) return tracked;
+
+    // On a fresh handler (e.g. right after in-place reconnect or IndexedDB
+    // hydration mid-stream), seamlessly continue the trailing agent/thought
+    // message bubble instead of splitting the interrupted paragraph into two.
+    if (!sessionCache && (role === 'agent' || role === 'thought')) {
+      const msgs = sessionStore.getState().sessions.get(sessionId)?.messages;
+      const lastMsg = msgs && msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
+      const lastPart = lastMsg?.parts[lastMsg.parts.length - 1];
+      const expectedPartType = role === 'thought' ? 'thought' : 'content';
+      if (
+        lastMsg &&
+        lastMsg.role === 'agent' &&
+        !lastMsg.stopReason &&
+        lastPart?.type === expectedPartType
+      ) {
+        lastMsgIdBySession.set(sessionId, { [role]: lastMsg.id });
+        return lastMsg.id;
+      }
+    }
 
     // 缓存中没有，生成新 ID 并缓存
     const newId = generateMsgId();
@@ -185,7 +289,6 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     const cache = lastMsgIdBySession.get(sessionId);
     if (!cache) return;
     for (const role of roles) delete cache[role];
-    if (Object.keys(cache).length === 0) lastMsgIdBySession.delete(sessionId);
   }
 
   function trackForeground(sessionId: string, activity: ForegroundActivity | null): void {
@@ -206,15 +309,329 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
     }
   }
 
-  const unsubSession = client.onSessionEvent(({ sessionId, update, raw }) => {
+  function isUnloadedSessionIgnoringTranscript(sessionId: string): boolean {
+    const sess = sessionStore.getState().sessions.get(sessionId);
+    if (sess?.isLoadingHistory || sess?.isSyncing) return false;
+    for (const ws of acpStore.getState().workspaces.values()) {
+      const meta = ws.sessions.get(sessionId);
+      if (meta) return !meta.loaded;
+    }
+    return false;
+  }
+
+  function canAdvanceSyncCursor(sessionId: string): boolean {
+    const sess = sessionStore.getState().sessions.get(sessionId);
+    // During full/tail history reload (`isLoadingHistory`), updates may arrive
+    // with out-of-order metadata seqs (e.g. latest `usage_update` alongside
+    // earlier rounds); the authoritative final `syncCursor` is set once the
+    // load RPC completes.
+    if (sess?.isLoadingHistory) return false;
+    // Never advance `syncCursor` past events that are still queued unapplied in
+    // `hiddenTabBuffers` (e.g. a trailing `config_option_update` or `session_info`
+    // arriving while the tab is hidden), otherwise draining the buffer on tab
+    // resume would deduplicate and silently drop the entire buffered turn.
+    if ((hiddenTabBuffers.get(sessionId)?.length ?? 0) > 0) return false;
+    if (sess?.isSyncing) return true;
+    for (const ws of acpStore.getState().workspaces.values()) {
+      const meta = ws.sessions.get(sessionId);
+      if (meta) return Boolean(meta.loaded);
+    }
+    return false;
+  }
+
+  function extractSyncMeta(raw: unknown): { epoch: string; generation: number; seq: number } | null {
+    const val = (raw as { value?: { _meta?: { acpSync?: unknown } } } | null | undefined)?.value;
+    const sync = val?._meta?.acpSync as
+      | { epoch?: unknown; generation?: unknown; seq?: unknown }
+      | undefined;
+    if (
+      sync &&
+      typeof sync.epoch === 'string' &&
+      sync.epoch &&
+      typeof sync.generation === 'number' &&
+      typeof sync.seq === 'number'
+    ) {
+      return { epoch: sync.epoch, generation: sync.generation, seq: sync.seq };
+    }
+    return null;
+  }
+
+  function isTranscriptBufferableWhileHidden(update: SessionEvent['update']): boolean {
+    switch (update.type) {
+      case 'message':
+      case 'message_chunk':
+      case 'tool_call':
+      case 'tool_content':
+      case 'plan':
+      case 'plan_removed':
+      case 'notice':
+      case 'usage':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  function drainHiddenTabBuffer(sessionId: string): void {
+    const queued = hiddenTabBuffers.get(sessionId);
+    if (!queued || queued.length === 0) return;
+    hiddenTabBuffers.delete(sessionId);
+    for (const ev of queued) {
+      applySessionEvent(ev);
+    }
+    flushSessionBatcher(sessionId);
+  }
+
+  function drainAllHiddenTabBuffers(): void {
+    for (const sid of [...hiddenTabBuffers.keys()]) {
+      drainHiddenTabBuffer(sid);
+    }
+  }
+
+  const unsubSyncBuffer = registerSessionSyncBufferController({
+    drainHidden: (sid) => {
+      drainHiddenTabBuffer(sid);
+    },
+    begin: (sid) => {
+      drainHiddenTabBuffer(sid);
+      syncBuffers.set(sid, []);
+    },
+    commit: (sid) => {
+      const queued = syncBuffers.get(sid);
+      syncBuffers.delete(sid);
+      if (!queued || queued.length === 0) return;
+      for (const ev of queued) {
+        applySessionEvent(ev);
+      }
+      flushSessionBatcher(sid);
+    },
+    discard: (sid) => {
+      syncBuffers.delete(sid);
+    },
+  });
+
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
+      drainAllHiddenTabBuffers();
+    }
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  const applySessionEvent = ({ sessionId, update, raw }: SessionEvent) => {
     const store = sessionStore.getState();
+    const currentBeforeApply = store.sessions.get(sessionId);
+    const incomingSync = extractSyncMeta(raw);
+    if (incomingSync && !currentBeforeApply?.isLoadingHistory) {
+      const existingCursor = currentBeforeApply?.syncCursor;
+      if (
+        existingCursor &&
+        existingCursor.epoch === incomingSync.epoch &&
+        existingCursor.generation === incomingSync.generation &&
+        incomingSync.seq <= existingCursor.seq
+      ) {
+        // Deduplicate already-applied sequenced update (e.g. overlap between live
+        // delivery and incremental sync replay).
+        return;
+      }
+    }
     if (update.type === 'unhandled') {
+      const rawObj = raw as {
+        sessionUpdate?: string;
+        toolCallId?: unknown;
+        value?: { update?: { sessionUpdate?: string; toolCallId?: unknown } };
+      } | null | undefined;
+      if (update.name === '_acp_activity_update') {
+        const rawActive =
+          update.data && typeof update.data === 'object' && 'active' in update.data
+            ? (update.data as { active?: unknown }).active
+            : undefined;
+        if (rawActive && typeof rawActive === 'object' && !Array.isArray(rawActive)) {
+          const normalized: HostActivityMap = {};
+          for (const [sid, val] of Object.entries(rawActive as Record<string, unknown>)) {
+            if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+            const rec = val as Record<string, unknown>;
+            normalized[sid] = {
+              runningTasks: typeof rec.runningTasks === 'number' ? rec.runningTasks : 0,
+              runningSubagents: typeof rec.runningSubagents === 'number' ? rec.runningSubagents : 0,
+              activePrompt: Boolean(rec.activePrompt),
+              ...(rec.pendingPermission ? { pendingPermission: true } : {}),
+            };
+          }
+          emitHostActivityUpdate(normalized);
+        }
+        return;
+      }
+      const isPermissionResolved =
+        update.name === '_acp_permission_resolved' ||
+        rawObj?.sessionUpdate === '_acp_permission_resolved' ||
+        rawObj?.value?.update?.sessionUpdate === '_acp_permission_resolved';
+      if (isPermissionResolved) {
+        const rawToolCallId =
+          (update.data && typeof update.data === 'object' && 'toolCallId' in update.data
+            ? (update.data as { toolCallId?: unknown }).toolCallId
+            : undefined) ??
+          rawObj?.toolCallId ??
+          rawObj?.value?.update?.toolCallId;
+        const toolCallId =
+          typeof rawToolCallId === 'string' && rawToolCallId ? rawToolCallId : undefined;
+        store.dismissPendingPermissionsLocally(sessionId, toolCallId);
+        return;
+      }
+      const isSyncCursorAck =
+        update.name === '_acp_sync_cursor' ||
+        rawObj?.sessionUpdate === '_acp_sync_cursor' ||
+        rawObj?.value?.update?.sessionUpdate === '_acp_sync_cursor';
+      if (isSyncCursorAck) {
+        if (incomingSync && canAdvanceSyncCursor(sessionId)) {
+          store.ensureSession(sessionId);
+          store.setSyncCursor(sessionId, {
+            epoch: incomingSync.epoch,
+            generation: incomingSync.generation,
+            seq: incomingSync.seq,
+            clientId: getClientTabId(),
+          });
+        }
+        return;
+      }
       store.ensureSession(sessionId);
+      const isPromptFinished =
+        update.name === '_acp_prompt_finished' ||
+        rawObj?.sessionUpdate === '_acp_prompt_finished' ||
+        rawObj?.value?.update?.sessionUpdate === '_acp_prompt_finished';
+      if (isPromptFinished) {
+        flushSessionBatcher(sessionId);
+        store.commitPendingSteers(sessionId);
+        const stopReason =
+          (update.data && typeof update.data === 'object' && 'stopReason' in update.data
+            ? (update.data as { stopReason?: unknown }).stopReason
+            : undefined);
+        if (typeof stopReason === 'string' && stopReason && stopReason !== 'end_turn') {
+          store.setStopReason(sessionId, stopReason);
+        }
+        store.setIsStreaming(sessionId, false);
+        return;
+      }
       store.retainProtocolUpdate(sessionId, { sessionId, update, raw });
       return;
     }
+    if (
+      (update.type === 'message' ||
+        update.type === 'message_chunk' ||
+        update.type === 'tool_call' ||
+        update.type === 'tool_content' ||
+        update.type === 'plan' ||
+        update.type === 'plan_removed' ||
+        update.type === 'notice') &&
+      isUnloadedSessionIgnoringTranscript(sessionId)
+    ) {
+      return;
+    }
     store.ensureSession(sessionId);
+    if (incomingSync && canAdvanceSyncCursor(sessionId)) {
+      store.setSyncCursor(sessionId, {
+        epoch: incomingSync.epoch,
+        generation: incomingSync.generation,
+        seq: incomingSync.seq,
+        clientId: getClientTabId(),
+      });
+    }
     const snapshot = sessionStore.getState().sessions.get(sessionId)!;
+
+    // CLI-style Steer timeline: keep pending steer prompts in the buffer bar
+    // while prior tool calls/streaming finish, then commit them into `messages`
+    // right before the next model step (new thought, new agent message after
+    // prior tools complete or idle wait, new tool call, or usage update) so the
+    // transcript renders clean alternating user -> agent turns.
+    let committedSteers = false;
+    if (snapshot.pendingSteers.length > 0 && !snapshot.isLoadingHistory) {
+      const anyInitialToolRunning = snapshot.pendingSteers.some((st) =>
+        st.activeToolCallIdsAtSend.some((tcId) => {
+          const tc = snapshot.pendingToolCalls.get(tcId);
+          return tc && (tc.status === 'pending' || tc.status === 'in_progress');
+        }),
+      );
+      let shouldCommitSteers = false;
+      if (update.type === 'tool_call') {
+        const isPreExistingTool =
+          snapshot.pendingToolCalls.has(update.toolCall.toolCallId) ||
+          snapshot.pendingSteers.some((st) =>
+            st.activeToolCallIdsAtSend.includes(update.toolCall.toolCallId),
+          );
+        // A brand-new tool call (e.g. `manage_task` invoked while a background
+        // `run_command` stays `in_progress`) proves the model entered a new
+        // ReAct step and has already absorbed the steer.
+        if (!isPreExistingTool) {
+          shouldCommitSteers = true;
+        }
+      } else if (
+        (update.type === 'message' || update.type === 'message_chunk') &&
+        (update.entity === 'thought' || update.entity === 'agent')
+      ) {
+        const lastMsg = snapshot.messages[snapshot.messages.length - 1];
+        const lastPart = lastMsg?.parts[lastMsg.parts.length - 1];
+        const lastMsgHasToolCall = Boolean(
+          lastMsg?.parts.some((p) => p.type === 'tool_calls'),
+        );
+        const newProtocolMsg =
+          update.messageId !== undefined &&
+          lastMsg?.protocolMessageId !== undefined &&
+          update.messageId !== lastMsg.protocolMessageId;
+        const earliestSteerSentAt = snapshot.pendingSteers.reduce(
+          (min, st) => Math.min(min, st.sentAt),
+          Infinity,
+        );
+        const lastStreamAt = lastAgentStreamAtBySession.get(sessionId);
+        // If the agent had already gone quiet before the steer was sent (e.g.
+        // finished its reply and was waiting on a background task), any new
+        // thought or agent message chunk is a fresh turn answering the steer.
+        const agentWasIdleBeforeSteer =
+          lastStreamAt === undefined || earliestSteerSentAt - lastStreamAt >= 1500;
+
+        if (!anyInitialToolRunning) {
+          const crossedToolBoundary = snapshot.pendingSteers.some(
+            (st) => st.activeToolCallIdsAtSend.length > 0,
+          );
+          if (
+            crossedToolBoundary ||
+            update.entity === 'thought' ||
+            lastMsgHasToolCall ||
+            newProtocolMsg ||
+            agentWasIdleBeforeSteer
+          ) {
+            shouldCommitSteers = true;
+          }
+        } else if (
+          newProtocolMsg ||
+          lastMsgHasToolCall ||
+          (update.entity === 'thought' && lastPart?.type !== 'thought') ||
+          agentWasIdleBeforeSteer
+        ) {
+          // Even when an initial tool remains `in_progress` (such as an async
+          // background `run_command` task), a fresh thought, post-tool reply,
+          // new protocol message, or response after an idle gap proves the
+          // model woke up and started a new step for the steer.
+          shouldCommitSteers = true;
+        }
+      } else if (update.type === 'usage' && !anyInitialToolRunning) {
+        shouldCommitSteers = true;
+      }
+      if (shouldCommitSteers) {
+        flushSessionBatcher(sessionId);
+        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
+        store.commitPendingSteers(sessionId);
+        committedSteers = true;
+      }
+    }
+
+    if (
+      (update.type === 'message' || update.type === 'message_chunk') &&
+      (update.entity === 'thought' || update.entity === 'agent')
+    ) {
+      lastAgentStreamAtBySession.set(sessionId, Date.now());
+    }
+
     switch (update.type) {
       case 'message':
       case 'message_chunk': {
@@ -223,9 +640,56 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
         const thought = entity === 'thought';
         if (update.type === 'message_chunk' && !update.replaceable) {
           clearMsgIdCache(sessionId, ...['user', 'agent', 'thought'].filter((key) => key !== entity));
+          // In ACP v1 history replay, agents such as `agy acp` emit one
+          // `user_message_chunk` per USER_INPUT step without a `messageId`.
+          // If two user messages arrive back-to-back without an agent turn in
+          // between (e.g. an initial prompt followed by a typo correction),
+          // start a new user message once the current cached user message
+          // already contains a text block, while still keeping `[image, text]`
+          // blocks from the same user turn grouped together.
+          if (entity === 'user' && !messageId) {
+            const existingUserId = lastMsgIdBySession.get(sessionId)?.user;
+            if (existingUserId) {
+              const existingKey = makeBatchKey(existingUserId, 'user', 'content');
+              const hasBatchedText = Boolean(batchers.get(sessionId)?.buffer.has(existingKey));
+              const existingMsg = sessionStore
+                .getState()
+                .sessions.get(sessionId)
+                ?.messages.find((m) => m.id === existingUserId);
+              const hasCommittedText = Boolean(
+                existingMsg?.parts.some(
+                  (p) => p.type === 'content' && p.content.some((b) => b.type === 'text'),
+                ),
+              );
+              if (hasBatchedText || hasCommittedText) {
+                flushSessionBatcher(sessionId);
+                clearMsgIdCache(sessionId, 'user');
+              }
+            }
+          }
+          if (entity === 'user' && messageId) {
+            const currentSess = sessionStore.getState().sessions.get(sessionId);
+            const alreadyPresent = Boolean(
+              currentSess &&
+                (currentSess.messages.some((m) => m.role === 'user' && m.id === messageId) ||
+                  currentSess.pendingSteers.some((st) => st.id === messageId)),
+            );
+            if (alreadyPresent) {
+              // Idempotent echo of a locally created optimistic user message / pending steer.
+              break;
+            }
+          }
           const id = resolveMsgId(sessionId, entity, messageId);
           if (isTextBlock(update.content)) {
-            enqueueTextChunk(sessionId, id, role, thought ? 'thought' : 'content', update.content.text);
+            if (committedSteers) {
+              // Apply the triggering chunk synchronously in the same event tick as
+              // `commitPendingSteers` so React batches the steer-bar unmount, the
+              // committed user bubble, and the first agent reply into one paint frame.
+              if (thought) store.appendThought(sessionId, id, role, update.content);
+              else store.appendContent(sessionId, id, role, update.content);
+            } else {
+              enqueueTextChunk(sessionId, id, role, thought ? 'thought' : 'content', update.content.text);
+            }
           } else {
             flushSessionBatcher(sessionId);
             if (thought) store.appendThought(sessionId, id, role, update.content);
@@ -265,6 +729,21 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
         if (update.patchMetadata && patch._meta !== undefined) patch._meta = mergeMetadata(existing?._meta, patch._meta);
         if (existing) store.updateToolCall(sessionId, toolCallId, patch);
         else if (update.create) store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
+        const stepPlan = extractStepsPlan(update.toolCall);
+        if (stepPlan) {
+          const prevPlan = sessionStore.getState().sessions.get(sessionId)?.plan ?? [];
+          const unchanged =
+            prevPlan.length === stepPlan.length &&
+            prevPlan.every(
+              (p, idx) =>
+                p.content === stepPlan[idx].content &&
+                p.status === stepPlan[idx].status &&
+                p.priority === stepPlan[idx].priority,
+            );
+          if (!unchanged) {
+            store.setPlan(sessionId, stepPlan);
+          }
+        }
         break;
       }
       case 'tool_content':
@@ -288,7 +767,12 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
       }
       case 'terminal_output': store.appendTerminalOutput(sessionId, update.terminalId, update.data); break;
       case 'config': store.setConfigOptions(sessionId, update.options); break;
-      case 'commands': store.setAvailableCommands(sessionId, update.commands); break;
+      case 'commands':
+        store.setAvailableCommands(sessionId, update.commands);
+        if (agentId && update.commands.length > 0) {
+          acpStore.getState().updateAgent(agentId, { availableCommands: update.commands });
+        }
+        break;
       case 'usage':
         store.setUsage(sessionId, update.patch ? {
           ...update.usage,
@@ -296,12 +780,28 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
           _meta: mergeMetadata(snapshot.usage?._meta, update.usage._meta),
         } : update.usage);
         break;
-      case 'session_info':
-        acpStore.getState().updateSession(sessionId, {
-          ...('title' in update && { title: update.title ?? undefined }),
-          ...('updatedAt' in update && { updatedAt: update.updatedAt ?? undefined }),
-        });
+      case 'session_info': {
+        const updatePayload: { title?: string; updatedAt?: string } = {};
+        if ('title' in update) updatePayload.title = update.title ?? undefined;
+        if ('updatedAt' in update && update.updatedAt) {
+          const existingMeta = (() => {
+            for (const ws of acpStore.getState().workspaces.values()) {
+              const found = ws.sessions.get(sessionId);
+              if (found) return found;
+            }
+            return undefined;
+          })();
+          const existingMs = existingMeta?.updatedAt ? Date.parse(existingMeta.updatedAt) : NaN;
+          const incomingMs = Date.parse(update.updatedAt);
+          if (Number.isNaN(existingMs) || (!Number.isNaN(incomingMs) && incomingMs >= existingMs)) {
+            updatePayload.updatedAt = update.updatedAt;
+          }
+        }
+        if (Object.keys(updatePayload).length > 0) {
+          acpStore.getState().updateSession(sessionId, updatePayload);
+        }
         break;
+      }
       case 'notice':
         flushSessionBatcher(sessionId);
         store.addMessage(sessionId, { id: generateMsgId(), role: 'agent', timestamp: Date.now(),
@@ -312,17 +812,61 @@ function setupSessionUpdateHandler(client: AcpClient): () => void {
         store.updateSubagent(sessionId, update.subagent);
         break;
     }
+  };
+
+  const unsubSession = client.onSessionEvent((event) => {
+    const syncQueue = syncBuffers.get(event.sessionId);
+    if (syncQueue) {
+      syncQueue.push(event);
+      return;
+    }
+
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden' &&
+      isTranscriptBufferableWhileHidden(event.update) &&
+      !sessionStore.getState().sessions.get(event.sessionId)?.isLoadingHistory
+    ) {
+      if (isUnloadedSessionIgnoringTranscript(event.sessionId)) return;
+      let q = hiddenTabBuffers.get(event.sessionId);
+      if (!q) {
+        q = [];
+        hiddenTabBuffers.set(event.sessionId, q);
+      }
+      q.push(event);
+      if (q.length >= MAX_HIDDEN_TAB_BUFFERED_EVENTS) {
+        drainHiddenTabBuffer(event.sessionId);
+      }
+      return;
+    }
+
+    if (
+      hiddenTabBuffers.has(event.sessionId) &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    ) {
+      drainHiddenTabBuffer(event.sessionId);
+    }
+
+    applySessionEvent(event);
   });
 
   const unsubClose = client.onClose(() => {
+    drainAllHiddenTabBuffers();
     const store = sessionStore.getState();
     for (const sessionId of activeForeground.keys()) store.setForegroundState(sessionId, 'unconfirmed');
     activeForeground.clear();
   });
 
   return () => {
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    unsubSyncBuffer();
+    unsubResetHook();
     unsubClose();
     unsubSession();
+    drainAllHiddenTabBuffers();
+    syncBuffers.clear();
     destroyAllBatchers();
   };
 }
@@ -335,6 +879,7 @@ export function createAcpProvider(
 ): MultiAgentProviderInstance {
   const { agents = [] } = options;
   const scopedClientRegistry = new Map<string, AcpClient>();
+  const scopedConfigRegistry = new Map<string, AgentConfig>();
   const scopedCleanupFns = new Map<string, () => void>();
   let permissionIdCounter = 0;
 
@@ -402,6 +947,7 @@ export function createAcpProvider(
   }
 
   async function connectAgent(config: AgentConfig): Promise<void> {
+    scopedConfigRegistry.set(config.id, config);
     const client = new AcpClient(host, config.id);
 
     // Inject the host stdio transport factory before connecting so `{ type:
@@ -421,7 +967,7 @@ export function createAcpProvider(
     });
 
     // Session update handler
-    const unsubSession = setupSessionUpdateHandler(client);
+    const unsubSession = setupSessionUpdateHandler(client, config.id);
 
     // Permission handler (also wires the `onClose` reject-all cleanup)
     const unsubPermission = scopedSetupPermissionHandler(client);
@@ -436,6 +982,13 @@ export function createAcpProvider(
     await client.connect(config.transport, config.protocol);
     const initRes = await client.initialize(config.clientInfo);
 
+    const bridgeMeta = (
+      initRes._meta as { acpBridge?: { epoch?: unknown; incrementalSync?: unknown } } | null | undefined
+    )?.acpBridge;
+    if (bridgeMeta?.incrementalSync === true && typeof client.extNotification === 'function') {
+      void client.extNotification('_acp/client/register', { clientId: getClientTabId() }).catch(() => {});
+    }
+
     acpStore.getState().updateAgent(config.id, {
       agentInfo: client.agentInfo,
       capabilities: client.capabilities,
@@ -444,6 +997,10 @@ export function createAcpProvider(
       protocolVersion: client.protocolVersion ?? undefined,
       hasSession: client.hasSession,
     });
+
+    if (!acpStore.getState().agents.get(config.id)?.configOptions?.length) {
+      void probeAgentConfigOptions(client, config.id);
+    }
 
     console.log(`Agent ${config.id} connected successfully.`);
   }
@@ -456,30 +1013,53 @@ export function createAcpProvider(
   }
 
   // Auto-refresh sessions when new workspaces are added
-  const knownCwds = new Set<string>();
+  const knownCwds = new Set<string>(acpStore.getState().workspaces.keys());
+  const listedCwdsByAgent = new Map<string, Set<string>>();
+
+  function getListedSet(agentId: string): Set<string> {
+    let set = listedCwdsByAgent.get(agentId);
+    if (!set) {
+      set = new Set<string>();
+      listedCwdsByAgent.set(agentId, set);
+    }
+    return set;
+  }
 
   function refreshWorkspaceSessions(cwd: string): void {
-    const ws = acpStore.getState().workspaces.get(cwd);
     for (const [agentId, client] of scopedClientRegistry) {
       if (!client.hasSession && !client.capabilities?.sessionCapabilities?.list) continue;
-      // Skip if this workspace already has sessions for this agent
-      if (ws) {
-        let hasSessions = false;
-        for (const s of ws.sessions.values()) {
-          if (s.agentId === agentId) {
-            hasSessions = true;
-            break;
-          }
-        }
-        if (hasSessions) continue;
-      }
+      const listed = getListedSet(agentId);
+      if (listed.has(cwd)) continue;
+      listed.add(cwd);
       client.listSessions(undefined, cwd).then((res) => {
         acpStore.getState().setSessions(res.sessions, agentId, cwd);
         if (res.nextCursor != null) {
           acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
         }
-      }).catch(() => { });
+      }).catch(() => {
+        listed.delete(cwd);
+      });
     }
+  }
+
+  function prioritizedKnownCwds(): string[] {
+    const state = acpStore.getState();
+    const activeSid = state.activeSessionId;
+    let activeCwd: string | null = null;
+    if (activeSid) {
+      for (const [cwd, ws] of state.workspaces) {
+        if (ws.sessions.has(activeSid)) {
+          activeCwd = cwd;
+          break;
+        }
+      }
+    }
+    const ordered: string[] = [];
+    if (activeCwd && knownCwds.has(activeCwd)) ordered.push(activeCwd);
+    for (const cwd of knownCwds) {
+      if (cwd !== activeCwd) ordered.push(cwd);
+    }
+    return ordered;
   }
 
   // Register all agents in store and connect them in parallel
@@ -503,8 +1083,9 @@ export function createAcpProvider(
   )).then(() => {
     ready = true;
     notify();
-    // Refresh sessions for all existing workspaces once agents are connected
-    for (const cwd of knownCwds) {
+    // Refresh sessions for all existing workspaces once agents are connected,
+    // prioritizing the active session's workspace first.
+    for (const cwd of prioritizedKnownCwds()) {
       refreshWorkspaceSessions(cwd);
     }
   }).catch((err) => {
@@ -525,6 +1106,9 @@ export function createAcpProvider(
     for (const cwd of knownCwds) {
       if (!state.workspaces.has(cwd)) {
         knownCwds.delete(cwd);
+        for (const listed of listedCwdsByAgent.values()) {
+          listed.delete(cwd);
+        }
       }
     }
   });
@@ -551,13 +1135,16 @@ export function createAcpProvider(
     // in this workspace" guard makes it a no-op for the already-loaded ones).
     const client = scopedClientRegistry.get(config.id);
     if (client?.hasSession || client?.capabilities?.sessionCapabilities?.list) {
-      for (const cwd of knownCwds) {
+      const listed = getListedSet(config.id);
+      for (const cwd of prioritizedKnownCwds()) {
+        listed.add(cwd);
         client.listSessions(undefined, cwd).then((res) => {
           acpStore.getState().setSessions(res.sessions, config.id, cwd);
           if (res.nextCursor != null) {
             acpStore.getState().appendSessions([], config.id, cwd, res.nextCursor);
           }
         }).catch((err) => {
+          listed.delete(cwd);
           console.error(`Agent ${config.id} session list failed for ${cwd}:`, err);
         });
       }
@@ -576,12 +1163,90 @@ export function createAcpProvider(
       cleanup();
       scopedCleanupFns.delete(agentId);
     }
+    scopedConfigRegistry.delete(agentId);
+    listedCwdsByAgent.delete(agentId);
 
     acpStore.getState().removeAgent(agentId);
     // The agent's skill catalog (skillStore.skillsByAgent) is per-agent and
     // not cleaned by acpStore.removeAgent — drop it here so the Map doesn't
     // grow unbounded as agents are added and removed over time.
     skillStore.getState().removeAgentSkills(agentId);
+  }
+
+  async function reconnectAgent(agentId: string, options?: ReconnectAgentOptions): Promise<void> {
+    const config = scopedConfigRegistry.get(agentId);
+    if (!config) return;
+
+    const initialQueuedSessionIds = new Set<SessionId>();
+    for (const [sid, data] of sessionStore.getState().sessions) {
+      if (data.queuedMessages.length > 0) {
+        initialQueuedSessionIds.add(sid);
+      }
+    }
+
+    const prevClient = scopedClientRegistry.get(agentId);
+    if (prevClient) {
+      prevClient.disconnect();
+      scopedClientRegistry.delete(agentId);
+    }
+    const prevCleanup = scopedCleanupFns.get(agentId);
+    if (prevCleanup) {
+      prevCleanup();
+      scopedCleanupFns.delete(agentId);
+    }
+
+    // Old transport/socket subscriptions are gone; force non-reloaded sessions
+    // to run `session/load` again when selected so bridge subscriptions &
+    // pending permissions re-attach cleanly.
+    acpStore.getState().markSessionsUnloaded(undefined, agentId);
+    acpStore.getState().updateAgent(agentId, { status: 'connecting' });
+    try {
+      await connectAgent(config);
+    } catch (err) {
+      const partialCleanup = scopedCleanupFns.get(agentId);
+      if (partialCleanup) {
+        partialCleanup();
+        scopedCleanupFns.delete(agentId);
+      }
+      const partial = scopedClientRegistry.get(agentId);
+      if (partial) {
+        partial.disconnect();
+        scopedClientRegistry.delete(agentId);
+      }
+      acpStore.getState().updateAgent(agentId, { status: 'error' });
+      throw err;
+    }
+
+    rebindAllQueuedPromptClients((id) => scopedClientRegistry.get(id));
+
+    const client = scopedClientRegistry.get(agentId);
+    if (client?.hasSession || client?.capabilities?.sessionCapabilities?.list) {
+      const listed = getListedSet(agentId);
+      listed.clear();
+      for (const cwd of prioritizedKnownCwds()) {
+        listed.add(cwd);
+        client.listSessions(undefined, cwd).then((res) => {
+          const preserveIds = new Set<SessionId>(options?.preserveSessionIds);
+          for (const sid of initialQueuedSessionIds) {
+            preserveIds.add(sid);
+          }
+          for (const [sid, data] of sessionStore.getState().sessions) {
+            if (data.queuedMessages.length > 0) {
+              preserveIds.add(sid);
+            }
+          }
+          acpStore.getState().setSessions(
+            res.sessions,
+            agentId,
+            cwd,
+            preserveIds.size > 0 ? preserveIds : undefined,
+          );
+          if (res.nextCursor != null) {
+            acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
+          }
+        }).catch(() => {});
+      }
+    }
   }
 
   return {
@@ -596,11 +1261,13 @@ export function createAcpProvider(
       for (const [, cleanup] of scopedCleanupFns) cleanup();
       scopedCleanupFns.clear();
       scopedClientRegistry.clear();
+      scopedConfigRegistry.clear();
       listeners.clear();
       // handlers 自动随闭包释放，无需手动清空
     },
     getClient: (agentId: string) => scopedClientRegistry.get(agentId) ?? null,
     addAgent,
     removeAgent,
+    reconnectAgent,
   };
 }

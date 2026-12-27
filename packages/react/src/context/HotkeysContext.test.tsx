@@ -428,4 +428,42 @@ describe('shortcut overrides', () => {
     fireKey('s', { metaKey: true });
     expect(handler).toHaveBeenCalledTimes(1);
   });
+
+  it('merges remote async overrides without clobbering pre-hydration setShortcut and resetShortcut', async () => {
+    let resolveGet!: (val: string | null) => void;
+    const asyncStore = {
+      getItem: vi.fn(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveGet = resolve;
+          }),
+      ),
+      setItem: vi.fn(() => Promise.resolve()),
+    };
+    const platform: Platform = { ...macPlatform, storage: (() => asyncStore) as any };
+    const { result } = renderHook(() => useHotkeysContext(), {
+      wrapper: withProvider(platform),
+    });
+
+    // Mutate before async hydration finishes: override 'a', reset 'b'.
+    act(() => {
+      result.current.setShortcut('a', 'Mod+X');
+      result.current.resetShortcut('b');
+    });
+    expect(asyncStore.setItem).not.toHaveBeenCalled();
+
+    // Now async storage resolves with remote bindings for a, b, and c.
+    await act(async () => {
+      resolveGet(JSON.stringify({ a: 'Mod+OLD', b: 'Mod+B_OLD', c: 'Mod+C' }));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(result.current.overrides).toEqual({ a: 'Mod+X', c: 'Mod+C' });
+    });
+    expect(asyncStore.setItem).toHaveBeenCalledWith(
+      'acp-shortcut-overrides',
+      JSON.stringify({ a: 'Mod+X', c: 'Mod+C' }),
+    );
+  });
 });

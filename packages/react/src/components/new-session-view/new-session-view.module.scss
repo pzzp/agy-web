@@ -46,7 +46,7 @@
   font-size: 22px;
   font-weight: 600;
   line-height: 1.2;
-  letter-spacing: -0.01em;
+  letter-spacing: var(--acp-letter-spacing, 0.02em);
   color: var(--acp-color-text-primary);
 }
 
@@ -57,23 +57,8 @@
   color: var(--acp-color-text-muted);
 }
 
-// ---------------------------------------------------------------------------
-// Selectors — workspace + agent, shown beneath the composer as a config row
-// Tucked closer to the composer than the default inner gap (overrides the
-// 20px column gap with a negative top margin → ~8px effective spacing).
-// ---------------------------------------------------------------------------
-.acp-new-session-view__selectors {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  width: 100%;
-  margin-top: -12px;
-}
-
 .acp-new-session-view__select {
-  max-width: 260px;
+  max-width: 240px;
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,20 @@ export interface CommandPaletteProps {
   className?: string;
 }
 
+function parseCommandDisplay(description: string): {
+  category: 'skill' | 'builtin' | null;
+  text: string;
+} {
+  const trimmed = description.trim();
+  if (trimmed.startsWith('[skill]')) {
+    return { category: 'skill', text: trimmed.slice(7).trim() };
+  }
+  if (trimmed.startsWith('[builtin]')) {
+    return { category: 'builtin', text: trimmed.slice(9).trim() };
+  }
+  return { category: null, text: description };
+}
+
 export function CommandPalette({
   commands,
   onSelect,
@@ -44,7 +58,8 @@ export function CommandPalette({
   const open = isControlled ? openProp : internalOpen;
   const query = inline && queryProp !== undefined ? queryProp : internalQuery;
   const activeIndex = isControlled && activeIndexProp !== undefined ? activeIndexProp : internalActiveIndex;
-  const { t } = useI18n();
+  const { t, i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
 
   const filtered = useMemo(() => {
     if (!query || !query.trim()) return commands;
@@ -98,7 +113,7 @@ export function CommandPalette({
       switch (e.key) {
         case 'ArrowDown':
           e.preventDefault();
-          setInternalActiveIndex((i) => Math.min(i + 1, filtered.length - 1));
+          setInternalActiveIndex((i) => Math.min(i + 1, Math.max(0, filtered.length - 1)));
           break;
         case 'ArrowUp':
           e.preventDefault();
@@ -200,7 +215,9 @@ export function CommandPalette({
               {t('commandPalette.noMatching')}
             </div>
           ) : (
-            filtered.map((cmd, i) => (
+            filtered.map((cmd, i) => {
+              const parsed = parseCommandDisplay(cmd.description);
+              return (
               <button
                 key={cmd.name}
                 className={`${styles.acpCommandPaletteItem}${
@@ -220,12 +237,27 @@ export function CommandPalette({
               >
                 <span className={styles.acpCommandPaletteItemIcon}>/</span>
                 <span className={styles.acpCommandPaletteItemBody}>
-                  <div className={styles.acpCommandPaletteItemName}>
-                    /{cmd.name}
+                  <div className={styles.acpCommandPaletteItemNameRow}>
+                    <span className={styles.acpCommandPaletteItemName}>/{cmd.name}</span>
+                    {parsed.category && (
+                      <span
+                        className={`${styles.acpCommandPaletteItemBadge} ${
+                          parsed.category === 'skill'
+                            ? styles.acpCommandPaletteItemBadgeSkill
+                            : styles.acpCommandPaletteItemBadgeBuiltin
+                        }`}
+                      >
+                        {parsed.category === 'skill'
+                          ? isZh ? '技能' : 'Skill'
+                          : isZh ? '内置' : 'Built-in'}
+                      </span>
+                    )}
                   </div>
-                  <div className={styles.acpCommandPaletteItemDesc}>
-                    {cmd.description}
-                  </div>
+                  {parsed.text && (
+                    <div className={styles.acpCommandPaletteItemDesc}>
+                      {parsed.text}
+                    </div>
+                  )}
                   {cmd.input && (
                     <div className={styles.acpCommandPaletteItemHint}>
                       {cmd.input.hint}
@@ -233,7 +265,8 @@ export function CommandPalette({
                   )}
                 </span>
               </button>
-            ))
+              );
+            })
           )}
         </div>
       </div>

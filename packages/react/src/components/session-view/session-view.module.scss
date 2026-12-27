@@ -1,5 +1,5 @@
 // =============================================================================
-// SessionView — root layout (SessionPanes | SessionPanel)
+// SessionView — root layout (SessionPanes | FileViewer? | SessionPanel?)
 // =============================================================================
 
 .acp-session-view {
@@ -14,4 +14,41 @@
   color: var(--acp-color-text-primary);
   font-family: var(--acp-font-sans);
   overflow: hidden;
+}
+
+.acp-session-view__chat {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 260px;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+
+  &--hidden {
+    display: none;
+  }
+}
+
+.acp-session-view__viewer {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-width: 280px;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--acp-color-bg-primary);
+
+  &--expanded {
+    flex: 1 1 0;
+    width: auto;
+  }
+
+  @media (max-width: 768px) {
+    position: fixed;
+    inset: 0;
+    z-index: 44;
+    width: 100vw !important;
+    min-width: 0;
+  }
 }

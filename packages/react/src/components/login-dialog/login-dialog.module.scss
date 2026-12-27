@@ -26,7 +26,7 @@
   font-size: 17px;
   font-weight: 600;
   margin-bottom: 8px;
-  letter-spacing: -0.02em;
+  letter-spacing: var(--acp-letter-spacing, 0.02em);
 }
 
 .acp-login-dialog-desc {

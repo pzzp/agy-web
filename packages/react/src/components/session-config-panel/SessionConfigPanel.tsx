@@ -1,7 +1,9 @@
 import { useSessionConfigOptions } from '../../hooks/useSession';
+import { showToast } from '../../hooks/useToast';
 import { useAcpContext } from '../../context/AcpContext';
 import { setSessionConfigOption, acpStore } from '@acp-components/core';
 import type { SessionId, SessionConfigOption, SessionConfigSelectOptions, SessionConfigSelectGroup } from '@acp-components/core';
+import { isDraftSessionId, setDraftConfigOverride } from '../../utils/draftSessions';
 import { Select } from '../select';
 import type { SelectOption, SelectOptionGroup } from '../select';
 import styles from './session-config-panel.module.scss';
@@ -39,8 +41,20 @@ export function SessionConfigPanel({ sessionId }: SessionConfigPanelProps) {
   const client = agentId ? getClient(agentId) : null;
 
   const handleChange = async (configId: string, value: string | boolean) => {
-    if (!client || !sessionId) return;
-    await setSessionConfigOption(client, sessionId, configId, value);
+    if (!sessionId) return;
+    if (isDraftSessionId(sessionId)) {
+      setDraftConfigOverride(sessionId, configId, value);
+      return;
+    }
+    if (!client) return;
+    try {
+      await setSessionConfigOption(client, sessionId, configId, value);
+    } catch (err) {
+      showToast({
+        kind: 'error',
+        message: err instanceof Error && err.message ? err.message : 'Failed to update session option',
+      });
+    }
   };
 
   return (

@@ -19,7 +19,30 @@
     overflow-y: auto;
     overflow-x: hidden;
     padding: 2px 0;
+    transition: background var(--acp-duration-fast) var(--acp-ease-out),
+      box-shadow var(--acp-duration-fast) var(--acp-ease-out);
+
+    &--drop-root {
+      background: color-mix(in srgb, var(--acp-color-accent) 10%, transparent);
+      box-shadow: inset 0 0 0 1.5px var(--acp-color-accent);
+    }
   }
+}
+
+.acp-file-tree-drop-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--acp-color-accent);
+  background: color-mix(in srgb, var(--acp-color-accent) 12%, var(--acp-color-bg-secondary));
+  border-bottom: 1px solid color-mix(in srgb, var(--acp-color-accent) 35%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -44,6 +67,18 @@
   &:hover {
     background: var(--acp-color-bg-hover);
     color: var(--acp-color-text-primary);
+  }
+
+  &--selected {
+    background: var(--acp-color-bg-selected);
+    color: var(--acp-color-text-primary);
+    font-weight: 500;
+  }
+
+  &--drop-target {
+    background: color-mix(in srgb, var(--acp-color-accent) 18%, transparent);
+    color: var(--acp-color-text-primary);
+    box-shadow: inset 2px 0 0 var(--acp-color-accent), inset 0 0 0 1px color-mix(in srgb, var(--acp-color-accent) 45%, transparent);
   }
 
   &:focus-visible {
@@ -98,6 +133,8 @@
 // Name
 // ---------------------------------------------------------------------------
 .acp-file-tree-name {
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -106,6 +143,41 @@
 
   &--file {
     font-size: 12.5px;
+  }
+}
+
+.acp-file-tree-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity var(--acp-duration-fast) var(--acp-ease-out);
+}
+
+.acp-file-tree-row:hover .acp-file-tree-row-actions {
+  opacity: 1;
+}
+
+.acp-file-tree-action-btn,
+.acp-file-tree-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--acp-radius-xs);
+  background: transparent;
+  color: var(--acp-color-text-muted);
+  font-size: 11.5px;
+  flex-shrink: 0;
+  text-decoration: none;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--acp-color-text-primary);
+    background: var(--acp-color-bg-tertiary);
   }
 }
 

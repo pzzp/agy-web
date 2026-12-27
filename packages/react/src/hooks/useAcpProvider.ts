@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { useStore } from 'zustand/react';
 import { useShallow } from 'zustand/shallow';
 import { createAcpProvider, acpStore } from '@acp-components/core';
-import type { MultiAgentProviderOptions, MultiAgentProviderInstance, AgentConfig, StdioTransportFactory, TerminalAuthFactory } from '@acp-components/core';
+import type { MultiAgentProviderOptions, MultiAgentProviderInstance, AgentConfig, StdioTransportFactory, TerminalAuthFactory, ReconnectAgentOptions } from '@acp-components/core';
 import { usePlatform } from '../context/PlatformContext';
 import { createAcpHost } from '../utils/acpHost';
 
@@ -61,11 +61,16 @@ export function useAcpProvider(options: MultiAgentProviderOptions) {
     await providerRef.current?.removeAgent(agentId);
   }, []);
 
+  const reconnectAgent = useCallback(async (agentId: string, options?: ReconnectAgentOptions) => {
+    await providerRef.current?.reconnectAgent(agentId, options);
+  }, []);
+
   return {
     getClient,
     agents,
     addAgent,
     removeAgent,
+    reconnectAgent,
     isReady: ready,
   };
 }

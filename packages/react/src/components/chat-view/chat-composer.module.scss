@@ -15,7 +15,7 @@
     border: 1px solid var(--acp-color-border);
     border-radius: var(--acp-radius-md);
     background: var(--acp-color-bg-input);
-    overflow: hidden;
+    overflow: visible;
     transition: border-color var(--acp-duration-fast) var(--acp-ease-out),
                 box-shadow var(--acp-duration-fast) var(--acp-ease-out);
 
@@ -29,13 +29,13 @@
     flex: 0 1 auto;
     resize: none;
     border: none;
-    padding: 10px 14px;
+    padding: 8px 12px 4px;
     background: transparent;
     color: var(--acp-color-text-primary);
     font-family: var(--acp-font-sans);
     font-size: 14px;
     line-height: 1.5;
-    min-height: 42px;
+    min-height: 36px;
     max-height: 200px;
     outline: none;
     overflow-y: auto;
@@ -48,13 +48,27 @@
       opacity: 0.5;
       cursor: not-allowed;
     }
+
+    &--inline {
+      flex: 1 1 0;
+      min-width: 0;
+      padding: 3px 4px;
+      min-height: 28px;
+    }
+  }
+
+  &__inlineRow {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    padding: 6px 8px;
   }
 
   &__fileList {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    padding: 10px 14px 0 14px;
+    padding: 8px 12px 0;
   }
 
   &__fileChip {
@@ -122,32 +136,50 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 8px 6px;
+  }
+
+  &__actionsLeft {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  &__actionsRight {
+    display: flex;
+    align-items: center;
     gap: 8px;
-    padding: 8px 10px;
+    margin-left: auto;
+    flex-shrink: 0;
   }
 
   &__attachBtn {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
-    border: 1px solid var(--acp-color-border);
-    border-radius: var(--acp-radius-md);
+    width: 28px;
+    height: 28px;
+    border: 1px solid transparent;
+    border-radius: var(--acp-radius-sm);
     background: transparent;
     color: var(--acp-color-text-secondary);
     cursor: pointer;
     flex-shrink: 0;
-    font-size: 16px;
+    font-size: 15px;
     padding: 0;
     transition: border-color var(--acp-duration-fast) var(--acp-ease-out),
                 color var(--acp-duration-fast) var(--acp-ease-out),
                 background var(--acp-duration-fast) var(--acp-ease-out);
 
     &:hover {
-      border-color: var(--acp-color-accent);
-      color: var(--acp-color-accent);
-      background: var(--acp-color-accent-muted);
+      border-color: var(--acp-color-border);
+      color: var(--acp-color-text-primary);
+      background: var(--acp-color-bg-hover);
     }
 
     &:disabled {
@@ -160,15 +192,15 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
     border: none;
-    border-radius: var(--acp-radius-md);
+    border-radius: var(--acp-radius-sm);
     background: var(--acp-color-accent);
     color: var(--acp-color-text-inverse);
     cursor: pointer;
     flex-shrink: 0;
-    font-size: 16px;
+    font-size: 15px;
     transition: background var(--acp-duration-fast) var(--acp-ease-out),
                 opacity var(--acp-duration-fast) var(--acp-ease-out);
 
@@ -190,10 +222,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
     border: 1px solid var(--acp-color-border);
-    border-radius: var(--acp-radius-md);
+    border-radius: var(--acp-radius-sm);
     background: transparent;
     color: var(--acp-color-text-secondary);
     cursor: pointer;
@@ -218,6 +250,129 @@
   left: 20px;
   right: 20px;
   z-index: 100;
+}
+
+.acp-mention-palette {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 110;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--acp-color-border);
+  border-radius: var(--acp-radius-md);
+  background: var(--acp-color-bg-secondary);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.acp-mention-empty {
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--acp-color-text-muted);
+}
+
+.acp-mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: var(--acp-radius-xs);
+  background: transparent;
+  color: var(--acp-color-text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover,
+  &--active {
+    background: var(--acp-color-bg-selected);
+  }
+}
+
+.acp-mention-icon {
+  color: var(--acp-color-text-muted);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.acp-mention-name {
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.acp-mention-path {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--acp-font-mono);
+  font-size: 11px;
+  color: var(--acp-color-text-muted);
+  text-align: right;
+}
+
+.acp-mention-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 6px;
+  border-bottom: 1px solid var(--acp-color-border-subtle);
+  margin-bottom: 3px;
+  font-size: 11px;
+  font-family: var(--acp-font-mono);
+  color: var(--acp-color-text-secondary);
+}
+
+.acp-mention-header-hint {
+  color: var(--acp-color-text-muted);
+  font-family: var(--acp-font-sans);
+  font-size: 10.5px;
+}
+
+.acp-mention-drill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--acp-radius-xs);
+  background: transparent;
+  color: var(--acp-color-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:hover {
+    background: var(--acp-color-bg-tertiary);
+    color: var(--acp-color-text-primary);
+  }
+}
+
+.acp-busy-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--acp-color-border-subtle);
+  border-radius: 999px;
+  background: var(--acp-color-bg-tertiary);
+  color: var(--acp-color-text-secondary);
+  font-size: 11px;
+  font-family: var(--acp-font-mono);
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:hover {
+    border-color: var(--acp-color-accent);
+    color: var(--acp-color-text-primary);
+  }
 }
 
 .acp-chat-composer-drop-overlay {

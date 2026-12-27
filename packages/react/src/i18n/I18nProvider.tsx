@@ -4,9 +4,11 @@ import React, { useMemo, useEffect } from 'react';
 import { enUS } from './locales/en-US';
 import { zhCN } from './locales/zh-CN';
 import { usePlatform } from '../context/PlatformContext';
+import { getUiCookie, setUiCookie } from '../utils/uiPrefs';
 import type { Resource } from 'i18next';
 
 const STORAGE_KEY = 'acp-i18n-locale';
+const LOCALE_COOKIE = 'acp_locale';
 
 /**
  * Map a BCP-47 locale tag to one of the built-in locales; falls back to the
@@ -27,7 +29,10 @@ function detectLocale(
   // Prefer the user's explicit choice from storage; fall back to localStorage
   // for hosts that cannot provide a synchronous reader.
   try {
-    const stored = storageSync?.(STORAGE_KEY) ?? localStorage.getItem(STORAGE_KEY);
+    const stored =
+      getUiCookie(LOCALE_COOKIE) ??
+      storageSync?.(STORAGE_KEY) ??
+      localStorage.getItem(STORAGE_KEY);
     if (stored) return stored;
   } catch { /* storage unavailable */ }
   // Then the platform-reported system locale (host delegates to the browser /
@@ -75,7 +80,7 @@ export function I18nProvider({ defaultLocale = 'en-US', customLocales, children 
   // I18nProvider sits inside PlatformProvider (platform is outermost in the
   // host entry points), so usePlatform is safe here.
   const { storage, system } = usePlatform();
-  const i18nStorage = storage('i18n');
+  const i18nStorage = useMemo(() => storage('i18n'), [storage]);
 
   const i18n = useMemo(
     () =>
@@ -92,7 +97,7 @@ export function I18nProvider({ defaultLocale = 'en-US', customLocales, children 
     // follow the system when the user has not pinned an explicit choice.
     if (!system?.onLocaleChanged) return;
     return system.onLocaleChanged((locale) => {
-      const stored = i18nStorage.getItemSync?.(STORAGE_KEY);
+      const stored = getUiCookie(LOCALE_COOKIE) ?? i18nStorage.getItemSync?.(STORAGE_KEY);
       if (stored) return; // respect an explicit user choice
       const next = normalizeLocale(locale, defaultLocale);
       if (next !== i18n.language) i18n.changeLanguage(next).catch(() => {});
@@ -100,9 +105,21 @@ export function I18nProvider({ defaultLocale = 'en-US', customLocales, children 
   }, [system, i18nStorage, i18n, defaultLocale]);
 
   useEffect(() => {
-    // Fire-and-forget; the sync read on next mount already covers persistence.
-    i18nStorage.setItem(STORAGE_KEY, i18n.language).catch(() => {});
-  }, [i18n.language, i18nStorage]);
+    const persistLocale = (lng: string) => {
+      if (!lng) return;
+      setUiCookie(LOCALE_COOKIE, lng);
+      i18nStorage.setItem(STORAGE_KEY, lng).catch(() => {});
+      try {
+        localStorage.setItem(STORAGE_KEY, lng);
+      } catch {
+        // ignore storage errors
+      }
+    };
+    i18n.on('languageChanged', persistLocale);
+    return () => {
+      i18n.off('languageChanged', persistLocale);
+    };
+  }, [i18n, i18nStorage]);
 
   return React.createElement(I18nextProvider, { i18n }, children);
 }

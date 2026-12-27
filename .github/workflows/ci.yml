@@ -39,6 +39,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test server
+        run: pnpm test:server
+
       - name: Build packages
         run: pnpm build
 

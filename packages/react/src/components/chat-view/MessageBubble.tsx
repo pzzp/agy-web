@@ -1,10 +1,27 @@
-import React from 'react';
-import { FileTextOutlined, LinkOutlined, CopyOutlined, CheckOutlined } from '@ant-design/icons';
-import type { Message, MessagePart, SessionId } from '@acp-components/core';
+import React, { useMemo, useState } from 'react';
+import {
+  FileTextOutlined,
+  LinkOutlined,
+  CopyOutlined,
+  CheckOutlined,
+  RightOutlined,
+  SyncOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  EditOutlined,
+  ReloadOutlined,
+} from '@ant-design/icons';
+import type { Message, MessagePart, SessionId, ToolCallState } from '@acp-components/core';
 import type { ContentBlock } from '@acp-components/core';
 import { sessionStore, isUserVisibleContent } from '@acp-components/core';
+import { useOptionalFileNavigation } from '../../context/FileNavigationContext';
 import { useCopy } from '../../hooks/useCopy';
+import { openImageLightbox } from '../../hooks/useImageLightbox';
+import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
+import type { WorkDetailsMode } from '../../hooks/useWorkbenchUi';
 import { useI18n } from '../../i18n';
+import { parseFileLink } from '../../utils/fileLink';
+import { isViewableInFileViewer } from '../../utils/viewableFile';
 import { Markdown } from '../markdown';
 import { ToolCallCard } from './ToolCallCard';
 import { ThoughtView } from './ThoughtView';
@@ -55,19 +72,37 @@ export interface MessageBubbleProps {
   messages: Message[];
   isStreaming?: boolean;
   onNavigateFile?: (path: string, line?: number | null) => void;
+  onRetry?: () => void;
 }
 
-function renderContent(content: ContentBlock) {
+function renderContent(
+  content: ContentBlock,
+  onNavigateFile?: (path: string, line?: number | null) => void,
+  cwd?: string | null,
+) {
   if (!isUserVisibleContent(content)) return null;
   switch (content.type) {
     case 'text':
-      return <Markdown>{(content as { text: string }).text}</Markdown>;
+      return (
+        <Markdown onNavigateFile={onNavigateFile} cwd={cwd}>
+          {(content as { text: string }).text}
+        </Markdown>
+      );
     case 'resource': {
       const res = content as { resource: { uri: string; text?: string; mimeType?: string } };
       const rawName = res.resource.uri.split('/').pop() || res.resource.uri;
       const fileName = decodeURIComponent(rawName);
+      const parsed = onNavigateFile ? parseFileLink(res.resource.uri, cwd) : null;
+      const target =
+        parsed && isViewableInFileViewer(parsed.path, res.resource.mimeType) ? parsed : null;
       return (
-        <div className={styles.acpMessageBubbleResource}>
+        <div
+          className={styles.acpMessageBubbleResource}
+          onClick={target ? () => onNavigateFile!(target.path, target.line) : undefined}
+          role={target ? 'button' : undefined}
+          tabIndex={target ? 0 : undefined}
+          style={target ? { cursor: 'pointer' } : undefined}
+        >
           <span><FileTextOutlined /></span>
           <div>
             <div className={styles.acpMessageBubbleResourceName}>{fileName}</div>
@@ -76,9 +111,18 @@ function renderContent(content: ContentBlock) {
       );
     }
     case 'resource_link': {
-      const link = content as { uri: string; name: string };
+      const link = content as { uri: string; name: string; mimeType?: string | null };
+      const parsed = onNavigateFile ? parseFileLink(link.uri, cwd) : null;
+      const target =
+        parsed && isViewableInFileViewer(parsed.path, link.mimeType) ? parsed : null;
       return (
-        <div className={styles.acpMessageBubbleResource}>
+        <div
+          className={styles.acpMessageBubbleResource}
+          onClick={target ? () => onNavigateFile!(target.path, target.line) : undefined}
+          role={target ? 'button' : undefined}
+          tabIndex={target ? 0 : undefined}
+          style={target ? { cursor: 'pointer' } : undefined}
+        >
           <span><LinkOutlined /></span>
           <span className={styles.acpMessageBubbleResourceName}>{link.name || link.uri}</span>
         </div>
@@ -92,6 +136,8 @@ function renderContent(content: ContentBlock) {
           className={styles.acpMessageBubbleImage}
           src={src}
           alt={img.uri || 'image'}
+          onClick={() => openImageLightbox(src, img.uri || 'image')}
+          style={{ cursor: 'zoom-in' }}
         />
       );
     }
@@ -107,6 +153,7 @@ function renderPart(
   messageId: string,
   isStreaming?: boolean,
   onNavigateFile?: (path: string, line?: number | null) => void,
+  cwd?: string | null,
 ) {
   function setThoughtExpanded(value: boolean) {
     if (!sessionId) return;
@@ -115,13 +162,12 @@ function renderPart(
 
   switch (part.type) {
     case 'thought': {
-      const expanded = part.expanded ?? false;
       return (
         <ThoughtView
           key={partIndex}
           thought={part.thought}
           isStreaming={!!isStreaming}
-          expanded={expanded}
+          expanded={part.expanded}
           onExpandedChange={setThoughtExpanded}
         />
       );
@@ -146,10 +192,16 @@ function renderPart(
       });
     case 'content':
       return part.content.map((block, j) => (
-        <React.Fragment key={j}>{renderContent(block)}</React.Fragment>
+        <React.Fragment key={j}>{renderContent(block, onNavigateFile, cwd)}</React.Fragment>
       ));
     case 'plan':
-      if (part.markdown !== undefined) return <Markdown key={partIndex}>{part.markdown}</Markdown>;
+      if (part.markdown !== undefined) {
+        return (
+          <Markdown key={partIndex} onNavigateFile={onNavigateFile} cwd={cwd}>
+            {part.markdown}
+          </Markdown>
+        );
+      }
       if (!part.plan.every((e) => e.status === 'completed')) return null;
       return <PlanView key={partIndex} entries={part.plan} isStreaming={false} />;
     case 'notice':
@@ -165,54 +217,347 @@ function areMessagesEqual(a: Message[], b: Message[]): boolean {
   return true;
 }
 
-interface AgentMessageProps {
-  message: Message;
-  sessionId: SessionId | null;
-  isStreaming: boolean;
-  onNavigateFile?: (path: string, line?: number | null) => void;
+function summarizeToolKinds(toolCalls: ToolCallState[], isZh: boolean): string {
+  let reads = 0;
+  let edits = 0;
+  let execs = 0;
+  let searches = 0;
+  let other = 0;
+  for (const tc of toolCalls) {
+    const name = (tc.name ?? '').toLowerCase();
+    if (tc.kind === 'read' || name.includes('read') || name.includes('view')) reads++;
+    else if (tc.kind === 'edit' || name.includes('edit') || name.includes('write')) edits++;
+    else if (tc.kind === 'execute' || name.includes('command') || name.includes('bash')) execs++;
+    else if (tc.kind === 'search' || name.includes('search') || name.includes('grep') || name.includes('find')) searches++;
+    else other++;
+  }
+  const segs: string[] = [];
+  if (reads > 0) segs.push(isZh ? `${reads} 读` : `${reads} read`);
+  if (edits > 0) segs.push(isZh ? `${edits} 改` : `${edits} edit`);
+  if (execs > 0) segs.push(isZh ? `${execs} 命令` : `${execs} cmd`);
+  if (searches > 0) segs.push(isZh ? `${searches} 搜` : `${searches} search`);
+  if (other > 0) segs.push(isZh ? `${other} 其它` : `${other} other`);
+  return segs.join(' · ');
 }
 
-const AgentMessage = React.memo(function AgentMessage({
-  message,
+function collectEditedFiles(messages: Message[]): string[] {
+  const seen = new Set<string>();
+  const files: string[] = [];
+  const addPath = (p?: string | null) => {
+    if (!p || typeof p !== 'string') return;
+    const trimmed = p.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    files.push(trimmed);
+  };
+  for (const msg of messages) {
+    for (const part of msg.parts) {
+      if (part.type !== 'tool_calls') continue;
+      for (const tc of part.toolCalls) {
+        const name = (tc.name ?? '').toLowerCase();
+        const isEdit =
+          tc.kind === 'edit' ||
+          name.includes('edit') ||
+          name.includes('write') ||
+          name.includes('replace') ||
+          name.includes('patch');
+        if (!isEdit) continue;
+        for (const loc of tc.locations ?? []) {
+          addPath(loc.path);
+        }
+        for (const item of tc.content ?? []) {
+          if (item.type === 'diff') {
+            if (item.path) addPath(item.path);
+            for (const ch of item.changes ?? []) {
+              addPath(ch.path ?? ch.oldPath);
+            }
+          }
+        }
+        if (tc.rawInput && typeof tc.rawInput === 'object' && !Array.isArray(tc.rawInput)) {
+          const rec = tc.rawInput as Record<string, unknown>;
+          for (const k of ['Path', 'path', 'TargetFile', 'filePath']) {
+            if (typeof rec[k] === 'string') addPath(rec[k] as string);
+          }
+        }
+      }
+    }
+  }
+  return files;
+}
+
+function ToolCallGroup({
   sessionId,
-  isStreaming,
+  toolCalls,
+  workDetailsMode,
   onNavigateFile,
-}: AgentMessageProps) {
-  const { t } = useI18n();
-  const lastPartIndex = message.parts.length - 1;
-  const lastPart = message.parts[lastPartIndex];
-  const thoughtStillStreaming = isStreaming && lastPart?.type === 'thought';
+}: {
+  sessionId: SessionId | null;
+  toolCalls: ToolCallState[];
+  workDetailsMode: WorkDetailsMode;
+  onNavigateFile?: (path: string, line?: number | null) => void;
+}) {
+  const { i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
+  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
+
+  const runningCalls = toolCalls.filter(
+    (tc) => tc.status === 'in_progress' || tc.status === 'pending',
+  );
+  const failedCount = toolCalls.filter((tc) => tc.status === 'failed').length;
+  const doneCount = toolCalls.length - runningCalls.length;
+  const summary = useMemo(() => summarizeToolKinds(toolCalls, isZh), [toolCalls, isZh]);
+  const activeTitle = runningCalls[runningCalls.length - 1]?.title;
+
+  const autoExpanded =
+    workDetailsMode === 'detailed' && (runningCalls.length > 0 || failedCount > 0);
+  const expanded = manualExpanded ?? autoExpanded;
 
   return (
-    <>
-      {message.parts.map((part, j) => {
-        const isStreamingThought = j === lastPartIndex && thoughtStillStreaming;
-        return renderPart(part, j, sessionId, message.id, isStreamingThought, onNavigateFile);
-      })}
-      {message.stopReason && (
-        <div className={styles.acpMessageBubbleStopReason}>
-          {t(`stopReason.${message.stopReason}`)}
+    <div className={styles.acpToolGroup}>
+      <button
+        type="button"
+        className={styles.acpToolGroupHeader}
+        onClick={() => setManualExpanded(!expanded)}
+        aria-expanded={expanded}
+      >
+        <span className={`${styles.acpToolGroupChevron}${expanded ? ` ${styles.acpToolGroupChevronOpen}` : ''}`}>
+          <RightOutlined />
+        </span>
+        <span
+          className={`${styles.acpToolGroupStatus} ${
+            runningCalls.length > 0
+              ? styles.acpToolGroupStatusRunning
+              : failedCount > 0
+                ? styles.acpToolGroupStatusFailed
+                : styles.acpToolGroupStatusDone
+          }`}
+        >
+          {runningCalls.length > 0 ? (
+            <SyncOutlined spin />
+          ) : failedCount > 0 ? (
+            <CloseCircleFilled />
+          ) : (
+            <CheckCircleFilled />
+          )}
+        </span>
+        <span className={styles.acpToolGroupTitle}>
+          {runningCalls.length > 0
+            ? isZh
+              ? `正在执行工具 (${doneCount}/${toolCalls.length})${activeTitle ? ` · ${activeTitle}` : ''}`
+              : `Running tools (${doneCount}/${toolCalls.length})${activeTitle ? ` · ${activeTitle}` : ''}`
+            : isZh
+              ? `已执行 ${toolCalls.length} 项工具调用`
+              : `${toolCalls.length} tool ${toolCalls.length === 1 ? 'call' : 'calls'}`}
+        </span>
+        {summary && <span className={styles.acpToolGroupSummary}>{summary}</span>}
+      </button>
+      {expanded && (
+        <div className={styles.acpToolGroupBody}>
+          {toolCalls.map((tc) => {
+            const tcExpanded =
+              tc.expanded ??
+              (workDetailsMode === 'detailed' &&
+                (tc.status === 'in_progress' || tc.status === 'failed'));
+            return (
+              <ToolCallCard
+                key={tc.toolCallId}
+                sessionId={sessionId}
+                toolCall={tc}
+                onNavigate={onNavigateFile}
+                expanded={tcExpanded}
+                onExpandedChange={(value) => {
+                  if (!sessionId) return;
+                  sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+                }}
+              />
+            );
+          })}
         </div>
       )}
-    </>
+    </div>
   );
-});
+}
 
-export const MessageBubble = React.memo(function MessageBubble({ sessionId, messages, isStreaming = false, onNavigateFile }: MessageBubbleProps) {
-  const lastIdx = messages.length - 1;
+type RenderSegment =
+  | { kind: 'tool_group'; key: string; toolCalls: ToolCallState[] }
+  | { kind: 'part'; key: string; messageId: string; partIndex: number; part: MessagePart; isStreamingThought: boolean }
+  | { kind: 'stop_reason'; key: string; stopReason: string };
+
+export const MessageBubble = React.memo(function MessageBubble({ sessionId, messages, isStreaming = false, onNavigateFile, onRetry }: MessageBubbleProps) {
+  const { t, i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
+  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
+  const navCtx = useOptionalFileNavigation();
+  const resolvedNavigateFile = onNavigateFile ?? navCtx?.onNavigateFile;
+  const resolvedCwd = navCtx?.cwd;
+  const lastMsgIdx = messages.length - 1;
+
+  const editedFiles = useMemo(() => collectEditedFiles(messages), [messages]);
+
+  // Coalesce consecutive tool_calls across a turn into collapsible groups (when >= 2)
+  // while keeping thoughts, text content, plans, and notices in exact chronological order.
+  const segments = useMemo<RenderSegment[]>(() => {
+    const out: RenderSegment[] = [];
+    for (let mi = 0; mi < messages.length; mi++) {
+      const msg = messages[mi];
+      const isLastMsg = mi === lastMsgIdx;
+      const lastPartIdx = msg.parts.length - 1;
+      const thoughtStillStreaming = isStreaming && isLastMsg && msg.parts[lastPartIdx]?.type === 'thought';
+
+      for (let pi = 0; pi < msg.parts.length; pi++) {
+        const part = msg.parts[pi];
+        if (part.type === 'tool_calls') {
+          const prev = out[out.length - 1];
+          if (prev && prev.kind === 'tool_group') {
+            prev.toolCalls.push(...part.toolCalls);
+          } else {
+            out.push({
+              kind: 'tool_group',
+              key: `tg-${msg.id}-${pi}`,
+              toolCalls: [...part.toolCalls],
+            });
+          }
+        } else {
+          out.push({
+            kind: 'part',
+            key: `${msg.id}-${pi}`,
+            messageId: msg.id,
+            partIndex: pi,
+            part,
+            isStreamingThought: pi === lastPartIdx && thoughtStillStreaming,
+          });
+        }
+      }
+
+      if (msg.stopReason) {
+        out.push({
+          kind: 'stop_reason',
+          key: `stop-${msg.id}`,
+          stopReason: msg.stopReason,
+        });
+      }
+    }
+    return out;
+  }, [messages, isStreaming, lastMsgIdx]);
 
   return (
     <div className={`${styles.acpMessageBubble} ${styles.acpMessageBubbleAgent}`}>
       <div className={styles.acpMessageBubbleContent}>
-        {messages.map((msg, i) => (
-          <AgentMessage
-            key={msg.id}
-            message={msg}
-            sessionId={sessionId}
-            isStreaming={isStreaming && i === lastIdx}
-            onNavigateFile={onNavigateFile}
-          />
-        ))}
+        {segments.map((seg) => {
+          if (seg.kind === 'tool_group') {
+            if (workDetailsMode === 'verbose') {
+              return (
+                <React.Fragment key={seg.key}>
+                  {seg.toolCalls.map((tc) => (
+                    <ToolCallCard
+                      key={tc.toolCallId}
+                      sessionId={sessionId}
+                      toolCall={tc}
+                      onNavigate={resolvedNavigateFile}
+                      expanded={tc.expanded ?? true}
+                      onExpandedChange={(value) => {
+                        if (!sessionId) return;
+                        sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+                      }}
+                    />
+                  ))}
+                </React.Fragment>
+              );
+            }
+            if (seg.toolCalls.length === 1 && workDetailsMode !== 'compact') {
+              const tc = seg.toolCalls[0];
+              const defaultExpanded =
+                workDetailsMode === 'detailed' &&
+                (tc.status === 'in_progress' || tc.status === 'failed');
+              return (
+                <ToolCallCard
+                  key={tc.toolCallId}
+                  sessionId={sessionId}
+                  toolCall={tc}
+                  onNavigate={resolvedNavigateFile}
+                  expanded={tc.expanded ?? defaultExpanded}
+                  onExpandedChange={(value) => {
+                    if (!sessionId) return;
+                    sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+                  }}
+                />
+              );
+            }
+            return (
+              <ToolCallGroup
+                key={seg.key}
+                sessionId={sessionId}
+                toolCalls={seg.toolCalls}
+                workDetailsMode={workDetailsMode}
+                onNavigateFile={resolvedNavigateFile}
+              />
+            );
+          }
+          if (seg.kind === 'stop_reason') {
+            const isRetryable = seg.stopReason !== 'end_turn';
+            return (
+              <div key={seg.key} className={styles.acpMessageBubbleStopReason}>
+                <span>{t(`stopReason.${seg.stopReason}`)}</span>
+                {!isStreaming && isRetryable && onRetry && (
+                  <button
+                    type="button"
+                    className={styles.acpMessageBubbleRetryBtn}
+                    onClick={onRetry}
+                  >
+                    <ReloadOutlined />
+                    <span>{isZh ? '重试' : 'Retry'}</span>
+                  </button>
+                )}
+              </div>
+            );
+          }
+          return (
+            <React.Fragment key={seg.key}>
+              {renderPart(
+                seg.part,
+                seg.partIndex,
+                sessionId,
+                seg.messageId,
+                seg.isStreamingThought,
+                resolvedNavigateFile,
+                resolvedCwd,
+              )}
+            </React.Fragment>
+          );
+        })}
+        {!isStreaming && editedFiles.length > 0 && (
+          <div className={styles.acpEditedFilesStrip}>
+            <span className={styles.acpEditedFilesLabel}>
+              <EditOutlined />
+              <span>
+                {isZh
+                  ? `改动 ${editedFiles.length} 个文件`
+                  : `Edited ${editedFiles.length} file${editedFiles.length > 1 ? 's' : ''}`}
+              </span>
+            </span>
+            <div className={styles.acpEditedFilesChips}>
+              {editedFiles.slice(0, 10).map((filePath) => {
+                const basename = filePath.replace(/\\/g, '/').split('/').pop() || filePath;
+                return (
+                  <button
+                    key={filePath}
+                    type="button"
+                    className={styles.acpEditedFileChip}
+                    onClick={() => resolvedNavigateFile?.(filePath)}
+                    disabled={!resolvedNavigateFile}
+                    title={filePath}
+                  >
+                    <FileTextOutlined />
+                    <span>{basename}</span>
+                  </button>
+                );
+              })}
+              {editedFiles.length > 10 && (
+                <span className={styles.acpEditedFilesMore}>+{editedFiles.length - 10}</span>
+              )}
+            </div>
+          </div>
+        )}
         {!isStreaming && <AgentCopyButton messages={messages} />}
       </div>
     </div>
@@ -222,6 +567,7 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
     prevProps.sessionId === nextProps.sessionId &&
     prevProps.isStreaming === nextProps.isStreaming &&
     prevProps.onNavigateFile === nextProps.onNavigateFile &&
+    prevProps.onRetry === nextProps.onRetry &&
     areMessagesEqual(prevProps.messages, nextProps.messages)
   );
 });

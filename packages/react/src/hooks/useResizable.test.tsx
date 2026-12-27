@@ -132,6 +132,20 @@ describe('useResizable — reset / setWidth', () => {
     expect(result.current.width).toBe(200);
   });
 
+  it('reset() returns to defaultWidth even after initialWidth prop updates to the dragged width', () => {
+    const { result, rerender } = renderHook(
+      ({ initialWidth }: { initialWidth: number }) =>
+        useResizable({ initialWidth, defaultWidth: 340, direction: 'right' }),
+      { initialProps: { initialWidth: 420 } },
+    );
+    expect(result.current.width).toBe(420);
+    drag(result.current, 300, 200);
+    expect(result.current.width).toBe(520);
+    rerender({ initialWidth: 520 });
+    act(() => result.current.handleProps.onDoubleClick());
+    expect(result.current.width).toBe(340);
+  });
+
   it('setWidth clamps the provided value', () => {
     const { result } = renderHook(() =>
       useResizable({ initialWidth: 200, direction: 'left', minWidth: 100, maxWidth: 300 }),

@@ -1,9 +1,24 @@
-import React from 'react';
+import React, { useCallback, useContext, useState } from 'react';
+import {
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  SyncOutlined,
+} from '@ant-design/icons';
 import { SessionList } from '../session-list';
+import { acpStore } from '@acp-components/core';
 import type { SessionMeta } from '@acp-components/core';
 import { SettingsMenu } from '../settings-menu/SettingsMenu';
+import { QuotaBattery } from '../status-bar/QuotaBattery';
+import { AcpContext } from '../../context/AcpContext';
+import { useAllAgentStatuses } from '../../hooks/useConnectionStatus';
+import { showToast } from '../../hooks/useToast';
 import { useI18n } from '../../i18n';
 import styles from './sidebar.module.scss';
+
+const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+const MOD_KBD = IS_MAC ? '⌘K' : 'Ctrl+K';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -12,15 +27,6 @@ import styles from './sidebar.module.scss';
 /** View id used by the sidebar nav. The built-in ids live in <WorkbenchShell>. */
 export type SidebarViewId = string;
 
-/**
- * A navigation entry rendered as a full-width icon+text button at the top of
- * the sidebar. The sidebar is a pure renderer — it draws exactly the items
- * passed via {@link SidebarProps.navItems} (the built-in Skill entry is
- * injected by <WorkbenchShell>, not hardcoded here). There is no Sessions nav
- * button: the session list is always shown in the body, and selecting a
- * session is handled by the host (it implies switching the main view back to
- * the session).
- */
 export interface SidebarNavItem {
   /** Stable unique id (must not collide with the built-ins) */
   id: SidebarViewId;
@@ -49,33 +55,39 @@ export interface SidebarProps {
   onSelectSession?: (session: SessionMeta) => void;
   /**
    * Called when the footer's SettingsMenu "Open settings" item is clicked.
-   * Lets the host flip its main view to the settings view. Forwarded to
-   * <SettingsMenu>; omitted when the host has no settings view to open (the
-   * menu item is then hidden).
    */
   onOpenSettings?: () => void;
+  /** Collapse into a compact 52px desktop icon rail */
+  collapsed?: boolean;
+  /** Toggle collapsed state */
+  onToggleCollapse?: () => void;
+  /** Open the global command palette (Ctrl+K) */
+  onOpenCommandPalette?: () => void;
 }
 
 // ---------------------------------------------------------------------------
-// NavButton — full-width icon + text
+// NavButton — full-width icon + text (or icon-only when collapsed)
 // ---------------------------------------------------------------------------
 function NavButton({
   icon,
   label,
   active,
   disabled,
+  collapsed,
   onClick,
 }: {
   icon?: React.ReactNode;
   label: string;
   active: boolean;
   disabled?: boolean;
+  collapsed?: boolean;
   onClick: () => void;
 }) {
   const cls = [
     styles.acpSidebarNavBtn,
     active ? styles.acpSidebarNavBtnActive : '',
     disabled ? styles.acpSidebarNavBtnDisabled : '',
+    collapsed ? styles.acpSidebarNavBtnCollapsed : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -87,6 +99,7 @@ function NavButton({
       onClick={onClick}
       disabled={disabled}
       aria-pressed={active}
+      aria-label={label}
       title={label}
     >
       {icon && (
@@ -94,7 +107,117 @@ function NavButton({
           {icon}
         </span>
       )}
-      <span className={styles.acpSidebarNavBtnLabel}>{label}</span>
+      {!collapsed && <span className={styles.acpSidebarNavBtnLabel}>{label}</span>}
+    </button>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// ConnectionPill — inline agent connection badge + click-to-reconnect
+// ---------------------------------------------------------------------------
+function ConnectionPill({ collapsed }: { collapsed?: boolean }) {
+  const { i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
+  const acpCtx = useContext(AcpContext);
+  const { agents, overallStatus } = useAllAgentStatuses();
+  const [reconnecting, setReconnecting] = useState(false);
+
+  const disconnectedAgents = agents.filter(
+    (a) => a.status === 'disconnected' || a.status === 'error',
+  );
+  const isDisconnected = agents.length > 0 && disconnectedAgents.length > 0;
+  const isConnecting =
+    reconnecting || overallStatus === 'connecting' || agents.some((a) => a.status === 'connecting');
+
+  const handleReconnect = useCallback(async () => {
+    if (!acpCtx?.reconnectAgent || reconnecting) return;
+    const reconnectFn = acpCtx.reconnectAgent;
+    const targets = disconnectedAgents;
+    if (targets.length === 0) return;
+    setReconnecting(true);
+    try {
+      const results = await Promise.allSettled(targets.map((a) => reconnectFn(a.id)));
+      const anyRejected = results.some((r) => r.status === 'rejected');
+      const liveAgents = acpStore.getState().agents;
+      const stillDown = targets.some((a) => {
+        const cur = liveAgents.get(a.id);
+        return !cur || cur.status === 'disconnected' || cur.status === 'error';
+      });
+      if (anyRejected || stillDown) {
+        showToast({
+          kind: 'error',
+          message: isZh ? '重连失败，请重试' : 'Reconnect failed',
+        });
+      } else {
+        showToast({
+          kind: 'success',
+          message: isZh ? '已重新连接 Agent' : 'Reconnected to agent',
+        });
+      }
+    } catch {
+      showToast({
+        kind: 'error',
+        message: isZh ? '重连失败，请重试' : 'Reconnect failed',
+      });
+    } finally {
+      setReconnecting(false);
+    }
+  }, [acpCtx, reconnecting, disconnectedAgents, isZh]);
+
+  if (agents.length === 0) return null;
+
+  const statusText = isConnecting
+    ? isZh ? '连接中…' : 'Connecting…'
+    : isDisconnected
+      ? isZh ? '已断开 · 重连' : 'Disconnected · Retry'
+      : agents.length === 1
+        ? agents[0].name
+        : isZh ? `${agents.length} 已连接` : `${agents.length} connected`;
+
+  const dotCls = isConnecting
+    ? styles.acpSidebarConnDotConnecting
+    : isDisconnected
+      ? styles.acpSidebarConnDotDisconnected
+      : styles.acpSidebarConnDotConnected;
+
+  if (collapsed) {
+    return (
+      <button
+        type="button"
+        className={`${styles.acpSidebarConnDotBtn}${isDisconnected ? ` ${styles.acpSidebarConnPillAlert}` : ''}`}
+        onClick={isDisconnected ? () => void handleReconnect() : undefined}
+        disabled={!isDisconnected || isConnecting}
+        title={statusText}
+        aria-label={statusText}
+      >
+        <span className={`${styles.acpSidebarConnDot} ${dotCls}`} />
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className={`${styles.acpSidebarConnPill}${
+        isDisconnected ? ` ${styles.acpSidebarConnPillAlert}` : ''
+      }`}
+      onClick={() => {
+        if (isDisconnected && !isConnecting) void handleReconnect();
+      }}
+      disabled={!isDisconnected || isConnecting}
+      title={
+        isDisconnected
+          ? isZh ? '点击重新连接 Agent' : 'Click to reconnect agent'
+          : isZh ? `${statusText}（连接正常）` : `${statusText} (connected)`
+      }
+    >
+      <span className={`${styles.acpSidebarConnDot} ${dotCls}`} />
+      <span className={styles.acpSidebarConnLabel}>{statusText}</span>
+      {isConnecting ? (
+        <SyncOutlined spin className={styles.acpSidebarConnActionIcon} />
+      ) : isDisconnected ? (
+        <ReloadOutlined className={styles.acpSidebarConnActionIcon} />
+      ) : null}
     </button>
   );
 }
@@ -109,14 +232,31 @@ export function Sidebar({
   navItems = [],
   onSelectSession,
   onOpenSettings,
+  collapsed = false,
+  onToggleCollapse,
+  onOpenCommandPalette,
 }: SidebarProps) {
-  const { t } = useI18n();
+  const { t, i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
 
-  return (
-    <div className={`${styles.acpSidebar}${className ? ` ${className}` : ''}`}>
-      {navItems.length > 0 && (
+  if (collapsed) {
+    return (
+      <div className={`${styles.acpSidebar} ${styles.acpSidebarCollapsed}${className ? ` ${className}` : ''}`}>
+        <div className={styles.acpSidebarRailTop}>
+          {onToggleCollapse && (
+            <button
+              type="button"
+              className={styles.acpSidebarIconBtn}
+              onClick={onToggleCollapse}
+              aria-label={isZh ? '展开侧边栏 (Ctrl+B)' : 'Expand sidebar (Ctrl+B)'}
+              title={isZh ? '展开侧边栏 (Ctrl+B)' : 'Expand sidebar (Ctrl+B)'}
+            >
+              <MenuUnfoldOutlined />
+            </button>
+          )}
+        </div>
         <nav
-          className={styles.acpSidebarNav}
+          className={styles.acpSidebarRailNav}
           role="tablist"
           aria-label={t('sidebar.navAriaLabel')}
         >
@@ -127,12 +267,84 @@ export function Sidebar({
               label={item.label}
               active={activeView === item.id}
               disabled={item.disabled}
-              onClick={() =>
-                !item.disabled && onActiveViewChange(item.id)
-              }
+              collapsed
+              onClick={() => !item.disabled && onActiveViewChange(item.id)}
             />
           ))}
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              className={`${styles.acpSidebarNavBtn} ${styles.acpSidebarNavBtnCollapsed}`}
+              onClick={onOpenCommandPalette}
+              aria-label={isZh ? '命令面板 (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
+              title={isZh ? '命令面板 (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
+            >
+              <span className={styles.acpSidebarNavBtnIcon} aria-hidden="true">
+                <SearchOutlined />
+              </span>
+            </button>
+          )}
         </nav>
+        <div className={styles.acpSidebarRailSpacer} />
+        <div className={`${styles.acpSidebarFooter} ${styles.acpSidebarFooterCollapsed}`}>
+          <QuotaBattery collapsed />
+          <ConnectionPill collapsed />
+          <SettingsMenu onOpenSettings={onOpenSettings} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`${styles.acpSidebar}${className ? ` ${className}` : ''}`}>
+      {(navItems.length > 0 || onToggleCollapse || onOpenCommandPalette) && (
+        <div className={styles.acpSidebarTopBar}>
+          <nav
+            className={styles.acpSidebarNav}
+            role="tablist"
+            aria-label={t('sidebar.navAriaLabel')}
+          >
+            {navItems.map((item) => (
+              <NavButton
+                key={item.id}
+                icon={item.icon}
+                label={item.label}
+                active={activeView === item.id}
+                disabled={item.disabled}
+                onClick={() =>
+                  !item.disabled && onActiveViewChange(item.id)
+                }
+              />
+            ))}
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                className={styles.acpSidebarNavBtn}
+                onClick={onOpenCommandPalette}
+                title={isZh ? '全局搜索与命令 (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
+              >
+                <span className={styles.acpSidebarNavBtnIcon} aria-hidden="true">
+                  <SearchOutlined />
+                </span>
+                <span className={styles.acpSidebarNavBtnLabel}>
+                  {isZh ? '快捷命令' : 'Quick Open'}
+                </span>
+                <kbd className={styles.acpSidebarKbd}>{MOD_KBD}</kbd>
+              </button>
+            )}
+          </nav>
+          {onToggleCollapse && (
+            <button
+              type="button"
+              className={styles.acpSidebarCollapseBtn}
+              onClick={onToggleCollapse}
+              aria-label={isZh ? '折叠侧边栏 (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+              title={isZh ? '折叠侧边栏 (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+            >
+              <MenuFoldOutlined />
+            </button>
+          )}
+        </div>
       )}
 
       <div className={styles.acpSidebarBody}>
@@ -141,6 +353,10 @@ export function Sidebar({
 
       <div className={styles.acpSidebarFooter}>
         <SettingsMenu onOpenSettings={onOpenSettings} />
+        <div className={styles.acpSidebarFooterRight}>
+          <ConnectionPill />
+          <QuotaBattery />
+        </div>
       </div>
     </div>
   );

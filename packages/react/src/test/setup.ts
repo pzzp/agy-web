@@ -1,6 +1,13 @@
 import { afterEach } from 'vitest';
 import { cleanup } from '@testing-library/react';
-import { acpStore, sessionStore, fileTreeStore, fileViewerStore } from '@acp-components/core';
+import {
+  acpStore,
+  sessionStore,
+  fileTreeStore,
+  fileViewerStore,
+  DEFAULT_FILE_VIEWER_SESSION_KEY,
+} from '@acp-components/core';
+import { gitDiffViewerStore } from '../hooks/useGitDiffViewer';
 
 /**
  * React-layer tests share the core store singletons (they are module-level
@@ -18,11 +25,21 @@ function resetCoreStores(): void {
   sessionStore.setState({ sessions: new Map() });
   fileTreeStore.setState({ workspaces: new Map() });
   fileViewerStore.setState({
+    activeSessionId: DEFAULT_FILE_VIEWER_SESSION_KEY,
+    sessions: {},
     openFiles: [],
     activeFilePath: null,
     revealLine: null,
+    dirtyContents: {},
     fileContentReader: null,
     fileOpenDelegate: null,
+  });
+  gitDiffViewerStore.setState({
+    activeSessionId: DEFAULT_FILE_VIEWER_SESSION_KEY,
+    sessions: {},
+    activeDiff: null,
+    loading: false,
+    error: null,
   });
 }
 

@@ -53,16 +53,36 @@ export function PlatformWorkspacesAuto() {
   const initialized = useRef(false);
   const lastSavedKeys = useRef<string>('');
 
-  // Load cached workspaces on first mount.
+  // Load cached workspaces on first mount (synchronously from getItemSync when
+  // available so the sidebar and provider have workspaces on frame 0, then
+  // reconcile asynchronously with the host/server storage).
   useEffect(() => {
     let cancelled = false;
+    initialized.current = false;
+    const syncRaw = workspacesStorage.getItemSync?.(STORAGE_KEY);
+    if (syncRaw) {
+      try {
+        const parsed = JSON.parse(syncRaw);
+        if (Array.isArray(parsed)) {
+          const syncPaths = parsed.filter((x): x is string => typeof x === 'string' && x.length > 0);
+          if (syncPaths.length > 0) {
+            for (const cwd of syncPaths) acpStore.getState().addWorkspace(cwd);
+            acpStore.getState().reorderWorkspaces(syncPaths);
+          }
+        }
+      } catch {
+        // Ignore corrupt sync cache; async loadWorkspaces below will reconcile.
+      }
+    }
     loadWorkspaces(workspacesStorage)
       .then((paths) => {
         if (cancelled) return;
         // addWorkspace is idempotent (see acpStore), so replaying cached paths
-        // is safe even if some are already present.
+        // is safe even if some are already present; reorderWorkspaces applies
+        // the persisted display order while keeping any pre-hydration additions.
         for (const cwd of paths) acpStore.getState().addWorkspace(cwd);
-        lastSavedKeys.current = JSON.stringify(paths.slice().sort());
+        acpStore.getState().reorderWorkspaces(paths);
+        lastSavedKeys.current = JSON.stringify(paths);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -70,20 +90,31 @@ export function PlatformWorkspacesAuto() {
         lastSavedKeys.current = '[]';
       })
       .finally(() => {
-        if (!cancelled) initialized.current = true;
+        if (cancelled) return;
+        initialized.current = true;
+        // Flush any workspaces added or reordered while initial loadWorkspaces was in flight.
+        const currentPaths = Array.from(acpStore.getState().workspaces.keys());
+        const currentKeys = JSON.stringify(currentPaths);
+        if (currentKeys !== lastSavedKeys.current) {
+          lastSavedKeys.current = currentKeys;
+          saveWorkspaces(workspacesStorage, currentPaths).catch((e) => {
+            console.error('[workspaces] Failed to save workspaces:', e);
+          });
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [workspacesStorage]);
 
-  // Persist workspace changes after initialization (debounced by key-set diff).
+  // Persist workspace additions, removals, and drag-reorder changes after initialization.
   useEffect(() => {
     if (!initialized.current) return;
-    const keys = JSON.stringify(Array.from(workspaces.keys()).sort());
+    const currentPaths = Array.from(workspaces.keys());
+    const keys = JSON.stringify(currentPaths);
     if (keys === lastSavedKeys.current) return;
     lastSavedKeys.current = keys;
-    saveWorkspaces(workspacesStorage, Array.from(workspaces.keys())).catch((e) => {
+    saveWorkspaces(workspacesStorage, currentPaths).catch((e) => {
       console.error('[workspaces] Failed to save workspaces:', e);
     });
   }, [workspacesStorage, workspaces]);

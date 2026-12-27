@@ -1,19 +1,75 @@
 import React, {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
   Fragment,
 } from 'react';
+import { useStore } from 'zustand/react';
 import { useShallow } from 'zustand/react/shallow';
-import { SplitCellsOutlined, CloseOutlined } from '@ant-design/icons';
-import type { SessionId } from '@acp-components/core';
+import {
+  CheckCircleFilled,
+  CheckCircleOutlined,
+  CloseCircleFilled,
+  CloseCircleOutlined,
+  CloseOutlined,
+  CodeOutlined,
+  DownloadOutlined,
+  EyeOutlined,
+  FileTextOutlined,
+  ForkOutlined,
+  MinusCircleOutlined,
+  ReloadOutlined,
+  RobotOutlined,
+  SearchOutlined,
+  SplitCellsOutlined,
+  StopOutlined,
+  SyncOutlined,
+  UnorderedListOutlined,
+} from '@ant-design/icons';
+import {
+  acpStore,
+  loadSession as coreLoadSession,
+  syncOrLoadSession as coreSyncOrLoadSession,
+  sessionStore,
+} from '@acp-components/core';
+import type { PlanEntry, SessionId, SessionMeta, Subagent } from '@acp-components/core';
+import { canHydrateSessionFromCache, hydrateSessionFromCache } from '../../utils/sessionCache';
+import { useAcpContext } from '../../context/AcpContext';
+import { PlatformContext } from '../../context/PlatformContext';
+import type {
+  HostSessionBackgroundTask,
+  HostSessionRuntime,
+  HostSessionSubagent,
+} from '../../context/PlatformContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
+import { useFileViewer } from '../../hooks/useFileViewer';
+import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
+import {
+  getCachedSessionRuntime,
+  mergeSessionTasks,
+  prefetchSessionRuntime,
+  resolveSessionLocalTask,
+  sessionActivityStore,
+  setCachedSessionRuntime,
+  type MergedSessionTask,
+} from '../../hooks/useSessionActivity';
+import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
+import { showToast } from '../../hooks/useToast';
+import {
+  useSessionIsLoadingHistory,
+  useSessionIsStreaming,
+  useSessionPendingToolCalls,
+  useSessionPlan,
+  useSessionTerminals,
+} from '../../hooks/useSession';
 import { useSessions } from '../../hooks/useSessions';
 import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
+import { exportSessionToMarkdown } from '../../utils/exportSession';
 import styles from './session-panes.module.scss';
 import { SESSION_DRAG_MIME } from '../../constants';
 
@@ -21,6 +77,7 @@ import { SESSION_DRAG_MIME } from '../../constants';
 // too narrow to read; dragging or splitting at the cap swaps the active pane
 // instead of adding a new column.
 const MAX_PANES = 4;
+const SPLIT_PANES_STORAGE_KEY = 'acp:split-panes';
 
 // Drop target computed from the cursor position during a session drag:
 // - kind 'gap'  -> insert a new pane at this index; paneIndex/side record
@@ -76,7 +133,7 @@ function sameTarget(a: DropTarget | null, b: DropTarget | null): boolean {
 // position so the render layer can draw an insertion bar without recomputing.
 function computeDropTarget(
   e: React.DragEvent,
-  panes: SessionId[],
+  panes: readonly unknown[],
   widths: number[],
   container: HTMLDivElement | null,
 ): DropTarget | null {
@@ -239,6 +296,92 @@ interface PaneProps {
   dropSide?: 'left' | 'right' | null;
 }
 
+type HeaderPopoverState =
+  | { kind: 'plan' }
+  | { kind: 'tasks' }
+  | { kind: 'subagents'; level: number };
+
+interface MergedSubagentItem {
+  sessionId: string;
+  label: string;
+  typeName?: string;
+  running: boolean;
+  createdAt?: string;
+  logPath?: string;
+}
+
+function mergeSubagentLevel(
+  hostList: HostSessionSubagent[] | undefined,
+  nativeMap: Map<string, Subagent> | null | undefined,
+): MergedSubagentItem[] {
+  const map = new Map<string, MergedSubagentItem>();
+  for (const sub of hostList ?? []) {
+    map.set(sub.sessionId, {
+      sessionId: sub.sessionId,
+      label: sub.role || sub.typeName || sub.sessionId.slice(0, 8),
+      typeName: sub.typeName,
+      running: sub.status === 'running',
+      createdAt: sub.createdAt,
+      logPath: sub.logPath,
+    });
+  }
+  if (nativeMap) {
+    for (const sub of nativeMap.values()) {
+      const running = sub.state?.state === 'running' || sub.state?.state === 'requires_action';
+      const existing = map.get(sub.sessionId);
+      map.set(sub.sessionId, {
+        sessionId: sub.sessionId,
+        label: sub.title || existing?.label || sub.sessionId.slice(0, 8),
+        typeName: existing?.typeName,
+        running: running || existing?.running || false,
+        createdAt: existing?.createdAt,
+        logPath: existing?.logPath,
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : Number.NaN;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : Number.NaN;
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+      return tb - ta;
+    }
+    if (Number.isNaN(ta) !== Number.isNaN(tb)) {
+      return Number.isNaN(ta) ? -1 : 1;
+    }
+    return 0;
+  });
+}
+
+type MergedTaskItem = MergedSessionTask;
+
+const EMPTY_PLAN: PlanEntry[] = [];
+
+function formatShortTime(iso?: string): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function renderPlanEntryIcon(status: string): React.ReactNode {
+  switch (status) {
+    case 'in_progress':
+      return <SyncOutlined spin />;
+    case 'completed':
+      return <CheckCircleFilled />;
+    case 'failed':
+      return <CloseCircleFilled />;
+    case 'skipped':
+      return <MinusCircleOutlined />;
+    default:
+      return <CheckCircleOutlined />;
+  }
+}
+
+const EMPTY_SUBAGENT_PATH: string[] = [];
+const EMPTY_HOST_SUBAGENTS: Record<string, HostSessionSubagent[]> = {};
+const EMPTY_HOST_TASKS: HostSessionBackgroundTask[] = [];
+
 const Pane = memo(function Pane({
   sessionId,
   index,
@@ -254,14 +397,690 @@ const Pane = memo(function Pane({
   isDropTarget,
   dropSide,
 }: PaneProps) {
-  const { t } = useI18n();
-  const sessionTitle = useAcpStore((s) => {
-    for (const ws of s.workspaces.values()) {
-      const meta = ws.sessions.get(sessionId);
-      if (meta) return meta.title;
+  const { t, i18n } = useI18n();
+  const isZh = i18n.language?.startsWith('zh');
+  const { getClient } = useAcpContext();
+  const platform = useContext(PlatformContext);
+  const { openFile: openFileAction } = useFileViewer();
+  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
+  const navigateFile = onNavigateFile ?? openFileAction;
+  const { forkSession, setActiveSession } = useSessions();
+  const [isForking, setIsForking] = useState(false);
+  const [subagentPath, setSubagentPath] = useState<string[]>([]);
+  const [openPopover, setOpenPopover] = useState<HeaderPopoverState | null>(null);
+  const [expandedTaskTailId, setExpandedTaskTailId] = useState<string | null>(null);
+  const [confirmKillTaskId, setConfirmKillTaskId] = useState<string | null>(null);
+  const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
+  const confirmKillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [confirmDismissSubId, setConfirmDismissSubId] = useState<string | null>(null);
+  const [dismissingSubIds, setDismissingSubIds] = useState<Set<string>>(() => new Set());
+  const confirmDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hostSubagentsByParent, setHostSubagentsByParent] = useState<
+    Record<string, HostSessionSubagent[]>
+  >({});
+  const [hostTasksBySession, setHostTasksBySession] = useState<
+    Record<string, HostSessionBackgroundTask[]>
+  >({});
+  const runtimeSigBySessionRef = useRef<Record<string, string>>({});
+  const loadedWhileRunningRef = useRef<Set<string>>(new Set());
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const headerRef = useRef<HTMLDivElement>(null);
+
+  // Synchronously swap per-session UI state during render when the pane switches
+  // root sessions so render-phase derivations and effects never observe the
+  // previous session's subagentPath or host runtime under the new sessionId.
+  const [prevSessionId, setPrevSessionId] = useState(sessionId);
+  const sessionSwitched = prevSessionId !== sessionId;
+  if (sessionSwitched) {
+    setPrevSessionId(sessionId);
+    setSubagentPath([]);
+    setOpenPopover(null);
+    setExpandedTaskTailId(null);
+    setConfirmKillTaskId(null);
+    setKillingTaskIds(new Set());
+    setConfirmDismissSubId(null);
+    setDismissingSubIds(new Set());
+    setHostSubagentsByParent({});
+    setHostTasksBySession({});
+  }
+  const effectiveSubagentPath = sessionSwitched ? EMPTY_SUBAGENT_PATH : subagentPath;
+  const effectiveHostSubagentsByParent = sessionSwitched
+    ? EMPTY_HOST_SUBAGENTS
+    : hostSubagentsByParent;
+
+  const chainParents = useMemo(
+    () => [sessionId, ...effectiveSubagentPath],
+    [sessionId, effectiveSubagentPath],
+  );
+  const viewedSessionId = effectiveSubagentPath[effectiveSubagentPath.length - 1] ?? sessionId;
+  const cachedViewedTasks = getCachedSessionRuntime(viewedSessionId)?.tasks;
+  const effectiveHostTasks = sessionSwitched
+    ? (cachedViewedTasks ?? EMPTY_HOST_TASKS)
+    : (hostTasksBySession[viewedSessionId] ?? cachedViewedTasks ?? EMPTY_HOST_TASKS);
+
+  const isLoadingHistory = useSessionIsLoadingHistory(sessionId);
+  const isViewedLoadingHistory = useSessionIsLoadingHistory(viewedSessionId);
+  const rawPlan = useSessionPlan(viewedSessionId);
+  const pendingToolCalls = useSessionPendingToolCalls(viewedSessionId);
+  const terminals = useSessionTerminals(viewedSessionId);
+  const nativeSubagentMaps = useStore(
+    sessionStore,
+    useShallow((s) => chainParents.map((pid) => s.sessions.get(pid)?.subagents ?? null)),
+  );
+  const isStreaming = useSessionIsStreaming(sessionId);
+  const isViewedStreaming = useSessionIsStreaming(viewedSessionId);
+
+  const customTitle = sessionPrefsStore((s) => s.titles[sessionId] ?? null);
+  const { sessionTitle: rawSessionTitle, supportsFork, agentId, workspaceCwd } = useAcpStore(
+    useShallow((s) => {
+      for (const [cwd, ws] of s.workspaces) {
+        const meta = ws.sessions.get(sessionId);
+        if (meta) {
+          return {
+            sessionTitle: meta.title ?? null,
+            supportsFork: !!s.agents.get(meta.agentId)?.capabilities?.sessionCapabilities?.fork,
+            agentId: meta.agentId,
+            workspaceCwd: cwd,
+          };
+        }
+      }
+      return { sessionTitle: null, supportsFork: false, agentId: null, workspaceCwd: null };
+    }),
+  );
+  const sessionTitle = customTitle || rawSessionTitle;
+
+  // Reset per-session mutable refs when switching parent sessions.
+  useEffect(() => {
+    runtimeSigBySessionRef.current = {};
+    loadedWhileRunningRef.current.clear();
+    prevActiveLeafRunningRef.current = { rootSessionId: sessionId, id: null, running: false };
+  }, [sessionId]);
+
+  // Reset transient per-task card states when switching between main agent and subagents.
+  useEffect(() => {
+    setExpandedTaskTailId(null);
+    setConfirmKillTaskId(null);
+  }, [viewedSessionId]);
+
+  // Dismiss header popovers on outside click, Escape, or workbench view switch.
+  useEffect(() => {
+    if (!openPopover) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
+        setOpenPopover(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPopover(null);
+    };
+    const handleViewChange = () => setOpenPopover(null);
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('acp:view-change', handleViewChange);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('acp:view-change', handleViewChange);
+    };
+  }, [openPopover]);
+
+  const applyHostRuntime = useCallback((targetId: string, info: HostSessionRuntime) => {
+    setCachedSessionRuntime(targetId, info);
+    const nextSubagents = info.subagents ?? [];
+    const nextTasks = info.tasks ?? [];
+    if (targetId === sessionIdRef.current) {
+      sessionActivityStore.getState().setSessionActivity(targetId, {
+        runningTasks: nextTasks.filter((t) => t.status === 'running').length,
+        runningSubagents: nextSubagents.filter((s) => s.status === 'running').length,
+        activePrompt: Boolean(info.activePrompt),
+      });
     }
-    return null;
+    if (info.usage && info.usage.used > 0) {
+      const curUsage = sessionStore.getState().sessions.get(targetId)?.usage;
+      if (!curUsage || curUsage.used !== info.usage.used || curUsage.size !== info.usage.size) {
+        sessionStore.getState().setUsage(targetId, {
+          used: info.usage.used,
+          size: info.usage.size,
+          cost: curUsage?.cost,
+        });
+      }
+    }
+    const sig = JSON.stringify({ subagents: nextSubagents, tasks: nextTasks });
+    if (sig !== runtimeSigBySessionRef.current[targetId]) {
+      runtimeSigBySessionRef.current[targetId] = sig;
+      setHostSubagentsByParent((prev) => ({ ...prev, [targetId]: nextSubagents }));
+      setHostTasksBySession((prev) => ({ ...prev, [targetId]: nextTasks }));
+    }
+  }, []);
+
+  // Event-driven runtime inspector fetch for the root session (subagents + background tasks).
+  // Runs in parallel with history replay (never blocked by `isLoadingHistory`) and
+  // reuses in-flight prefetches started by `selectSession` so header chips render
+  // without lagging behind the conversation area.
+  const runtimeRevision = sessionActivityStore((s) => s.runtimeRevisions[sessionId] ?? 0);
+
+  useEffect(() => {
+    if (openPopover?.kind === 'tasks') {
+      sessionActivityStore.getState().bumpRuntimeRevision(viewedSessionId);
+    } else if (openPopover?.kind === 'subagents') {
+      const targetParentId = chainParents[openPopover.level] ?? sessionId;
+      sessionActivityStore.getState().bumpRuntimeRevision(targetParentId);
+    }
+  }, [openPopover, viewedSessionId, chainParents, sessionId]);
+
+  useEffect(() => {
+    const inspector = platform?.sessionInspector;
+    if (!inspector) return;
+    let cancelled = false;
+    void prefetchSessionRuntime(inspector, sessionId, { force: runtimeRevision > 0 }).then(
+      (info) => {
+        if (!cancelled && info) applyHostRuntime(sessionId, info);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    platform?.sessionInspector,
+    sessionId,
+    isStreaming,
+    runtimeRevision,
+    applyHostRuntime,
+  ]);
+
+  // On-demand SSE live log tailing ONLY while the Tasks popover is open and
+  // at least one host background task for the viewed agent session is running.
+  const runningHostTaskIdsKey = useMemo(
+    () =>
+      effectiveHostTasks
+        .filter((t) => t.status === 'running')
+        .map((t) => t.taskId)
+        .join(','),
+    [effectiveHostTasks],
+  );
+
+  useEffect(() => {
+    const subscribe = platform?.sessionInspector?.subscribeTaskTails;
+    if (openPopover?.kind !== 'tasks' || !subscribe || !runningHostTaskIdsKey) {
+      return;
+    }
+    const targetSessionId = viewedSessionId;
+    const ids = runningHostTaskIdsKey.split(',').filter(Boolean);
+    return subscribe(targetSessionId, ids, (tails) => {
+      setHostTasksBySession((prev) => {
+        const cur = prev[targetSessionId] ?? getCachedSessionRuntime(targetSessionId)?.tasks;
+        if (!cur) return prev;
+        let changed = false;
+        const next = cur.map((ht) => {
+          const nextTail = tails[ht.taskId];
+          if (nextTail !== undefined && nextTail !== ht.tail) {
+            changed = true;
+            return { ...ht, tail: nextTail };
+          }
+          return ht;
+        });
+        if (!changed) return prev;
+        const cached = getCachedSessionRuntime(targetSessionId);
+        if (cached) setCachedSessionRuntime(targetSessionId, { ...cached, tasks: next });
+        return { ...prev, [targetSessionId]: next };
+      });
+    });
+  }, [
+    platform?.sessionInspector?.subscribeTaskTails,
+    openPopover?.kind,
+    viewedSessionId,
+    runningHostTaskIdsKey,
+  ]);
+
+  const subagentLevels = useMemo(() => {
+    return chainParents.map((parentId, level) => {
+      const hostList =
+        effectiveHostSubagentsByParent[parentId] ?? getCachedSessionRuntime(parentId)?.subagents;
+      const items = mergeSubagentLevel(
+        hostList,
+        isLoadingHistory ? null : nativeSubagentMaps[level],
+      );
+      const selectedId = effectiveSubagentPath[level] ?? null;
+      const selectedItem = selectedId
+        ? items.find((item) => item.sessionId === selectedId) ?? {
+            sessionId: selectedId,
+            label: selectedId.slice(0, 8),
+            running: false,
+          }
+        : null;
+      const runningCount = items.filter((item) => item.running).length;
+      return { level, parentId, items, selectedId, selectedItem, runningCount };
+    });
+  }, [
+    isLoadingHistory,
+    chainParents,
+    effectiveHostSubagentsByParent,
+    nativeSubagentMaps,
+    effectiveSubagentPath,
+  ]);
+
+  // Inspect nested subagents on demand & on WS activity revision bumps (zero timer polling).
+  const activeLeafSubagentId = effectiveSubagentPath[effectiveSubagentPath.length - 1] ?? null;
+  const activeLeafParentSubagentId =
+    effectiveSubagentPath.length >= 2
+      ? effectiveSubagentPath[effectiveSubagentPath.length - 2]
+      : null;
+  const activeLeafSubagentRunning = useMemo(() => {
+    if (!activeLeafSubagentId) return false;
+    const parentLevel = subagentLevels[effectiveSubagentPath.length - 1];
+    return parentLevel?.selectedItem?.running ?? false;
+  }, [activeLeafSubagentId, subagentLevels, effectiveSubagentPath.length]);
+  const nestedRuntimeRevision = sessionActivityStore(
+    (s) =>
+      (s.runtimeRevisions[sessionId] ?? 0) +
+      (activeLeafSubagentId ? s.runtimeRevisions[activeLeafSubagentId] ?? 0 : 0) +
+      (activeLeafParentSubagentId ? s.runtimeRevisions[activeLeafParentSubagentId] ?? 0 : 0),
+  );
+
+  useEffect(() => {
+    const inspector = platform?.sessionInspector;
+    if (!inspector || !activeLeafSubagentId) return;
+    let cancelled = false;
+    const refreshParent = Boolean(activeLeafParentSubagentId && activeLeafSubagentRunning);
+    const fetchRuntimeFor = async (targetId: string) => {
+      const info = await prefetchSessionRuntime(inspector, targetId, {
+        force: nestedRuntimeRevision > 0,
+      });
+      if (!cancelled && info) applyHostRuntime(targetId, info);
+    };
+    const targets =
+      refreshParent && activeLeafParentSubagentId
+        ? [activeLeafSubagentId, activeLeafParentSubagentId]
+        : [activeLeafSubagentId];
+    void Promise.all(targets.map((targetId) => fetchRuntimeFor(targetId)));
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    platform?.sessionInspector,
+    activeLeafSubagentId,
+    activeLeafParentSubagentId,
+    activeLeafSubagentRunning,
+    isViewedStreaming,
+    nestedRuntimeRevision,
+    applyHostRuntime,
+  ]);
+
+  // Suppress transient ACP-replayed plan/tool calls while history replays,
+  // while keeping authoritative host tasks visible immediately without lag.
+  const plan = isViewedLoadingHistory ? EMPTY_PLAN : rawPlan;
+  const planCompletedCount = useMemo(
+    () => plan.filter((e) => e.status === 'completed').length,
+    [plan],
+  );
+  const planInProgressCount = useMemo(
+    () => plan.filter((e) => e.status === 'in_progress').length,
+    [plan],
+  );
+  const planFailedCount = useMemo(
+    () => plan.filter((e) => e.status === 'failed').length,
+    [plan],
+  );
+
+  const taskItems = useMemo<MergedTaskItem[]>(() => {
+    return mergeSessionTasks(
+      isViewedLoadingHistory ? [] : pendingToolCalls,
+      isViewedLoadingHistory ? [] : terminals,
+      effectiveHostTasks,
+      isZh ? '执行命令' : 'Running command',
+    );
+  }, [isViewedLoadingHistory, pendingToolCalls, terminals, effectiveHostTasks, isZh]);
+
+  const runningTaskCount = useMemo(
+    () => taskItems.filter((item) => item.status === 'running').length,
+    [taskItems],
+  );
+
+  // Auto-refresh an open subagent transcript when it transitions from running -> completed.
+  const prevActiveLeafRunningRef = useRef<{
+    rootSessionId: string;
+    id: string | null;
+    running: boolean;
+  }>({
+    rootSessionId: sessionId,
+    id: null,
+    running: false,
   });
+
+  useEffect(() => {
+    if (isLoadingHistory) return;
+    const prev = prevActiveLeafRunningRef.current;
+    prevActiveLeafRunningRef.current = {
+      rootSessionId: sessionId,
+      id: activeLeafSubagentId,
+      running: activeLeafSubagentRunning,
+    };
+    if (
+      activeLeafSubagentId &&
+      prev.rootSessionId === sessionId &&
+      prev.id === activeLeafSubagentId &&
+      prev.running &&
+      !activeLeafSubagentRunning &&
+      agentId &&
+      workspaceCwd
+    ) {
+      const client = getClient(agentId);
+      if (client) {
+        loadedWhileRunningRef.current.delete(activeLeafSubagentId);
+        void coreLoadSession(client, activeLeafSubagentId, workspaceCwd).catch(() => {});
+      }
+    }
+  }, [
+    sessionId,
+    isLoadingHistory,
+    activeLeafSubagentId,
+    activeLeafSubagentRunning,
+    agentId,
+    workspaceCwd,
+    getClient,
+  ]);
+
+  const togglePopover = useCallback((next: HeaderPopoverState, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setOpenPopover((prev) => {
+      if (!prev) return next;
+      if (prev.kind !== next.kind) return next;
+      if (prev.kind === 'subagents' && next.kind === 'subagents') {
+        return prev.level === next.level ? null : next;
+      }
+      return null;
+    });
+  }, []);
+
+  const handleKillTask = useCallback(
+    async (task: MergedTaskItem) => {
+      const killFn = platform?.sessionInspector?.killTask;
+      if (!killFn) return;
+      const capturedRootSessionId = sessionId;
+      const capturedSessionId = viewedSessionId;
+      if (confirmKillTaskId !== task.id) {
+        setConfirmKillTaskId(task.id);
+        if (confirmKillTimerRef.current) clearTimeout(confirmKillTimerRef.current);
+        confirmKillTimerRef.current = setTimeout(() => {
+          setConfirmKillTaskId((cur) => (cur === task.id ? null : cur));
+        }, 3500);
+        return;
+      }
+      if (confirmKillTimerRef.current) {
+        clearTimeout(confirmKillTimerRef.current);
+        confirmKillTimerRef.current = null;
+      }
+      setConfirmKillTaskId(null);
+      setKillingTaskIds((prev) => new Set(prev).add(task.id));
+      try {
+        const res = await killFn(capturedSessionId, task.shortId ?? task.id, task.commandLine);
+        if (res && res.ok === false) {
+          showToast({
+            kind: 'warning',
+            message: res.message || (isZh ? '未找到可终止的后台任务进程' : 'Task process not found or already exited'),
+          });
+        } else {
+          const resolvedStatus: 'completed' | 'cancelled' =
+            res?.status ?? (res?.alreadyExited ? 'completed' : 'cancelled');
+          const nowIso = new Date().toISOString();
+          const normTargetCmd = (task.commandLine ?? '').replace(/\s+/g, ' ').trim();
+          const matchesKilled = (ht: HostSessionBackgroundTask): boolean => {
+            const idHit = ht.taskId === task.id || (Boolean(task.shortId) && ht.taskId === task.shortId);
+            const cmdHit =
+              ht.status === 'running' &&
+              Boolean(normTargetCmd) &&
+              (ht.commandLine ?? '').replace(/\s+/g, ' ').trim() === normTargetCmd;
+            return idHit || cmdHit;
+          };
+          if (sessionIdRef.current === capturedRootSessionId) {
+            setHostTasksBySession((prev) => {
+              const cur = prev[capturedSessionId] ?? getCachedSessionRuntime(capturedSessionId)?.tasks;
+              if (!cur) return prev;
+              const nextTasks = cur.map((ht) =>
+                matchesKilled(ht)
+                  ? { ...ht, status: resolvedStatus, completedAt: ht.completedAt ?? nowIso }
+                  : ht,
+              );
+              const cached = getCachedSessionRuntime(capturedSessionId);
+              if (cached) setCachedSessionRuntime(capturedSessionId, { ...cached, tasks: nextTasks });
+              return {
+                ...prev,
+                [capturedSessionId]: nextTasks,
+              };
+            });
+            delete runtimeSigBySessionRef.current[capturedSessionId];
+          }
+          resolveSessionLocalTask(capturedSessionId, [task.id, task.shortId], task.commandLine, resolvedStatus);
+          const prevAct = sessionActivityStore.getState().bySession[capturedSessionId];
+          if (prevAct || capturedSessionId === capturedRootSessionId) {
+            sessionActivityStore.getState().setSessionActivity(capturedSessionId, {
+              runningTasks: Math.max(0, (prevAct?.runningTasks ?? 1) - 1),
+              runningSubagents: prevAct?.runningSubagents ?? 0,
+              activePrompt: Boolean(prevAct?.activePrompt),
+              ...(prevAct?.pendingPermission ? { pendingPermission: true } : {}),
+            });
+          }
+          sessionActivityStore.getState().bumpRuntimeRevision(capturedSessionId);
+          if (capturedSessionId !== capturedRootSessionId) {
+            sessionActivityStore.getState().bumpRuntimeRevision(capturedRootSessionId);
+          }
+          showToast({
+            kind: res?.alreadyExited ? 'info' : 'success',
+            message: res?.alreadyExited
+              ? isZh
+                ? '进程已不存在，已将该任务更新为已退出'
+                : 'Process already exited; task marked as completed'
+              : isZh
+                ? '已终止后台任务'
+                : 'Background task terminated',
+          });
+        }
+        try {
+          const refreshed = await platform?.sessionInspector?.getRuntime(capturedSessionId);
+          if (refreshed?.tasks) {
+            if (sessionIdRef.current === capturedRootSessionId) {
+              applyHostRuntime(capturedSessionId, refreshed);
+            } else if (capturedSessionId === capturedRootSessionId) {
+              sessionActivityStore.getState().setSessionActivity(capturedSessionId, {
+                runningTasks: refreshed.tasks.filter((t) => t.status === 'running').length,
+                runningSubagents: (refreshed.subagents ?? []).filter((s) => s.status === 'running').length,
+                activePrompt: Boolean(refreshed.activePrompt),
+              });
+            }
+          }
+        } catch {
+          // Non-fatal: optimistic update already applied
+        }
+      } catch (err) {
+        console.error('Failed to kill background task:', err);
+        showToast({
+          kind: 'error',
+          message: isZh ? '终止后台任务失败' : 'Failed to kill background task',
+        });
+      } finally {
+        if (sessionIdRef.current === capturedRootSessionId) {
+          setKillingTaskIds((prev) => {
+            const next = new Set(prev);
+            next.delete(task.id);
+            return next;
+          });
+        }
+      }
+    },
+    [platform?.sessionInspector, sessionId, viewedSessionId, confirmKillTaskId, isZh, applyHostRuntime],
+  );
+
+  const handleDismissSubagent = useCallback(
+    async (parentId: string, sub: MergedSubagentItem) => {
+      const dismissFn = platform?.sessionInspector?.dismissSubagent;
+      if (!dismissFn) return;
+      const capturedRootSessionId = sessionId;
+      if (confirmDismissSubId !== sub.sessionId) {
+        setConfirmDismissSubId(sub.sessionId);
+        if (confirmDismissTimerRef.current) clearTimeout(confirmDismissTimerRef.current);
+        confirmDismissTimerRef.current = setTimeout(() => {
+          setConfirmDismissSubId((cur) => (cur === sub.sessionId ? null : cur));
+        }, 3500);
+        return;
+      }
+      if (confirmDismissTimerRef.current) {
+        clearTimeout(confirmDismissTimerRef.current);
+        confirmDismissTimerRef.current = null;
+      }
+      setConfirmDismissSubId(null);
+      setDismissingSubIds((prev) => new Set(prev).add(sub.sessionId));
+      try {
+        const res = await dismissFn(parentId, sub.sessionId);
+        if (res && res.ok === false) {
+          showToast({
+            kind: 'warning',
+            message:
+              res.message ||
+              (isZh ? '未能标记该子代理为已结束' : 'Failed to dismiss running subagent'),
+          });
+        } else {
+          if (sessionIdRef.current === capturedRootSessionId) {
+            setHostSubagentsByParent((prev) => {
+              const list = prev[parentId] ?? getCachedSessionRuntime(parentId)?.subagents;
+              if (!list) return prev;
+              const nextList = list.map((item) =>
+                item.sessionId === sub.sessionId
+                  ? { ...item, status: 'completed' as const }
+                  : item,
+              );
+              const cached = getCachedSessionRuntime(parentId);
+              if (cached) setCachedSessionRuntime(parentId, { ...cached, subagents: nextList });
+              return {
+                ...prev,
+                [parentId]: nextList,
+              };
+            });
+            delete runtimeSigBySessionRef.current[parentId];
+          }
+          // Also mark native ACP subagent entry idle so merged status updates immediately.
+          const nativeSub = sessionStore
+            .getState()
+            .sessions.get(parentId)
+            ?.subagents.get(sub.sessionId);
+          if (nativeSub && (nativeSub.state?.state === 'running' || nativeSub.state?.state === 'requires_action')) {
+            sessionStore.getState().updateSubagent(parentId, {
+              ...nativeSub,
+              state: { state: 'idle' },
+            });
+          }
+          if (parentId === capturedRootSessionId) {
+            const prevAct = sessionActivityStore.getState().bySession[capturedRootSessionId];
+            sessionActivityStore.getState().setSessionActivity(capturedRootSessionId, {
+              runningTasks: prevAct?.runningTasks ?? 0,
+              runningSubagents: Math.max(0, (prevAct?.runningSubagents ?? 1) - 1),
+              activePrompt: Boolean(prevAct?.activePrompt),
+            });
+            sessionActivityStore.getState().bumpRuntimeRevision(capturedRootSessionId);
+          }
+          showToast({
+            kind: 'success',
+            message: res?.message || (isZh ? '已将子代理标记为已结束' : 'Marked subagent as exited'),
+          });
+        }
+      } catch (err) {
+        console.error('Failed to dismiss subagent:', err);
+        showToast({
+          kind: 'error',
+          message: isZh ? '标记子代理结束失败' : 'Failed to dismiss subagent',
+        });
+      } finally {
+        if (sessionIdRef.current === capturedRootSessionId) {
+          setDismissingSubIds((prev) => {
+            const next = new Set(prev);
+            next.delete(sub.sessionId);
+            return next;
+          });
+        }
+      }
+    },
+    [platform?.sessionInspector, sessionId, confirmDismissSubId, isZh],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (confirmKillTimerRef.current) {
+        clearTimeout(confirmKillTimerRef.current);
+      }
+      if (confirmDismissTimerRef.current) {
+        clearTimeout(confirmDismissTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleRefreshSubagent = useCallback(
+    async (subSessionId: string, isRunning: boolean) => {
+      sessionActivityStore.getState().bumpRuntimeRevision(subSessionId);
+      if (!agentId || !workspaceCwd) return;
+      const client = getClient(agentId);
+      if (!client) return;
+      if (isRunning) {
+        loadedWhileRunningRef.current.add(subSessionId);
+      } else {
+        loadedWhileRunningRef.current.delete(subSessionId);
+      }
+      try {
+        await coreLoadSession(client, subSessionId, workspaceCwd);
+      } catch (err) {
+        console.error('Failed to reload subagent session:', err);
+      }
+    },
+    [agentId, workspaceCwd, getClient],
+  );
+
+  const handleSelectSubagent = useCallback(
+    async (level: number, subSessionId: string | null) => {
+      setOpenPopover(null);
+      if (!subSessionId) {
+        setSubagentPath((prev) => prev.slice(0, level));
+        return;
+      }
+      setSubagentPath((prev) => [...prev.slice(0, level), subSessionId]);
+      const isRunning =
+        subagentLevels[level]?.items.find((item) => item.sessionId === subSessionId)?.running ??
+        false;
+      const alreadyLoaded = (sessionStore.getState().sessions.get(subSessionId)?.messages.length ?? 0) > 0;
+      const wasLoadedWhileRunning = loadedWhileRunningRef.current.has(subSessionId);
+      if ((!alreadyLoaded || wasLoadedWhileRunning || isRunning) && agentId && workspaceCwd) {
+        const client = getClient(agentId);
+        if (client) {
+          if (isRunning) {
+            loadedWhileRunningRef.current.add(subSessionId);
+          } else {
+            loadedWhileRunningRef.current.delete(subSessionId);
+          }
+          try {
+            await coreLoadSession(client, subSessionId, workspaceCwd);
+          } catch (err) {
+            console.error('Failed to load subagent session:', err);
+          }
+        }
+      }
+    },
+    [subagentLevels, agentId, workspaceCwd, getClient],
+  );
+
+  const handleFork = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (isForking) return;
+      setIsForking(true);
+      try {
+        const newId = await forkSession(sessionId);
+        setActiveSession(newId);
+      } catch (err) {
+        console.error('Failed to fork session:', err);
+      } finally {
+        setIsForking(false);
+      }
+    },
+    [forkSession, isForking, sessionId, setActiveSession],
+  );
 
   const cls = [
     styles.acpSplitPane,
@@ -288,40 +1107,620 @@ const Pane = memo(function Pane({
       style={{ flexGrow: widthPct, flexBasis: 0 }}
       onMouseDown={() => onFocus(index)}
     >
-      <div className={styles.acpSplitPaneHeader}>
-        <span className={styles.acpSplitPaneTitle}>
-          {sessionTitle || t('chat.title')}
-        </span>
-        <div className={styles.acpSplitPaneActions}>
+      <div className={styles.acpSplitPaneHeader} ref={headerRef}>
+        <div className={styles.acpSplitPaneHeaderLeft}>
           <button
             type="button"
-            className={styles.acpSplitPaneBtn}
-            disabled={!canSplit}
-            onClick={(e) => { e.stopPropagation(); onSplit(index); }}
-            aria-label={t('splitView.split')}
-            title={canSplit ? t('splitView.split') : t('splitView.maxPanes')}
+            className={`${styles.acpSplitPaneTitleBtn}${
+              effectiveSubagentPath.length === 0 ? ` ${styles.acpSplitPaneTitleBtnActive}` : ''
+            }`}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSubagentPath([]);
+              setOpenPopover(null);
+            }}
+            title={sessionTitle || t('chat.title')}
           >
-            <SplitCellsOutlined />
+            {sessionTitle || t('chat.title')}
           </button>
-          {extras}
-          {canClose && (
+
+          {subagentLevels.map((lvl) => {
+            if (lvl.items.length === 0 && !lvl.selectedItem) return null;
+            const isPopoverOpen =
+              openPopover?.kind === 'subagents' && openPopover.level === lvl.level;
+            const isActiveLeaf =
+              lvl.selectedItem !== null && lvl.level === effectiveSubagentPath.length - 1;
+            const hasRunning = lvl.selectedItem
+              ? lvl.selectedItem.running
+              : lvl.runningCount > 0;
+
+            return (
+              <Fragment key={`${lvl.parentId}-${lvl.level}`}>
+                <span className={styles.acpSplitPaneSubagentSep} aria-hidden="true">/</span>
+                <div className={styles.acpSplitPaneSubagentChipWrap}>
+                  <button
+                    type="button"
+                    className={`${styles.acpStatusChip} ${styles.acpStatusChipBreadcrumb}${
+                      hasRunning || isActiveLeaf ? ` ${styles.acpStatusChipActive}` : ''
+                    }${isPopoverOpen ? ` ${styles.acpStatusChipOpen}` : ''}`}
+                    aria-expanded={isPopoverOpen}
+                    aria-haspopup="dialog"
+                    onClick={(e) => togglePopover({ kind: 'subagents', level: lvl.level }, e)}
+                    title={
+                      lvl.selectedItem
+                        ? isZh
+                          ? `当前子代理：${lvl.selectedItem.label}（共 ${lvl.items.length} 个，点击切换）`
+                          : `Subagent: ${lvl.selectedItem.label} (${lvl.items.length} total)`
+                        : lvl.runningCount > 0
+                          ? isZh
+                            ? `子代理：${lvl.runningCount} 个运行中，共 ${lvl.items.length} 个`
+                            : `Subagents: ${lvl.runningCount} running / ${lvl.items.length} total`
+                          : isZh
+                            ? `子代理：共 ${lvl.items.length} 个`
+                            : `Subagents: ${lvl.items.length}`
+                    }
+                  >
+                    <span className={styles.acpStatusChipIcon}>
+                      {hasRunning ? <SyncOutlined spin /> : <RobotOutlined />}
+                    </span>
+                    <span className={styles.acpStatusChipText}>
+                      {lvl.selectedItem
+                        ? lvl.items.length > 1
+                          ? `${lvl.selectedItem.label} (${lvl.items.length})`
+                          : lvl.selectedItem.label
+                        : lvl.runningCount > 0
+                          ? isZh
+                            ? `子代理 ${lvl.runningCount}/${lvl.items.length}`
+                            : `Subagents ${lvl.runningCount}/${lvl.items.length}`
+                          : isZh
+                            ? `子代理 ${lvl.items.length}`
+                            : `Subagents ${lvl.items.length}`}
+                    </span>
+                  </button>
+                  {lvl.selectedItem && (
+                    <>
+                      {isActiveLeaf && agentId && workspaceCwd && (
+                        <button
+                          type="button"
+                          className={styles.acpSplitPaneSubagentCrumbClose}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleRefreshSubagent(
+                              lvl.selectedItem!.sessionId,
+                              lvl.selectedItem!.running,
+                            );
+                          }}
+                          aria-label={isZh ? '刷新子代理记录' : 'Refresh subagent transcript'}
+                          title={isZh ? '刷新子代理对话记录' : 'Refresh subagent transcript'}
+                        >
+                          <ReloadOutlined />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={styles.acpSplitPaneSubagentCrumbClose}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSubagentPath((prev) => prev.slice(0, lvl.level));
+                          setOpenPopover(null);
+                        }}
+                        aria-label={isZh ? '返回上一级会话' : 'Back to parent session'}
+                        title={isZh ? '返回上一级会话' : 'Back to parent session'}
+                      >
+                        <CloseOutlined />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </Fragment>
+            );
+          })}
+        </div>
+
+        <div className={styles.acpSplitPaneHeaderRight}>
+          {(plan.length > 0 || taskItems.length > 0) && (
+            <div
+              className={styles.acpSplitPaneStatusGroup}
+              role="group"
+              aria-label={isZh ? '会话状态摘要' : 'Session status summary'}
+            >
+              {plan.length > 0 && (
+                <button
+                  type="button"
+                  className={`${styles.acpStatusChip}${
+                    planInProgressCount > 0
+                      ? ` ${styles.acpStatusChipActive}`
+                      : planFailedCount > 0
+                        ? ` ${styles.acpStatusChipError}`
+                        : planCompletedCount === plan.length
+                          ? ` ${styles.acpStatusChipDone}`
+                          : ''
+                  }${openPopover?.kind === 'plan' ? ` ${styles.acpStatusChipOpen}` : ''}`}
+                  aria-expanded={openPopover?.kind === 'plan'}
+                  aria-haspopup="dialog"
+                  onClick={(e) => togglePopover({ kind: 'plan' }, e)}
+                  title={
+                    isZh
+                      ? `计划：已完成 ${planCompletedCount}/${plan.length}`
+                      : `Plan: ${planCompletedCount}/${plan.length} completed`
+                  }
+                >
+                  <span className={styles.acpStatusChipIcon}>
+                    {planInProgressCount > 0 ? (
+                      <SyncOutlined spin />
+                    ) : planFailedCount > 0 ? (
+                      <CloseCircleFilled />
+                    ) : planCompletedCount === plan.length ? (
+                      <CheckCircleFilled />
+                    ) : (
+                      <UnorderedListOutlined />
+                    )}
+                  </span>
+                  <span className={styles.acpStatusChipText}>
+                    {isZh ? `计划 ${planCompletedCount}/${plan.length}` : `Plan ${planCompletedCount}/${plan.length}`}
+                  </span>
+                </button>
+              )}
+
+              {taskItems.length > 0 && (
+                <button
+                  type="button"
+                  className={`${styles.acpStatusChip}${
+                    runningTaskCount > 0 ? ` ${styles.acpStatusChipActive}` : ''
+                  }${openPopover?.kind === 'tasks' ? ` ${styles.acpStatusChipOpen}` : ''}`}
+                  aria-expanded={openPopover?.kind === 'tasks'}
+                  aria-haspopup="dialog"
+                  onClick={(e) => togglePopover({ kind: 'tasks' }, e)}
+                  title={
+                    runningTaskCount > 0
+                      ? isZh
+                        ? `后台任务：${runningTaskCount} 个运行中，共 ${taskItems.length} 个`
+                        : `Background tasks: ${runningTaskCount} running / ${taskItems.length} total`
+                      : isZh
+                        ? `最近后台任务：${taskItems.length} 个`
+                        : `Recent background tasks: ${taskItems.length}`
+                  }
+                >
+                  <span className={styles.acpStatusChipIcon}>
+                    {runningTaskCount > 0 ? <SyncOutlined spin /> : <CodeOutlined />}
+                  </span>
+                  <span className={styles.acpStatusChipText}>
+                    {runningTaskCount > 0
+                      ? isZh
+                        ? `任务 ${runningTaskCount}/${taskItems.length}`
+                        : `Tasks ${runningTaskCount}/${taskItems.length}`
+                      : isZh
+                        ? `任务 ${taskItems.length}`
+                        : `Tasks ${taskItems.length}`}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className={styles.acpSplitPaneActions}>
+            <button
+              type="button"
+              className={`${styles.acpSplitPaneBtn} ${styles.acpSplitPaneModeBtn}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = workbenchUiStore.getState().cycleWorkDetailsMode();
+                showToast({
+                  kind: 'info',
+                  message: isZh ? `过程详情：${next}` : `Work details: ${next}`,
+                });
+              }}
+              aria-label={isZh ? `切换过程详情粒度 (${workDetailsMode})` : `Work details mode (${workDetailsMode})`}
+              title={isZh ? `过程详情粒度：${workDetailsMode}（点击切换）` : `Work details: ${workDetailsMode} (click to cycle)`}
+            >
+              <EyeOutlined />
+              <span className={styles.acpSplitPaneModeBadge} aria-hidden="true">
+                {workDetailsMode[0].toUpperCase()}
+              </span>
+            </button>
             <button
               type="button"
               className={styles.acpSplitPaneBtn}
-              onClick={(e) => { e.stopPropagation(); onClose(index); }}
-              aria-label={t('splitView.closePane')}
-              title={t('splitView.closePane')}
+              onClick={(e) => {
+                e.stopPropagation();
+                workbenchUiStore.getState().requestChatSearch(viewedSessionId);
+              }}
+              aria-label={isZh ? '搜索对话' : 'Search conversation'}
+              title={isZh ? '搜索当前对话' : 'Search conversation'}
             >
-              <CloseOutlined />
+              <SearchOutlined />
             </button>
-          )}
+            <button
+              type="button"
+              className={styles.acpSplitPaneBtn}
+              onClick={(e) => {
+                e.stopPropagation();
+                exportSessionToMarkdown(viewedSessionId, sessionTitle);
+              }}
+              aria-label={isZh ? '导出 Markdown' : 'Export Markdown'}
+              title={isZh ? '导出当前会话为 Markdown' : 'Export as Markdown'}
+            >
+              <DownloadOutlined />
+            </button>
+            {supportsFork && (
+              <button
+                type="button"
+                className={styles.acpSplitPaneBtn}
+                disabled={isForking}
+                onClick={(e) => void handleFork(e)}
+                aria-label={t('sessionList.forkSession')}
+                title={t('sessionList.forkSession')}
+              >
+                <ForkOutlined />
+              </button>
+            )}
+            <button
+              type="button"
+              className={styles.acpSplitPaneBtn}
+              disabled={!canSplit}
+              onClick={(e) => { e.stopPropagation(); onSplit(index); }}
+              aria-label={t('splitView.split')}
+              title={canSplit ? t('splitView.split') : t('splitView.maxPanes')}
+            >
+              <SplitCellsOutlined />
+            </button>
+            {extras}
+            {canClose && (
+              <button
+                type="button"
+                className={styles.acpSplitPaneBtn}
+                onClick={(e) => { e.stopPropagation(); onClose(index); }}
+                aria-label={t('splitView.closePane')}
+                title={t('splitView.closePane')}
+              >
+                <CloseOutlined />
+              </button>
+            )}
+          </div>
         </div>
+
+        {openPopover && (
+          <div
+            className={`${styles.acpHeaderPopover}${
+              openPopover.kind === 'subagents' ? ` ${styles.acpHeaderPopoverLeft}` : ''
+            }`}
+            role="dialog"
+            aria-label={
+              openPopover.kind === 'plan'
+                ? isZh ? '执行计划' : 'Execution Plan'
+                : openPopover.kind === 'tasks'
+                  ? isZh ? '后台任务' : 'Background Tasks'
+                  : isZh ? '子代理列表' : 'Subagents'
+            }
+            onClick={(e) => e.stopPropagation()}
+          >
+            {openPopover.kind === 'plan' && (
+              <>
+                <div className={styles.acpHeaderPopoverHeader}>
+                  <span className={styles.acpHeaderPopoverTitle}>
+                    <UnorderedListOutlined />
+                    <span>{isZh ? '执行计划' : t('plan.title')}</span>
+                  </span>
+                  <span className={styles.acpHeaderPopoverMeta}>
+                    {planCompletedCount}/{plan.length}
+                  </span>
+                </div>
+                <div className={styles.acpHeaderPopoverBody}>
+                  <ol className={styles.acpHeaderPlanList}>
+                    {plan.map((entry, idx) => (
+                      <li key={idx} className={styles.acpHeaderPlanItem}>
+                        <span
+                          className={`${styles.acpHeaderPlanStatus} ${
+                            entry.status === 'in_progress'
+                              ? styles.acpHeaderStatusRunning
+                              : entry.status === 'completed'
+                                ? styles.acpHeaderStatusDone
+                                : entry.status === 'failed'
+                                  ? styles.acpHeaderStatusError
+                                  : styles.acpHeaderStatusMuted
+                          }`}
+                        >
+                          {renderPlanEntryIcon(entry.status)}
+                        </span>
+                        <span
+                          className={`${styles.acpHeaderPlanText}${
+                            entry.status === 'completed' ? ` ${styles.acpHeaderPlanTextDone}` : ''
+                          }`}
+                        >
+                          {entry.content}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              </>
+            )}
+
+            {openPopover.kind === 'tasks' && (
+              <>
+                <div className={styles.acpHeaderPopoverHeader}>
+                  <span className={styles.acpHeaderPopoverTitle}>
+                    <CodeOutlined />
+                    <span>{isZh ? '后台任务' : 'Background Tasks'}</span>
+                  </span>
+                  <span className={styles.acpHeaderPopoverMeta}>
+                    {runningTaskCount > 0
+                      ? isZh
+                        ? `${runningTaskCount} 运行中 · 共 ${taskItems.length}`
+                        : `${runningTaskCount} running · ${taskItems.length} total`
+                      : isZh
+                        ? `最近 ${taskItems.length} 个`
+                        : `${taskItems.length} recent`}
+                  </span>
+                </div>
+                <div className={styles.acpHeaderPopoverBody}>
+                  <div className={styles.acpHeaderDetailList}>
+                    {taskItems.map((task) => {
+                      const timeText = formatShortTime(task.createdAt);
+                      const showTail =
+                        Boolean(task.tail) &&
+                        (task.status === 'running' || expandedTaskTailId === task.id);
+                      return (
+                        <div key={task.id} className={styles.acpHeaderTaskCard}>
+                          <div className={styles.acpHeaderTaskRow}>
+                            <span
+                              className={`${styles.acpHeaderItemIcon} ${
+                                task.status === 'running'
+                                  ? styles.acpHeaderStatusRunning
+                                  : task.status === 'completed'
+                                    ? styles.acpHeaderStatusDone
+                                    : styles.acpHeaderStatusMuted
+                              }`}
+                            >
+                              {task.status === 'running' ? (
+                                <SyncOutlined spin />
+                              ) : task.status === 'completed' ? (
+                                <CheckCircleFilled />
+                              ) : (
+                                <CloseCircleOutlined />
+                              )}
+                            </span>
+                            <div className={styles.acpHeaderTaskInfo}>
+                              <div className={styles.acpHeaderTaskLabel} title={task.label}>
+                                {task.label}
+                              </div>
+                              <div className={styles.acpHeaderTaskSub}>
+                                {task.shortId && <span>{task.shortId}</span>}
+                                <span>
+                                  {task.status === 'running'
+                                    ? isZh ? '运行中' : 'Running'
+                                    : task.status === 'completed'
+                                      ? isZh ? '已完成' : 'Completed'
+                                      : isZh ? '已停止' : 'Stopped'}
+                                </span>
+                                {timeText && <span>{timeText}</span>}
+                              </div>
+                            </div>
+                            <div className={styles.acpHeaderTaskActions}>
+                              {task.status === 'running' && platform?.sessionInspector?.killTask && (
+                                <button
+                                  type="button"
+                                  className={`${styles.acpHeaderMiniBtn} ${styles.acpHeaderMiniBtnDanger}`}
+                                  disabled={killingTaskIds.has(task.id)}
+                                  onClick={() => void handleKillTask(task)}
+                                  title={
+                                    confirmKillTaskId === task.id
+                                      ? isZh
+                                        ? '再次点击以确认终止该任务进程'
+                                        : 'Click again to confirm killing this task'
+                                      : isZh
+                                        ? '手动终止该后台任务'
+                                        : 'Kill this running task'
+                                  }
+                                >
+                                  <StopOutlined />
+                                  <span>
+                                    {killingTaskIds.has(task.id)
+                                      ? isZh ? '终止中…' : 'Killing…'
+                                      : confirmKillTaskId === task.id
+                                        ? isZh ? '确认终止?' : 'Confirm?'
+                                        : 'Kill'}
+                                  </span>
+                                </button>
+                              )}
+                              {task.tail && task.status !== 'running' && (
+                                <button
+                                  type="button"
+                                  className={styles.acpHeaderMiniBtn}
+                                  onClick={() =>
+                                    setExpandedTaskTailId((prev) => (prev === task.id ? null : task.id))
+                                  }
+                                >
+                                  {expandedTaskTailId === task.id
+                                    ? isZh ? '收起' : 'Hide'
+                                    : isZh ? '输出' : 'Tail'}
+                                </button>
+                              )}
+                              {task.logPath && navigateFile && (
+                                <button
+                                  type="button"
+                                  className={styles.acpHeaderMiniBtn}
+                                  onClick={() => {
+                                    navigateFile(task.logPath!);
+                                    setOpenPopover(null);
+                                  }}
+                                  title={task.logPath}
+                                >
+                                  <FileTextOutlined />
+                                  <span>{isZh ? '日志' : 'Log'}</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {showTail && (
+                            <pre className={styles.acpHeaderTaskTail}>{task.tail}</pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {openPopover.kind === 'subagents' && (() => {
+              const lvl = subagentLevels[openPopover.level];
+              if (!lvl) return null;
+              return (
+                <>
+                  <div className={styles.acpHeaderPopoverHeader}>
+                    <span className={styles.acpHeaderPopoverTitle}>
+                      <RobotOutlined />
+                      <span>
+                        {lvl.level === 0
+                          ? isZh ? '子代理' : 'Subagents'
+                          : isZh ? '嵌套子代理' : 'Nested Subagents'}
+                      </span>
+                    </span>
+                    <div className={styles.acpHeaderPopoverHeaderRight}>
+                      {effectiveSubagentPath.length > lvl.level && (
+                        <button
+                          type="button"
+                          className={styles.acpHeaderMiniBtn}
+                          onClick={() => {
+                            setSubagentPath((prev) => prev.slice(0, lvl.level));
+                            setOpenPopover(null);
+                          }}
+                        >
+                          {lvl.level === 0
+                            ? isZh ? '返回主会话' : 'Main session'
+                            : isZh ? '返回上级' : 'Parent'}
+                        </button>
+                      )}
+                      <span className={styles.acpHeaderPopoverMeta}>
+                        {lvl.runningCount > 0
+                          ? isZh
+                            ? `${lvl.runningCount} 运行中 · 共 ${lvl.items.length}`
+                            : `${lvl.runningCount} running · ${lvl.items.length} total`
+                          : isZh
+                            ? `共 ${lvl.items.length} 个`
+                            : `${lvl.items.length} total`}
+                      </span>
+                    </div>
+                  </div>
+                  <div className={styles.acpHeaderPopoverBody}>
+                    <div className={styles.acpHeaderDetailList}>
+                      {lvl.items.map((sub) => {
+                        const active = lvl.selectedId === sub.sessionId;
+                        const timeText = formatShortTime(sub.createdAt);
+                        return (
+                          <div
+                            key={sub.sessionId}
+                            className={`${styles.acpHeaderSubagentCard}${
+                              active ? ` ${styles.acpHeaderSubagentCardActive}` : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className={styles.acpHeaderSubagentMain}
+                              onClick={() => void handleSelectSubagent(lvl.level, sub.sessionId)}
+                            >
+                              <span
+                                className={`${styles.acpHeaderItemIcon} ${
+                                  sub.running
+                                    ? styles.acpHeaderStatusRunning
+                                    : styles.acpHeaderStatusDone
+                                }`}
+                              >
+                                {sub.running ? <SyncOutlined spin /> : <CheckCircleFilled />}
+                              </span>
+                              <div className={styles.acpHeaderTaskInfo}>
+                                <div className={styles.acpHeaderTaskLabel} title={sub.label}>
+                                  {sub.label}
+                                </div>
+                                <div className={styles.acpHeaderTaskSub}>
+                                  {sub.typeName && <span>{sub.typeName}</span>}
+                                  <span>
+                                    {sub.running
+                                      ? isZh ? '运行中' : 'Running'
+                                      : isZh ? '已完成' : 'Completed'}
+                                  </span>
+                                  <span>{sub.sessionId.slice(0, 8)}</span>
+                                  {timeText && <span>{timeText}</span>}
+                                </div>
+                              </div>
+                            </button>
+                            <div className={styles.acpHeaderTaskActions}>
+                              {sub.running && platform?.sessionInspector?.dismissSubagent && (
+                                <button
+                                  type="button"
+                                  className={`${styles.acpHeaderMiniBtn} ${styles.acpHeaderMiniBtnDanger}`}
+                                  disabled={dismissingSubIds.has(sub.sessionId)}
+                                  onClick={() => void handleDismissSubagent(lvl.parentId, sub)}
+                                  title={
+                                    confirmDismissSubId === sub.sessionId
+                                      ? isZh
+                                        ? '再次点击确认将该子代理标记为已结束'
+                                        : 'Click again to confirm marking this subagent as exited'
+                                      : isZh
+                                        ? '将该卡住的子代理标记为已结束'
+                                        : 'Dismiss running subagent'
+                                  }
+                                >
+                                  <StopOutlined />
+                                  <span>
+                                    {dismissingSubIds.has(sub.sessionId)
+                                      ? isZh ? '处理中…' : 'Dismissing…'
+                                      : confirmDismissSubId === sub.sessionId
+                                        ? isZh ? '确认结束?' : 'Confirm?'
+                                        : isZh ? '标记结束' : 'Dismiss'}
+                                  </span>
+                                </button>
+                              )}
+                              {agentId && workspaceCwd && (
+                                <button
+                                  type="button"
+                                  className={styles.acpHeaderMiniBtn}
+                                  onClick={() => {
+                                    void handleRefreshSubagent(sub.sessionId, sub.running);
+                                    setSubagentPath((prev) => [...prev.slice(0, lvl.level), sub.sessionId]);
+                                    setOpenPopover(null);
+                                  }}
+                                  aria-label={isZh ? '刷新子代理记录' : 'Reload subagent transcript'}
+                                  title={isZh ? '重新加载子代理对话记录' : 'Reload subagent transcript'}
+                                >
+                                  <ReloadOutlined />
+                                </button>
+                              )}
+                              {sub.logPath && navigateFile && (
+                                <button
+                                  type="button"
+                                  className={styles.acpHeaderMiniBtn}
+                                  onClick={() => {
+                                    navigateFile(sub.logPath!);
+                                    setOpenPopover(null);
+                                  }}
+                                  title={sub.logPath}
+                                >
+                                  <FileTextOutlined />
+                                  <span>{isZh ? '日志' : 'Log'}</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        )}
       </div>
       <div className={styles.acpSplitPaneBody}>
         <ChatView
-          sessionId={sessionId}
+          sessionId={viewedSessionId}
           onNavigateFile={onNavigateFile}
           showHeader={false}
+          showRuntimeBars={false}
+          workspaceCwdOverride={workspaceCwd}
+          readOnlySubagent={effectiveSubagentPath.length > 0}
         />
       </div>
       {dropZoneClass && (
@@ -339,22 +1738,140 @@ const Pane = memo(function Pane({
 // SessionPanes
 // ---------------------------------------------------------------------------
 
+interface PaneEntry {
+  paneId: string;
+  sessionId: SessionId;
+}
+
+interface PersistedSplitPanes {
+  panes: string[];
+  activePane: number;
+  widths: number[];
+}
+
+function readKnownSessionIdsFromStore(): Set<SessionId> {
+  const known = new Set<SessionId>();
+  for (const ws of acpStore.getState().workspaces.values()) {
+    for (const sid of ws.sessions.keys()) known.add(sid);
+  }
+  return known;
+}
+
+function normalizeWidths(rawWidths: unknown, count: number): number[] {
+  if (count <= 0) return [100];
+  if (
+    Array.isArray(rawWidths) &&
+    rawWidths.length === count &&
+    rawWidths.every((w) => typeof w === 'number' && Number.isFinite(w) && w > 0)
+  ) {
+    const nums = rawWidths as number[];
+    const total = nums.reduce((a, b) => a + b, 0);
+    if (total > 0) {
+      return nums.map((w) => (w / total) * 100);
+    }
+  }
+  const equal = 100 / count;
+  return Array.from({ length: count }, () => equal);
+}
+
+function readInitialSplitState(
+  initialSessionId: SessionId | null,
+  makeEntry: (sid: SessionId) => PaneEntry,
+): { panes: PaneEntry[]; activePane: number; widths: number[] } {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(SPLIT_PANES_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PersistedSplitPanes>;
+        if (Array.isArray(parsed?.panes) && parsed.panes.length > 0) {
+          let ids = parsed.panes
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .slice(0, MAX_PANES);
+          let widths = normalizeWidths(parsed.widths, ids.length);
+          let activePane =
+            typeof parsed.activePane === 'number' && Number.isFinite(parsed.activePane)
+              ? Math.max(0, Math.min(Math.round(parsed.activePane), ids.length - 1))
+              : 0;
+
+          const known = readKnownSessionIdsFromStore();
+          if (known.size > 0) {
+            const survivingIds: string[] = [];
+            const survivingWidths: number[] = [];
+            let freed = 0;
+            let removedBefore = 0;
+            for (let i = 0; i < ids.length; i++) {
+              if (known.has(ids[i])) {
+                survivingIds.push(ids[i]);
+                survivingWidths.push(widths[i] ?? 0);
+              } else {
+                freed += widths[i] ?? 0;
+                if (i < activePane) removedBefore += 1;
+              }
+            }
+            if (survivingIds.length > 0) {
+              survivingWidths[0] += freed;
+              ids = survivingIds;
+              widths = normalizeWidths(survivingWidths, ids.length);
+              activePane = Math.max(0, Math.min(activePane - removedBefore, ids.length - 1));
+            } else {
+              ids = [];
+            }
+          }
+
+          if (ids.length > 0) {
+            if (initialSessionId) {
+              const existingIdx = ids.indexOf(initialSessionId);
+              if (existingIdx >= 0 && ids[activePane] !== initialSessionId) {
+                activePane = existingIdx;
+              }
+            }
+            return {
+              panes: ids.map((sid) => makeEntry(sid)),
+              activePane,
+              widths,
+            };
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt sessionStorage payload
+    }
+  }
+  return {
+    panes: initialSessionId ? [makeEntry(initialSessionId)] : [],
+    activePane: 0,
+    widths: [100],
+  };
+}
+
 export function SessionPanes({
   sessionId,
   onNavigateFile,
   headerExtras,
 }: SessionPanesProps) {
   const { t } = useI18n();
+  const { getClient } = useAcpContext();
   const setActiveSession = useAcpStore((s) => s.setActiveSession);
   const { selectSession } = useSessions();
+  const loadingPanesRef = useRef<Set<SessionId>>(new Set());
 
-  // Pane state — each entry is a SessionId. widths[i] is the flex-grow
+  // Pane state — each entry has a stable unique paneId so splitting the same
+  // session never causes duplicate React keys. widths[i] is the flex-grow
   // percentage for panes[i]. They are kept in sync (same length).
-  const [panes, setPanes] = useState<SessionId[]>(() =>
-    sessionId ? [sessionId] : [],
+  const nextPaneIdRef = useRef(0);
+  const createPaneEntry = useCallback(
+    (sid: SessionId): PaneEntry => ({ paneId: `pane-${nextPaneIdRef.current++}`, sessionId: sid }),
+    [],
   );
-  const [activePane, setActivePane] = useState(0);
-  const [widths, setWidths] = useState<number[]>([100]);
+  const initialSplitRef = useRef<{ panes: PaneEntry[]; activePane: number; widths: number[] } | null>(
+    null,
+  );
+  if (!initialSplitRef.current) {
+    initialSplitRef.current = readInitialSplitState(sessionId, createPaneEntry);
+  }
+  const [panes, setPanes] = useState<PaneEntry[]>(() => initialSplitRef.current!.panes);
+  const [activePane, setActivePane] = useState(() => initialSplitRef.current!.activePane);
+  const [widths, setWidths] = useState<number[]>(() => initialSplitRef.current!.widths);
 
   // Refs for use inside event handlers / effects that must read latest state
   // without re-subscribing.
@@ -365,8 +1882,30 @@ export function SessionPanes({
   const widthsRef = useRef(widths);
   widthsRef.current = widths;
 
-  const prevSessionIdRef = useRef<SessionId | null>(null);
+  const prevSessionIdRef = useRef<SessionId | null>(
+    initialSplitRef.current.panes[initialSplitRef.current.activePane]?.sessionId ?? null,
+  );
   const containerRef = useRef<HTMLDivElement>(null);
+
+  // Persist split-pane layout to sessionStorage so page reloads & remounts keep splits.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (panes.length === 0) {
+        window.sessionStorage.removeItem(SPLIT_PANES_STORAGE_KEY);
+      } else {
+        const clampedActive = Math.max(0, Math.min(activePane, panes.length - 1));
+        const payload: PersistedSplitPanes = {
+          panes: panes.map((p) => p.sessionId),
+          activePane: clampedActive,
+          widths,
+        };
+        window.sessionStorage.setItem(SPLIT_PANES_STORAGE_KEY, JSON.stringify(payload));
+      }
+    } catch {
+      // Ignore sessionStorage failures
+    }
+  }, [panes, activePane, widths]);
 
   // Route the store's activeSessionId to the active pane.
   useEffect(() => {
@@ -374,19 +1913,34 @@ export function SessionPanes({
     prevSessionIdRef.current = sessionId;
     if (!sessionId) return;
 
-    setPanes((prev) => {
-      if (prev.length === 0) return [sessionId];
-      if (prev[activePaneRef.current] === sessionId) return prev;
-      const idx = prev.indexOf(sessionId);
-      if (idx >= 0) {
-        setActivePane(idx);
-        return prev;
-      }
-      const next = [...prev];
-      next[activePaneRef.current] = sessionId;
-      return next;
-    });
-  }, [sessionId]);
+    const prev = panesRef.current;
+    if (prev.length === 0) {
+      const next = [createPaneEntry(sessionId)];
+      const nextWidths = [100];
+      panesRef.current = next;
+      widthsRef.current = nextWidths;
+      activePaneRef.current = 0;
+      setPanes(next);
+      setWidths(nextWidths);
+      setActivePane(0);
+      return;
+    }
+    const activeIdx = Math.min(activePaneRef.current, prev.length - 1);
+    if (prev[activeIdx]?.sessionId === sessionId) return;
+    const existingIdx = prev.findIndex((p) => p.sessionId === sessionId);
+    if (existingIdx >= 0) {
+      activePaneRef.current = existingIdx;
+      setActivePane(existingIdx);
+      return;
+    }
+    const next = [...prev];
+    next[activeIdx] = { ...next[activeIdx], sessionId };
+    // Keep panesRef in sync synchronously so sibling effects in the same commit
+    // (such as the deleted-session pruner when a draft session materializes into
+    // a real session and is discarded in the same tick) see the updated pane.
+    panesRef.current = next;
+    setPanes(next);
+  }, [sessionId, createPaneEntry]);
 
   // Prune panes whose sessions have been deleted from the store.
   const validSessionIds = useAcpStore(
@@ -399,97 +1953,190 @@ export function SessionPanes({
     }),
   );
   const sessionIdSet = useMemo(() => new Set(validSessionIds), [validSessionIds]);
+  const hadSessionsRef = useRef(validSessionIds.length > 0);
 
   useEffect(() => {
-    setPanes((prev) => {
-      if (prev.length === 0) return prev;
-      const survivor = prev.filter((sid) => sessionIdSet.has(sid));
-      if (survivor.length === prev.length) return prev;
+    if (sessionIdSet.size > 0) {
+      hadSessionsRef.current = true;
+    } else if (!hadSessionsRef.current) {
+      // Sessions have not loaded into acpStore yet — preserve restored split panes.
+      return;
+    }
+    const prev = panesRef.current;
+    if (prev.length === 0) return;
+    const survivor = prev.filter((p) => sessionIdSet.has(p.sessionId));
+    if (survivor.length === prev.length) return;
 
-      setWidths((w) => {
-        const next: number[] = [];
-        let freed = 0;
-        for (let i = 0; i < prev.length; i++) {
-          if (sessionIdSet.has(prev[i])) {
-            next.push(w[i] ?? 0);
-          } else {
-            freed += w[i] ?? 0;
+    const curWidths = widthsRef.current;
+    const nextWidths: number[] = [];
+    let freed = 0;
+    for (let i = 0; i < prev.length; i++) {
+      if (sessionIdSet.has(prev[i].sessionId)) {
+        nextWidths.push(curWidths[i] ?? 0);
+      } else {
+        freed += curWidths[i] ?? 0;
+      }
+    }
+    if (nextWidths.length === 0) {
+      nextWidths.push(100);
+    } else {
+      nextWidths[0] += freed;
+    }
+
+    if (survivor.length === 0 && sessionId && sessionIdSet.has(sessionId)) {
+      const recovered = [createPaneEntry(sessionId)];
+      const recoveredWidths = [100];
+      panesRef.current = recovered;
+      widthsRef.current = recoveredWidths;
+      activePaneRef.current = 0;
+      setPanes(recovered);
+      setWidths(recoveredWidths);
+      setActivePane(0);
+      return;
+    }
+
+    let removedBefore = 0;
+    for (let i = 0; i < activePaneRef.current && i < prev.length; i++) {
+      if (!sessionIdSet.has(prev[i].sessionId)) removedBefore++;
+    }
+    let nextActive = activePaneRef.current - removedBefore;
+    if (nextActive >= survivor.length) {
+      nextActive = Math.max(0, survivor.length - 1);
+    }
+
+    panesRef.current = survivor;
+    widthsRef.current = nextWidths;
+    activePaneRef.current = nextActive;
+    setPanes(survivor);
+    setWidths(nextWidths);
+    setActivePane(nextActive);
+  }, [sessionIdSet, sessionId, createPaneEntry]);
+
+  // Eagerly hydrate cached IndexedDB snapshots for visible panes so page
+  // reloads paint immediately even before the WebSocket handshake completes.
+  useEffect(() => {
+    for (const pane of panes) {
+      void hydrateSessionFromCache(pane.sessionId);
+    }
+  }, [panes]);
+
+  // Load or incrementally sync history for any visible pane whose session exists
+  // in acpStore with `!meta.loaded` once its agent is connected (e.g. non-active
+  // split panes restored from sessionStorage after a page reload or reconnect).
+  const loadPaneSessionIfNeeded = useCallback(
+    (sid: SessionId) => {
+      if (loadingPanesRef.current.has(sid)) return;
+      const state = acpStore.getState();
+      let meta: SessionMeta | undefined;
+      for (const ws of state.workspaces.values()) {
+        const found = ws.sessions.get(sid);
+        if (found) {
+          meta = found;
+          break;
+        }
+      }
+      if (!meta || meta.loaded) return;
+      const sessState = sessionStore.getState().sessions.get(sid);
+      if (sessState?.isLoadingHistory || sessState?.isSyncing) return;
+      if (state.agents.get(meta.agentId)?.status !== 'connected') return;
+      const client = getClient(meta.agentId);
+      if (!client) return;
+
+      loadingPanesRef.current.add(sid);
+      void (async () => {
+        if (canHydrateSessionFromCache(sid)) {
+          await hydrateSessionFromCache(sid);
+        }
+        await coreSyncOrLoadSession(client, sid, meta.cwd);
+        acpStore.getState().updateSession(sid, { loaded: true });
+      })()
+        .catch(() => {
+          // loadSession optional — match selectSession behavior
+        })
+        .finally(() => {
+          loadingPanesRef.current.delete(sid);
+        });
+    },
+    [getClient],
+  );
+
+  const unloadedReadyPaneIds = useAcpStore(
+    useShallow((s) => {
+      const ready: SessionId[] = [];
+      for (const pane of panes) {
+        const sid = pane.sessionId;
+        if (ready.includes(sid)) continue;
+        for (const ws of s.workspaces.values()) {
+          const meta = ws.sessions.get(sid);
+          if (meta) {
+            if (!meta.loaded && s.agents.get(meta.agentId)?.status === 'connected') {
+              ready.push(sid);
+            }
+            break;
           }
         }
-        if (next.length === 0) return [100];
-        next[0] += freed;
-        return next;
-      });
-
-      let removedBefore = 0;
-      for (let i = 0; i < activePaneRef.current && i < prev.length; i++) {
-        if (!sessionIdSet.has(prev[i])) removedBefore++;
       }
-      let nextActive = activePaneRef.current - removedBefore;
-      if (nextActive >= survivor.length) {
-        nextActive = Math.max(0, survivor.length - 1);
-      }
-      setActivePane(nextActive);
+      return ready;
+    }),
+  );
 
-      return survivor;
-    });
-  }, [sessionIdSet]);
+  useEffect(() => {
+    for (const sid of unloadedReadyPaneIds) {
+      loadPaneSessionIfNeeded(sid);
+    }
+  }, [unloadedReadyPaneIds, loadPaneSessionIfNeeded]);
 
   // --- Actions ---
 
   const handleSplit = useCallback((idx?: number) => {
+    const current = panesRef.current;
     const i = idx ?? activePaneRef.current;
     // Respect the pane cap: the split button is disabled at the cap, but
     // guard here too in case split is triggered another way.
-    if (panesRef.current.length >= MAX_PANES) return;
-    setPanes((prev) => {
-      if (prev.length === 0) return prev;
-      const sid = prev[i];
-      const next = [...prev];
-      next.splice(i + 1, 0, sid);
-      return next;
-    });
-    setWidths((prev) => {
-      const w = prev[i] ?? 50;
-      const half = w / 2;
-      const next = [...prev];
-      next[i] = half;
-      next.splice(i + 1, 0, half);
-      return next;
-    });
+    if (current.length === 0 || current.length >= MAX_PANES || !current[i]) return;
+    const nextPanes = [...current];
+    nextPanes.splice(i + 1, 0, createPaneEntry(current[i].sessionId));
+    const curWidths = widthsRef.current;
+    const w = curWidths[i] ?? 100 / current.length;
+    const half = w / 2;
+    const nextWidths = [...curWidths];
+    nextWidths[i] = half;
+    nextWidths.splice(i + 1, 0, half);
+    setPanes(nextPanes);
+    setWidths(nextWidths);
     setActivePane(i + 1);
-  }, []);
+  }, [createPaneEntry]);
 
   const handleClosePane = useCallback((idx: number) => {
-    setPanes((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = [...prev];
-      next.splice(idx, 1);
-      return next;
-    });
-    setWidths((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = [...prev];
-      const freed = next.splice(idx, 1)[0] ?? 0;
-      const neighbor = Math.min(idx, next.length - 1);
-      if (neighbor >= 0) next[neighbor] += freed;
-      return next;
-    });
-    setActivePane((prev) => {
-      const len = panesRef.current.length;
-      if (len <= 1) return 0;
-      if (prev >= len - 1) return Math.max(0, len - 2);
-      return prev;
-    });
+    const current = panesRef.current;
+    if (current.length <= 1) return;
+    const nextPanes = [...current];
+    nextPanes.splice(idx, 1);
+
+    const curWidths = widthsRef.current;
+    const nextWidths = [...curWidths];
+    const freed = nextWidths.splice(idx, 1)[0] ?? 0;
+    const neighbor = Math.min(idx, nextWidths.length - 1);
+    if (neighbor >= 0) nextWidths[neighbor] += freed;
+
+    const prevActive = activePaneRef.current;
+    const nextActive = prevActive >= nextPanes.length ? Math.max(0, nextPanes.length - 1) : prevActive;
+
+    setPanes(nextPanes);
+    setWidths(nextWidths);
+    setActivePane(nextActive);
   }, []);
 
   const focusPane = useCallback(
     (idx: number) => {
       setActivePane(idx);
-      const sid = panesRef.current[idx];
-      if (sid) setActiveSession(sid);
+      const entry = panesRef.current[idx];
+      if (entry) {
+        setActiveSession(entry.sessionId);
+        loadPaneSessionIfNeeded(entry.sessionId);
+      }
     },
-    [setActiveSession],
+    [setActiveSession, loadPaneSessionIfNeeded],
   );
 
   // --- Drag-and-drop: drop a session dragged from the sidebar (SessionList)
@@ -507,21 +2154,22 @@ export function SessionPanes({
   const replacePane = useCallback(
     (index: number, sid: SessionId) => {
       const current = panesRef.current;
-      if (current[index] === sid) {
+      if (current[index]?.sessionId === sid) {
         setActivePane(index);
         return;
       }
-      const existing = current.indexOf(sid);
+      const existing = current.findIndex((p) => p.sessionId === sid);
       if (existing >= 0) {
         const swapped = [...current];
-        swapped[index] = sid;
-        swapped[existing] = current[index];
+        const targetEntry = current[index];
+        swapped[index] = { ...targetEntry, sessionId: sid };
+        swapped[existing] = { ...current[existing], sessionId: targetEntry.sessionId };
         setPanes(swapped);
         setActivePane(index);
         return;
       }
       const next = [...current];
-      next[index] = sid;
+      next[index] = { ...next[index], sessionId: sid };
       setPanes(next);
       setActivePane(index);
     },
@@ -536,7 +2184,7 @@ export function SessionPanes({
   const insertAt = useCallback(
     (index: number, sid: SessionId) => {
       const current = panesRef.current;
-      const existing = current.indexOf(sid);
+      const existing = current.findIndex((p) => p.sessionId === sid);
       if (existing >= 0) {
         setActivePane(existing);
         return;
@@ -546,22 +2194,23 @@ export function SessionPanes({
         replacePane(Math.min(at, current.length - 1), sid);
         return;
       }
-      const next = [...current.slice(0, at), sid, ...current.slice(at)];
-      setPanes(next);
-      // Redistribute widths proportionally; the new pane gets an equal share
-      // so existing panes keep their relative proportions.
-      setWidths((prev) => {
-        if (next.length === 1) return [100];
-        const total = prev.reduce((a, b) => a + b, 0) || 100;
-        const newSlice = 100 / (prev.length + 1);
+      const next = [...current.slice(0, at), createPaneEntry(sid), ...current.slice(at)];
+      const curWidths = widthsRef.current;
+      let nextWidths: number[];
+      if (next.length === 1) {
+        nextWidths = [100];
+      } else {
+        const total = curWidths.reduce((a, b) => a + b, 0) || 100;
+        const newSlice = 100 / (curWidths.length + 1);
         const remaining = 100 - newSlice;
-        const scaled = prev.map((w) => (w / total) * remaining);
-        scaled.splice(at, 0, newSlice);
-        return scaled;
-      });
+        nextWidths = curWidths.map((w) => (w / total) * remaining);
+        nextWidths.splice(at, 0, newSlice);
+      }
+      setPanes(next);
+      setWidths(nextWidths);
       setActivePane(at);
     },
-    [replacePane],
+    [replacePane, createPaneEntry],
   );
 
   const handleDragEnter = useCallback((e: React.DragEvent) => {
@@ -646,8 +2295,8 @@ export function SessionPanes({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {panes.map((sid, i) => (
-        <Fragment key={sid}>
+      {panes.map((pane, i) => (
+        <Fragment key={pane.paneId}>
           {i > 0 && (
             <SplitResizeHandle
               index={i - 1}
@@ -658,7 +2307,7 @@ export function SessionPanes({
             />
           )}
           <Pane
-            sessionId={sid}
+            sessionId={pane.sessionId}
             index={i}
             isActive={i === activePane}
             widthPct={widths[i] ?? 100 / panes.length}

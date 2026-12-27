@@ -27,14 +27,22 @@ const EXTENSION_MAP: Record<string, string> = {
 
   // Data / Config
   '.json': 'json',
+  '.jsonl': 'json',
+  '.ndjson': 'json',
   '.jsonc': 'json',
   '.yaml': 'yaml',
   '.yml': 'yaml',
   '.toml': 'ini',
   '.ini': 'ini',
+  '.conf': 'ini',
+  '.cfg': 'ini',
+  '.service': 'ini',
+  '.properties': 'ini',
   '.env': 'ini',
   '.xml': 'xml',
   '.svg': 'xml',
+  '.diff': 'diff',
+  '.patch': 'diff',
 
   // Markdown / Docs
   '.md': 'markdown',
@@ -69,6 +77,13 @@ const EXTENSION_MAP: Record<string, string> = {
   '.cxx': 'cpp',
   '.hpp': 'cpp',
   '.hxx': 'cpp',
+  '.cu': 'cpp',
+  '.cuh': 'cpp',
+  '.xpu': 'cpp',
+  '.houyi': 'cpp',
+  '.hip': 'cpp',
+  '.cmake': 'cmake',
+  '.mk': 'makefile',
   '.cs': 'csharp',
   '.php': 'php',
   '.dart': 'dart',
@@ -111,6 +126,9 @@ const FILENAME_MAP: Record<string, string> = {
   '.gitignore': 'ini',
   '.gitattributes': 'ini',
   '.editorconfig': 'ini',
+  '.bashrc': 'shell',
+  '.zshrc': 'shell',
+  '.profile': 'shell',
   Jenkinsfile: 'groovy',
 };
 
@@ -134,6 +152,30 @@ export function detectLanguage(filePath: string): string {
 // ---------------------------------------------------------------------------
 
 const _pendingReads = new Set<string>();
+
+function fetchFileForSession(path: string, targetSessionId: string): void {
+  const pendingKey = `${targetSessionId}::${path}`;
+  if (_pendingReads.has(pendingKey)) return;
+
+  const { fileContentReader } = fileViewerStore.getState();
+  if (!fileContentReader) {
+    fileViewerStore.getState().setFileError(path, 'File reading not configured', targetSessionId);
+    return;
+  }
+
+  _pendingReads.add(pendingKey);
+  fileContentReader(path)
+    .then((content) => {
+      fileViewerStore.getState().setFileContent(path, content, targetSessionId);
+    })
+    .catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      fileViewerStore.getState().setFileError(path, msg, targetSessionId);
+    })
+    .finally(() => {
+      _pendingReads.delete(pendingKey);
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Public Actions (orchestration layer — store only holds pure data)
@@ -170,31 +212,41 @@ export function openFile(path: string, line?: number | null): void {
   }
 
   // New tab: create + activate + fetch
+  const targetSessionId = state.activeSessionId;
   const language = detectLanguage(path);
   state.addTab(path, language);
   state.setActiveFilePath(path);
+  fetchFileForSession(path, targetSessionId);
+}
 
-  // Already in-flight (shouldn't happen for a brand-new tab, but guard anyway)
-  if (_pendingReads.has(path)) return;
+/**
+ * Restore a persisted list of open file tabs for the currently active session.
+ * No-ops if the active session already has tabs open or if host delegation is active.
+ */
+export function restoreSessionFiles(
+  paths: readonly string[],
+  activeFilePath: string | null,
+): void {
+  const state = fileViewerStore.getState();
+  if (state.fileOpenDelegate || !state.fileContentReader) return;
+  if (state.openFiles.length > 0 || paths.length === 0) return;
 
-  const { fileContentReader } = fileViewerStore.getState();
-  if (!fileContentReader) {
-    fileViewerStore.getState().setFileError(path, 'File reading not configured');
-    return;
+  const uniquePaths = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
+  if (uniquePaths.length === 0) return;
+
+  const targetSessionId = state.activeSessionId;
+  for (const path of uniquePaths) {
+    state.addTab(path, detectLanguage(path));
   }
+  const resolvedActive =
+    activeFilePath && uniquePaths.includes(activeFilePath)
+      ? activeFilePath
+      : uniquePaths[0];
+  state.setActiveFilePath(resolvedActive);
 
-  _pendingReads.add(path);
-  fileContentReader(path)
-    .then((content) => {
-      fileViewerStore.getState().setFileContent(path, content);
-    })
-    .catch((err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      fileViewerStore.getState().setFileError(path, msg);
-    })
-    .finally(() => {
-      _pendingReads.delete(path);
-    });
+  for (const path of uniquePaths) {
+    fetchFileForSession(path, targetSessionId);
+  }
 }
 
 /** Close a file tab. */

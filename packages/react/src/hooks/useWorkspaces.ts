@@ -29,6 +29,10 @@ export function useWorkspaces() {
     acpStore.getState().removeWorkspace(cwd);
   }, []);
 
+  const reorderWorkspaces = useCallback((orderedCwds: string[]) => {
+    acpStore.getState().reorderWorkspaces(orderedCwds);
+  }, []);
+
   // Derive the workspace cwd holding the global active session (null if none).
   const activeWorkspaceCwd = useAcpStore(
     useShallow((s) => {
@@ -37,5 +41,5 @@ export function useWorkspaces() {
     }),
   );
 
-  return { workspaces, addWorkspace, removeWorkspace, activeWorkspaceCwd };
+  return { workspaces, addWorkspace, removeWorkspace, reorderWorkspaces, activeWorkspaceCwd };
 }

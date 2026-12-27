@@ -178,3 +178,49 @@ export async function refreshNode(cwd: string, path: string): Promise<void> {
     store.setError(cwd, `Failed to refresh "${path}": ${message}`);
   }
 }
+
+/**
+ * Expand all ancestor directories from `cwd` down to `targetPath` so the
+ * target file node becomes visible in the tree. Returns `true` if the target
+ * falls within `cwd` and exists in the loaded tree.
+ */
+export async function revealFileInTree(cwd: string, targetPath: string): Promise<boolean> {
+  if (!cwd || !targetPath) return false;
+  const ws = fileTreeStore.getState().workspaces.get(cwd);
+  if (!ws?.directoryReader) return false;
+
+  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
+  const normCwd = cwd === '/' ? '/' : cwd.replace(/[/\\]+$/, '');
+  const normTarget = targetPath.replace(/[/\\]+$/, '');
+
+  let rel: string;
+  if (normCwd === '/') {
+    if (!normTarget.startsWith('/')) return false;
+    rel = normTarget.slice(1);
+  } else if (normTarget.startsWith(`${normCwd}/`) || normTarget.startsWith(`${normCwd}\\`)) {
+    rel = normTarget.slice(normCwd.length + 1);
+  } else {
+    return false;
+  }
+
+  const segments = rel.split(/[/\\]+/).filter(Boolean);
+  if (segments.length === 0) return false;
+
+  if (fileTreeStore.getState().workspaces.get(cwd)?.rootNodes.length === 0) {
+    await loadFileTree(cwd);
+  }
+
+  let currentPath = normCwd === '/' ? '' : normCwd;
+  for (let i = 0; i < segments.length - 1; i++) {
+    currentPath = currentPath ? `${currentPath}${sep}${segments[i]}` : `/${segments[i]}`;
+    const latestWs = fileTreeStore.getState().workspaces.get(cwd);
+    const node = latestWs ? findNodeByPath(latestWs.rootNodes, currentPath) : null;
+    if (!node || node.kind !== 'directory') break;
+    if (!node.expanded || !node.loaded) {
+      await expandDirectory(cwd, currentPath);
+    }
+  }
+
+  const finalWs = fileTreeStore.getState().workspaces.get(cwd);
+  return !!(finalWs && findNodeByPath(finalWs.rootNodes, normTarget));
+}

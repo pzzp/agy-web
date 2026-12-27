@@ -1,0 +1,121 @@
+.acp-turn-nav {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+
+  @media (max-width: 960px) {
+    display: none;
+  }
+
+  @container (max-width: 680px) {
+    display: none;
+  }
+}
+
+.acp-turn-nav-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  padding: 6px 4px;
+  max-height: 62vh;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.acp-turn-nav-tick {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 20px;
+  height: 7px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 1.5px solid var(--acp-color-accent);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+
+  &:focus-visible .acp-turn-nav-bar {
+    width: 16px;
+    background: var(--acp-color-accent);
+  }
+}
+
+.acp-turn-nav-bar {
+  display: block;
+  width: 8px;
+  height: 2.5px;
+  border-radius: 2px;
+  background: var(--acp-color-border);
+  transition: width 0.12s ease, background 0.12s ease;
+}
+
+.acp-turn-nav-tick-hovered .acp-turn-nav-bar,
+.acp-turn-nav-tick:hover .acp-turn-nav-bar {
+  width: 16px;
+  background: var(--acp-color-accent);
+}
+
+.acp-turn-nav-tick-active .acp-turn-nav-bar {
+  width: 14px;
+  background: var(--acp-color-accent);
+}
+
+.acp-turn-nav-tick-error .acp-turn-nav-bar {
+  background: var(--acp-color-error, #ef4444);
+}
+
+.acp-turn-nav-tooltip {
+  position: absolute;
+  right: 28px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 240px;
+  padding: 8px 10px;
+  border: 1px solid var(--acp-color-border);
+  border-radius: var(--acp-radius-md);
+  background: var(--acp-color-bg-elevated, var(--acp-color-bg-secondary));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.acp-turn-nav-tooltip-head {
+  font-size: 10.5px;
+  font-family: var(--acp-font-mono);
+  font-weight: 600;
+  color: var(--acp-color-accent);
+}
+
+.acp-turn-nav-tooltip-user {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--acp-color-text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.acp-turn-nav-tooltip-agent {
+  font-size: 11px;
+  color: var(--acp-color-text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}

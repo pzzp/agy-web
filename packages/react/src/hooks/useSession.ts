@@ -1,8 +1,8 @@
 import { useStore } from 'zustand/react';
 import { useShallow } from 'zustand/react/shallow';
 import { sessionStore } from '@acp-components/core';
-import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, QueuedMessage } from '@acp-components/core';
-import type { SessionId, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand } from '@acp-components/core';
+import type { AgentTerminalState, Message, Subagent, ToolCallState, PermissionRequest, QueuedMessage, PendingSteerMessage } from '@acp-components/core';
+import type { SessionId, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, TurnIndexEntry } from '@acp-components/core';
 import type { PromptSubmission, ForegroundState } from '@acp-components/core';
 
 // Module-level stable empty defaults so Object.is comparisons work when session is absent
@@ -13,8 +13,11 @@ const EMPTY_PERMISSIONS: PermissionRequest[] = [];
 const EMPTY_CONFIG_OPTIONS: SessionConfigOption[] = [];
 const EMPTY_COMMANDS: AvailableCommand[] = [];
 const EMPTY_QUEUED: QueuedMessage[] = [];
+const EMPTY_PENDING_STEERS: PendingSteerMessage[] = [];
 const EMPTY_TERMINALS: AgentTerminalState[] = [];
 const EMPTY_SUBMISSIONS: PromptSubmission[] = [];
+const EMPTY_SUBAGENTS: Subagent[] = [];
+const EMPTY_TURN_INDEX: TurnIndexEntry[] = [];
 
 export function useSessionSubmissions(sessionId: SessionId | null): PromptSubmission[] {
   return useStore(sessionStore, useShallow((s) => {
@@ -49,6 +52,45 @@ export function useSessionIsStreaming(sessionId: SessionId | null): boolean {
     if (!sessionId) return false;
     return s.sessions.get(sessionId)?.isStreaming ?? false;
   });
+}
+
+export function useSessionIsLoadingHistory(sessionId: SessionId | null): boolean {
+  return useStore(sessionStore, (s) => {
+    if (!sessionId) return false;
+    return s.sessions.get(sessionId)?.isLoadingHistory ?? false;
+  });
+}
+
+export function useSessionIsSyncing(sessionId: SessionId | null): boolean {
+  return useStore(sessionStore, (s) => {
+    if (!sessionId) return false;
+    return s.sessions.get(sessionId)?.isSyncing ?? false;
+  });
+}
+
+export function useSessionTurnIndex(sessionId: SessionId | null): TurnIndexEntry[] {
+  return useStore(sessionStore, (s) => {
+    if (!sessionId) return EMPTY_TURN_INDEX;
+    return s.sessions.get(sessionId)?.turnIndex ?? EMPTY_TURN_INDEX;
+  });
+}
+
+export function useSessionLoadedFromRound(sessionId: SessionId | null): number {
+  return useStore(sessionStore, (s) => {
+    if (!sessionId) return 0;
+    return s.sessions.get(sessionId)?.loadedFromRound ?? 0;
+  });
+}
+
+export function useSessionSubagents(sessionId: SessionId | null): Subagent[] {
+  return useStore(
+    sessionStore,
+    useShallow((s) => {
+      if (!sessionId) return EMPTY_SUBAGENTS;
+      const data = s.sessions.get(sessionId);
+      return data ? Array.from(data.subagents.values()) : EMPTY_SUBAGENTS;
+    }),
+  );
 }
 
 export function useSessionPlan(sessionId: SessionId | null): PlanEntry[] {
@@ -107,6 +149,20 @@ export function useSessionQueuedMessages(sessionId: SessionId | null): QueuedMes
   return useStore(sessionStore, (s) => {
     if (!sessionId) return EMPTY_QUEUED;
     return s.sessions.get(sessionId)?.queuedMessages ?? EMPTY_QUEUED;
+  });
+}
+
+export function useSessionPendingSteers(sessionId: SessionId | null): PendingSteerMessage[] {
+  return useStore(sessionStore, (s) => {
+    if (!sessionId) return EMPTY_PENDING_STEERS;
+    return s.sessions.get(sessionId)?.pendingSteers ?? EMPTY_PENDING_STEERS;
+  });
+}
+
+export function useSessionQueuePaused(sessionId: SessionId | null): boolean {
+  return useStore(sessionStore, (s) => {
+    if (!sessionId) return false;
+    return s.sessions.get(sessionId)?.queuePaused ?? false;
   });
 }
 

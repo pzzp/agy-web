@@ -1,0 +1,13 @@
+{
+  "name": "agy-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agy-web": "./src/cli.ts"
+  },
+  "scripts": {
+    "start": "bun src/cli.ts",
+    "build:release": "bun scripts/build-release.ts"
+  }
+}

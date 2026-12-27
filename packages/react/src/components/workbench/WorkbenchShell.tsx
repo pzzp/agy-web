@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppstoreOutlined, PlusOutlined } from '@ant-design/icons';
 import type { SessionId } from '@acp-components/core';
 import { useActions } from '../../context/HotkeysContext';
@@ -16,7 +16,16 @@ import {
   SETTINGS_SECTION_APPEARANCE,
 } from '../settings-view';
 import { useAcpStore } from '../../hooks/useAcpStore';
+import { usePollSessionsActivity } from '../../hooks/useSessionActivity';
+import { useSessionNotifications } from '../../hooks/useSessionNotifications';
+import { useSessionSnapshotPersistence } from '../../utils/sessionCache';
+import { DEFAULT_PANEL_WIDTH, workbenchUiStore } from '../../hooks/useWorkbenchUi';
+import { showToast } from '../../hooks/useToast';
+import { usePlatform } from '../../context/PlatformContext';
 import { useI18n } from '../../i18n';
+import { GlobalCommandPalette } from '../global-palette/GlobalCommandPalette';
+import { ImageLightbox } from '../image-lightbox/ImageLightbox';
+import { ToastContainer } from '../toast/ToastContainer';
 import styles from './workbench-shell.module.scss';
 
 // ---------------------------------------------------------------------------
@@ -69,6 +78,8 @@ export interface WorkbenchShellProps {
   /** Passthrough to <Workbench> for sidebar/panel sizing. */
   sidebarWidth?: WorkbenchProps['sidebarWidth'];
   onSidebarWidthChange?: WorkbenchProps['onSidebarWidthChange'];
+  /** Optional callback invoked when the active main/sidebar view changes. */
+  onActiveViewChange?: (view: SidebarViewId) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -80,18 +91,140 @@ export function WorkbenchShell({
   className,
   sidebarWidth,
   onSidebarWidthChange,
+  onActiveViewChange,
 }: WorkbenchShellProps) {
   const { t } = useI18n();
+  const platform = usePlatform();
   const storeSessionId = useAcpStore((s) => s.activeSessionId);
   const resolvedSessionId = sessionId === undefined ? storeSessionId : sessionId;
 
   // ── Active view ──────────────────────────────────────────────────────
-  // Owned entirely by WorkbenchShell; defaults to the new-session view so
-  // the app opens on the landing/composer screen. The effect below still
-  // flips back to the sessions view as soon as a session becomes active.
-  const [current, setCurrent] = useState<SidebarViewId>(
-    SIDEBAR_VIEW_NEW_SESSION,
+  // Owned entirely by WorkbenchShell; opens directly in sessions view when a
+  // session is already active at mount (e.g. restored on reload) to avoid
+  // flashing the new-session landing screen, and defaults to new-session
+  // otherwise.
+  const [current, setCurrent] = useState<SidebarViewId>(() =>
+    resolvedSessionId ? SIDEBAR_VIEW_SESSIONS : SIDEBAR_VIEW_NEW_SESSION,
   );
+  const [globalPaletteOpen, setGlobalPaletteOpen] = useState(false);
+  const sidebarCollapsed = workbenchUiStore((s) => s.sidebarCollapsed);
+  const toggleSidebarCollapsed = workbenchUiStore((s) => s.toggleSidebarCollapsed);
+  const panelWidth = workbenchUiStore((s) => s.panelWidth);
+  const setPanelWidth = workbenchUiStore((s) => s.setPanelWidth);
+  const hasMountedSessionViewRef = useRef(false);
+  const sessionViewWrapRef = useRef<HTMLDivElement>(null);
+  const prevViewRef = useRef<SidebarViewId>(current);
+  if (current === SIDEBAR_VIEW_SESSIONS) {
+    hasMountedSessionViewRef.current = true;
+  }
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 768px)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const onChange = () => setIsMobileViewport(mq.matches);
+    onChange();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  const effectiveSidebarCollapsed = isMobileViewport ? false : sidebarCollapsed;
+
+  // Keep background session activity polling, notifications & IndexedDB snapshot
+  // persistence alive regardless of sidebar collapse or active view.
+  usePollSessionsActivity(platform.sessionInspector);
+  useSessionNotifications();
+  useSessionSnapshotPersistence();
+
+  // Global keyboard shortcuts:
+  // - Mod+K: Command Palette (skip inside xterm so Ctrl+K still kills bash line!)
+  // - Mod+B: Toggle left sidebar rail (skip inside text inputs/xterm)
+  // - Ctrl+`: Toggle embedded terminal
+  // - Mod+Shift+F: Open workspace content search in right panel
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inXterm = Boolean(target?.closest?.('.xterm'));
+      const inEditable = Boolean(
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable),
+      );
+      const key = e.key.toLowerCase();
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && key === 'k') {
+        if (inXterm && e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        setGlobalPaletteOpen((v) => !v);
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && key === 'b') {
+        if (inXterm || inEditable) return;
+        e.preventDefault();
+        workbenchUiStore.getState().toggleSidebarCollapsed();
+        return;
+      }
+
+      if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
+        if (!platform.webTerminal) return;
+        e.preventDefault();
+        setCurrent(SIDEBAR_VIEW_SESSIONS);
+        workbenchUiStore.getState().toggleTerminal();
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && key === 'f') {
+        if (inXterm) return;
+        e.preventDefault();
+        setCurrent(SIDEBAR_VIEW_SESSIONS);
+        workbenchUiStore.getState().openRightPanel('search');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [platform.webTerminal]);
+
+  // Sync active workbench view into workbenchUiStore so background notifications
+  // know when the user is away from the Sessions view (e.g. in Settings/Skills).
+  // Also blur hidden controls & dismiss open overlays when leaving Sessions view.
+  useEffect(() => {
+    workbenchUiStore.getState().setActiveWorkbenchView(current);
+    const prevView = prevViewRef.current;
+    prevViewRef.current = current;
+    if (prevView === SIDEBAR_VIEW_SESSIONS && current !== SIDEBAR_VIEW_SESSIONS) {
+      if (typeof document !== 'undefined') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl && sessionViewWrapRef.current?.contains(activeEl)) {
+          activeEl.blur?.();
+        }
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('acp:view-change', { detail: { from: prevView, to: current } }),
+        );
+      }
+    }
+  }, [current]);
+
+  // Notify host when the user/app switches views after initial mount.
+  const isFirstViewRender = useRef(true);
+  useEffect(() => {
+    if (isFirstViewRender.current) {
+      isFirstViewRender.current = false;
+      return;
+    }
+    onActiveViewChange?.(current);
+  }, [current, onActiveViewChange]);
 
   // Active settings sub-section. Only meaningful while
   // `current === SIDEBAR_VIEW_SETTINGS`; survives leaving/entering settings
@@ -178,17 +311,25 @@ export function WorkbenchShell({
     [navItems, t],
   );
 
-  // ── Main area: resolve the view for `current` ────────────────────────
-  const mainContent = useMemo(() => {
-    if (current === SIDEBAR_VIEW_SESSIONS) {
-      return (
-        <SessionView sessionId={resolvedSessionId} />
-      );
-    }
+  // ── Main area: resolve the non-session view when `current` is not sessions ─
+  const secondaryContent = useMemo(() => {
+    if (current === SIDEBAR_VIEW_SESSIONS) return null;
     if (current === SIDEBAR_VIEW_SKILLS) {
       return (
         <SkillView
           className={styles.acpWorkbenchShellMainSkillView}
+          onSelect={(skill) => {
+            const cmd = `/${skill.name} `;
+            if (resolvedSessionId) {
+              workbenchUiStore.getState().insertToComposer(resolvedSessionId, cmd, 'append');
+              setCurrent(SIDEBAR_VIEW_SESSIONS);
+              showToast({ kind: 'info', message: `Inserted /${skill.name}` });
+            } else {
+              void platform.clipboard?.writeText(cmd).catch(() => {});
+              showToast({ kind: 'info', message: `Copied /${skill.name}` });
+              setCurrent(SIDEBAR_VIEW_NEW_SESSION);
+            }
+          }}
         />
       );
     }
@@ -219,6 +360,7 @@ export function WorkbenchShell({
     resolvedSessionId,
     navItems,
     settingsSection,
+    platform,
   ]);
 
   // ── Sidebar: pick the dedicated settings sidebar while in settings mode,
@@ -228,7 +370,11 @@ export function WorkbenchShell({
     current === SIDEBAR_VIEW_SETTINGS ? (
       <SettingsSidebar
         activeSection={settingsSection}
-        onBack={() => setCurrent(SIDEBAR_VIEW_NEW_SESSION)}
+        onBack={() =>
+          setCurrent(
+            resolvedSessionId ? SIDEBAR_VIEW_SESSIONS : SIDEBAR_VIEW_NEW_SESSION,
+          )
+        }
         onSelectSection={setSettingsSection}
       />
     ) : (
@@ -238,24 +384,63 @@ export function WorkbenchShell({
         navItems={sidebarNavItems}
         onSelectSession={() => setCurrent(SIDEBAR_VIEW_SESSIONS)}
         onOpenSettings={() => setCurrent(SIDEBAR_VIEW_SETTINGS)}
+        collapsed={effectiveSidebarCollapsed}
+        onToggleCollapse={isMobileViewport ? undefined : toggleSidebarCollapsed}
+        onOpenCommandPalette={() => setGlobalPaletteOpen(true)}
       />
     );
 
   return (
-    <Workbench
-      className={className}
-      sidebar={sidebar}
-      main={
-        <div
-          className={styles.acpWorkbenchShellMain}
-          role="region"
-          aria-label={t('workbenchShell.mainAriaLabel')}
-        >
-          {mainContent}
-        </div>
-      }
-      sidebarWidth={sidebarWidth}
-      onSidebarWidthChange={onSidebarWidthChange}
-    />
+    <>
+      <Workbench
+        className={className}
+        sidebar={sidebar}
+        sidebarCollapsed={current === SIDEBAR_VIEW_SETTINGS ? false : effectiveSidebarCollapsed}
+        main={
+          <div
+            className={styles.acpWorkbenchShellMain}
+            role="region"
+            aria-label={t('workbenchShell.mainAriaLabel')}
+          >
+            {hasMountedSessionViewRef.current && (
+              <div
+                ref={sessionViewWrapRef}
+                style={{
+                  display: current === SIDEBAR_VIEW_SESSIONS ? 'flex' : 'none',
+                  flex: '1 1 0',
+                  minWidth: 0,
+                  minHeight: 0,
+                  height: '100%',
+                  width: '100%',
+                }}
+              >
+                <SessionView
+                  sessionId={resolvedSessionId}
+                  panelWidth={panelWidth}
+                  defaultPanelWidth={DEFAULT_PANEL_WIDTH}
+                  maxPanelWidth={680}
+                  onPanelWidthChange={setPanelWidth}
+                />
+              </div>
+            )}
+            {secondaryContent}
+          </div>
+        }
+        sidebarWidth={sidebarWidth}
+        onSidebarWidthChange={onSidebarWidthChange}
+      />
+      <GlobalCommandPalette
+        open={globalPaletteOpen}
+        onClose={() => setGlobalPaletteOpen(false)}
+        onNavigateView={(view) => {
+          if (view === 'new-session') setCurrent(SIDEBAR_VIEW_NEW_SESSION);
+          else if (view === 'skills') setCurrent(SIDEBAR_VIEW_SKILLS);
+          else if (view === 'settings') setCurrent(SIDEBAR_VIEW_SETTINGS);
+          else setCurrent(SIDEBAR_VIEW_SESSIONS);
+        }}
+      />
+      <ImageLightbox />
+      <ToastContainer />
+    </>
   );
 }

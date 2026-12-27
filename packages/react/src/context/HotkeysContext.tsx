@@ -165,43 +165,28 @@ export function HotkeysProvider({ children }: HotkeysProviderProps) {
   // initial state prefers a sync read (when the host offers getItemSync) so
   // the first render already reflects saved overrides; hosts without it (web
   // localStorage) get an async load below.
+  // Track keys modified before async hydration finishes so remote storage never
+  // clobbers pre-hydration setShortcut / resetShortcut / resetAllShortcuts calls.
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const resetAllBeforeHydrateRef = useRef(false);
+  const hydratedRef = useRef<boolean>(false);
+
   const [overrides, setOverrides] = useState<Record<string, string>>(() => {
     try {
       const store = platform.storage('settings');
       if (typeof store.getItemSync === 'function') {
+        hydratedRef.current = true;
         return parseOverrides(store.getItemSync(OVERRIDES_STORAGE_KEY));
       }
+      if (typeof store.getItem !== 'function') {
+        hydratedRef.current = true;
+      }
     } catch {
+      hydratedRef.current = true;
       // ignore storage failures - operate with no overrides
     }
     return {};
   });
-
-  // Async load for hosts without getItemSync (the web/localStorage path).
-  useEffect(() => {
-    const store = (() => {
-      try {
-        return platform.storage('settings');
-      } catch {
-        return null;
-      }
-    })();
-    if (!store) return;
-    if (typeof store.getItemSync === 'function') return;
-    if (typeof store.getItem !== 'function') return;
-    let cancelled = false;
-    store
-      .getItem(OVERRIDES_STORAGE_KEY)
-      .then((raw) => {
-        if (cancelled) return;
-        const next = parseOverrides(raw);
-        if (Object.keys(next).length > 0) setOverrides(next);
-      })
-      .catch(() => { });
-    return () => {
-      cancelled = true;
-    };
-  }, [platform]);
 
   const persistOverrides = useCallback(
     (next: Record<string, string>) => {
@@ -217,14 +202,81 @@ export function HotkeysProvider({ children }: HotkeysProviderProps) {
     [platform],
   );
 
+  // Async load for hosts without getItemSync (the web/localStorage path).
+  useEffect(() => {
+    const store = (() => {
+      try {
+        return platform.storage('settings');
+      } catch {
+        return null;
+      }
+    })();
+    if (!store || typeof store.getItemSync === 'function' || typeof store.getItem !== 'function') {
+      hydratedRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    store
+      .getItem(OVERRIDES_STORAGE_KEY)
+      .then((raw) => {
+        if (cancelled) return;
+        hydratedRef.current = true;
+        const remote = parseOverrides(raw);
+        const dirtyKeys = dirtyKeysRef.current;
+        const didResetAll = resetAllBeforeHydrateRef.current;
+        dirtyKeysRef.current = new Set();
+        resetAllBeforeHydrateRef.current = false;
+
+        setOverrides((prev) => {
+          if (didResetAll) {
+            const next = { ...prev };
+            persistOverrides(next);
+            return next;
+          }
+          if (dirtyKeys.size === 0 && Object.keys(remote).length === 0 && Object.keys(prev).length === 0) {
+            return prev;
+          }
+          const merged: Record<string, string> = { ...remote };
+          for (const key of dirtyKeys) {
+            if (key in prev) merged[key] = prev[key];
+            else delete merged[key];
+          }
+          if (dirtyKeys.size > 0) {
+            persistOverrides(merged);
+          }
+          return merged;
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        hydratedRef.current = true;
+        if (dirtyKeysRef.current.size > 0 || resetAllBeforeHydrateRef.current) {
+          dirtyKeysRef.current = new Set();
+          resetAllBeforeHydrateRef.current = false;
+          setOverrides((prev) => {
+            persistOverrides(prev);
+            return prev;
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [platform, persistOverrides]);
+
   const setShortcut = useCallback(
     (actionId: string, spec: string) => {
       const trimmed = spec.trim();
+      if (!hydratedRef.current) {
+        dirtyKeysRef.current.add(actionId);
+      }
       setOverrides((prev) => {
         const next = { ...prev };
         if (trimmed) next[actionId] = trimmed;
         else delete next[actionId];
-        persistOverrides(next);
+        if (hydratedRef.current) {
+          persistOverrides(next);
+        }
         return next;
       });
     },
@@ -233,11 +285,16 @@ export function HotkeysProvider({ children }: HotkeysProviderProps) {
 
   const resetShortcut = useCallback(
     (actionId: string) => {
+      if (!hydratedRef.current) {
+        dirtyKeysRef.current.add(actionId);
+      }
       setOverrides((prev) => {
         if (!(actionId in prev)) return prev;
         const next = { ...prev };
         delete next[actionId];
-        persistOverrides(next);
+        if (hydratedRef.current) {
+          persistOverrides(next);
+        }
         return next;
       });
     },
@@ -245,9 +302,15 @@ export function HotkeysProvider({ children }: HotkeysProviderProps) {
   );
 
   const resetAllShortcuts = useCallback(() => {
+    if (!hydratedRef.current) {
+      resetAllBeforeHydrateRef.current = true;
+      dirtyKeysRef.current.clear();
+    }
     setOverrides((prev) => {
       if (Object.keys(prev).length === 0) return prev;
-      persistOverrides({});
+      if (hydratedRef.current) {
+        persistOverrides({});
+      }
       return {};
     });
   }, [persistOverrides]);

@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircleOutlined, SyncOutlined, CheckCircleFilled, RightOutlined } from '@ant-design/icons';
+import {
+  CheckCircleOutlined,
+  SyncOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  MinusCircleOutlined,
+  RightOutlined,
+} from '@ant-design/icons';
 import type { PlanEntry } from '@acp-components/core';
 import { useI18n } from '../../i18n';
 import styles from './plan-view.module.scss';
@@ -13,33 +20,38 @@ const statusIcon: Record<string, React.ReactNode> = {
   pending: <CheckCircleOutlined />,
   in_progress: <SyncOutlined spin />,
   completed: <CheckCircleFilled />,
+  failed: <CloseCircleFilled />,
+  skipped: <MinusCircleOutlined />,
 };
 
 const statusClass: Record<string, string> = {
-  pending: styles.acpPlanStatusPending,
-  in_progress: styles.acpPlanStatusInProgress,
-  completed: styles.acpPlanStatusCompleted,
+  pending: styles.acpPlanItemStatusPending,
+  in_progress: styles.acpPlanItemStatusInProgress,
+  completed: styles.acpPlanItemStatusCompleted,
+  failed: styles.acpPlanItemStatusPending,
+  skipped: styles.acpPlanItemStatusPending,
 };
 
 const priorityClass: Record<string, string> = {
-  high: styles.acpPlanPriorityHigh,
-  medium: styles.acpPlanPriorityMedium,
-  low: styles.acpPlanPriorityLow,
+  high: styles.acpPlanItemHigh,
+  medium: styles.acpPlanItemMedium,
+  low: styles.acpPlanItemLow,
 };
 
 export function PlanView({ entries, isStreaming }: PlanViewProps) {
-  const [expanded, setExpanded] = useState(true);
-  const prevStreaming = useRef(isStreaming);
+  const hasActive = entries.some((e) => e.status === 'in_progress' || e.status === 'pending');
+  const [expanded, setExpanded] = useState(hasActive);
+  const prevHasActive = useRef(hasActive);
   const { t } = useI18n();
 
   useEffect(() => {
-    if (isStreaming) {
+    if (hasActive && !prevHasActive.current) {
       setExpanded(true);
-    } else if (prevStreaming.current && !isStreaming) {
+    } else if (!hasActive && prevHasActive.current) {
       setExpanded(false);
     }
-    prevStreaming.current = isStreaming;
-  }, [isStreaming]);
+    prevHasActive.current = hasActive;
+  }, [hasActive]);
 
   if (entries.length === 0) return null;
 

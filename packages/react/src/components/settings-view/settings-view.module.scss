@@ -29,6 +29,10 @@
   align-items: center;
   gap: 8px;
   padding: 14px 14px 10px;
+
+  @media (max-width: 768px) {
+    padding-left: 40px;
+  }
 }
 
 .acp-settings-view__title {

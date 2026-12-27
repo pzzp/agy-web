@@ -39,6 +39,7 @@
   // ── Backgrounds (zinc scale, spread for visible black-vs-gray tiers) ──
   --acp-color-bg-primary: #0a0a0a;
   --acp-color-bg-secondary: #1a1a1a;
+  --acp-color-bg-elevated: #202020;
   --acp-color-bg-tertiary: #242424;
   --acp-color-bg-hover: #2a2a2a;
   --acp-color-bg-glass: #1a1a1a;
@@ -46,6 +47,8 @@
   --acp-color-bg-code: #0a0a0a;
   --acp-color-bg-overlay: rgba(0, 0, 0, 0.6);
   --acp-color-bg-selected: rgba(255, 255, 255, 0.08);
+  --acp-color-selection-bg: rgba(56, 139, 253, 0.36);
+  --acp-color-selection-text: #ffffff;
   --acp-color-bg-danger: rgba(249, 79, 79, 0.1);
 
   // ── Text (softened — AA-grade, not AAA; ~10:1 primary for comfort) ───
@@ -102,8 +105,12 @@
   --acp-radius-xl: 16px;
 
   // ── Typography ────────────────────────────────────────────────────────
-  --acp-font-sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --acp-font-mono: 'Geist Mono', 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
+  --acp-font-sans: 'Inter Variable', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'HarmonyOS Sans SC', 'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --acp-font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace;
+  --acp-letter-spacing: 0.02em;
+  --acp-letter-spacing-mono: 0.01em;
+  --acp-line-height-body: 1.72;
+  --acp-font-size-chat: 14.5px;
 
   // ── Motion ────────────────────────────────────────────────────────────
   --acp-duration-fast: 120ms;
@@ -127,6 +134,7 @@
   // ── Backgrounds (zinc scale, spread for visible white-vs-gray tiers) ──
   --acp-color-bg-primary: #ffffff;
   --acp-color-bg-secondary: #f4f4f5;
+  --acp-color-bg-elevated: #ffffff;
   --acp-color-bg-tertiary: #e4e4e7;
   --acp-color-bg-hover: #f0f0f2;
   --acp-color-bg-glass: #ffffff;
@@ -134,6 +142,8 @@
   --acp-color-bg-code: #f4f4f5;
   --acp-color-bg-overlay: rgba(0, 0, 0, 0.4);
   --acp-color-bg-selected: rgba(0, 0, 0, 0.06);
+  --acp-color-selection-bg: rgba(37, 99, 235, 0.24);
+  --acp-color-selection-text: #111827;
   --acp-color-bg-danger: rgba(224, 0, 0, 0.08);
 
   // ── Text (softened — AA-grade, not AAA; ~10:1 primary for comfort) ───
@@ -190,8 +200,12 @@
   --acp-radius-xl: 16px;
 
   // ── Typography ────────────────────────────────────────────────────────
-  --acp-font-sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --acp-font-mono: 'Geist Mono', 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
+  --acp-font-sans: 'Inter Variable', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'HarmonyOS Sans SC', 'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --acp-font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace;
+  --acp-letter-spacing: 0.02em;
+  --acp-letter-spacing-mono: 0.01em;
+  --acp-line-height-body: 1.72;
+  --acp-font-size-chat: 14.5px;
 
   // ── Motion ────────────────────────────────────────────────────────────
   --acp-duration-fast: 120ms;
@@ -204,6 +218,45 @@
   color-scheme: light;
 }
 
+// Typography preference overrides (controlled from Settings -> Appearance)
+[data-acp-font='system'] {
+  --acp-font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Segoe UI', Roboto, sans-serif;
+}
+
+[data-acp-font='mono'] {
+  --acp-font-sans: 'JetBrains Mono Variable', 'JetBrains Mono', 'Fira Code', 'PingFang SC', 'Microsoft YaHei UI', monospace;
+}
+
+[data-acp-spacing='standard'] {
+  --acp-letter-spacing: 0.01em;
+  --acp-letter-spacing-mono: 0.005em;
+}
+
+[data-acp-spacing='comfortable'] {
+  --acp-letter-spacing: 0.02em;
+  --acp-letter-spacing-mono: 0.01em;
+}
+
+[data-acp-spacing='wide'] {
+  --acp-letter-spacing: 0.04em;
+  --acp-letter-spacing-mono: 0.025em;
+}
+
+[data-acp-font-size='sm'] {
+  --acp-font-size-chat: 13.5px;
+  --acp-line-height-body: 1.65;
+}
+
+[data-acp-font-size='md'] {
+  --acp-font-size-chat: 14.5px;
+  --acp-line-height-body: 1.72;
+}
+
+[data-acp-font-size='lg'] {
+  --acp-font-size-chat: 15.5px;
+  --acp-line-height-body: 1.78;
+}
+
 // =============================================================================
 // Reset & Base
 // =============================================================================
@@ -213,6 +266,14 @@
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+}
+
+body {
+  font-family: var(--acp-font-sans);
+  letter-spacing: var(--acp-letter-spacing);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 // ---------------------------------------------------------------------------
@@ -237,11 +298,11 @@
 }
 
 // ---------------------------------------------------------------------------
-// Selection — accent-tinted
+// Selection — clear high-contrast highlight in both dark & light themes
 // ---------------------------------------------------------------------------
 ::selection {
-  background: var(--acp-color-accent-muted);
-  color: var(--acp-color-text-primary);
+  background: var(--acp-color-selection-bg);
+  color: var(--acp-color-selection-text);
 }
 
 // ---------------------------------------------------------------------------

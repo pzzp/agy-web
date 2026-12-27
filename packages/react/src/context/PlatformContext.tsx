@@ -14,6 +14,7 @@ import type {
   HostTerminal,
   HostTerminalOptions,
   HostRequestContext,
+  Skill,
 } from '@acp-components/core';
 
 /**
@@ -34,9 +35,31 @@ export interface Updater {
  * read/write callbacks. A read-only host omits `writeFileContent`; a host that
  * cannot watch omits `watchFileTree`.
  */
+export interface HostSearchFileEntry {
+  path: string;
+  relPath: string;
+  name: string;
+  kind: 'file' | 'directory';
+}
+
+export interface HostContentSearchMatch {
+  path: string;
+  relPath: string;
+  line: number;
+  column: number;
+  text: string;
+}
+
+export interface HostContentSearchResult {
+  matches: HostContentSearchMatch[];
+  truncated: boolean;
+}
+
 export interface FileSystem extends HostFileSystem {
   /** Read a directory's direct children. */
-  readDirectory(path: string): Promise<FileTreeNode[]>;
+  readDirectory(path: string, options?: { showHidden?: boolean }): Promise<FileTreeNode[]>;
+  /** Create a new directory on the host. */
+  createDirectory?(path: string): Promise<void>;
   // ACP calls inherited read/write methods with request context. Hosts enforce
   // workspace and permission policy here before accessing native files.
   /**
@@ -46,6 +69,18 @@ export interface FileSystem extends HostFileSystem {
    * A host that does not support watching may omit this or return `void`.
    */
   watchFileTree?(callbacks: FileTreeWatchCallbacks): FileTreeWatcher | void;
+  /** Fuzzy search files and directories inside a workspace cwd (used by @mention & Cmd+K). */
+  searchFiles?(cwd: string, query: string, limit?: number): Promise<HostSearchFileEntry[]>;
+  /** Full-text workspace content search (ripgrep-backed on host). */
+  searchContent?(
+    cwd: string,
+    query: string,
+    options?: { caseSensitive?: boolean; regex?: boolean; glob?: string; limit?: number },
+  ): Promise<HostContentSearchResult>;
+  /** Build a URL for raw file preview (e.g. images, PDF, media) or attachment download. */
+  getFileRawUrl?(path: string, download?: boolean): string;
+  /** Upload a local browser File into a target directory on the host. */
+  uploadFile?(dir: string, file: File): Promise<{ path: string; size: number }>;
 }
 
 /**
@@ -235,6 +270,328 @@ export interface PlatformSystem {
  * Note: workspace load/save was previously on this interface; it has moved to
  * the `useWorkspacesPersistence` hook, which is built on `storage`.
  */
+export interface HostUsageRow {
+  model: string;
+  metric: string;
+  percent: string;
+  resetAt?: string;
+}
+
+export interface HostSettingsData {
+  path: string;
+  settings: Record<string, unknown>;
+  revision?: string;
+}
+
+export interface HostModelEntry {
+  id: string;
+  name: string;
+}
+
+export interface HostStatusData {
+  usage: HostUsageRow[];
+  usageRaw: string;
+  plugins: string;
+  mcp: string;
+  models?: HostModelEntry[];
+}
+
+export interface HostQuotaBucket {
+  id: string;
+  name: string;
+  window: 'weekly' | '5h' | string;
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface HostQuotaGroup {
+  name: string;
+  description?: string;
+  buckets: HostQuotaBucket[];
+}
+
+export interface HostQuotaData {
+  groups: HostQuotaGroup[];
+  description?: string;
+  fetchedAt: string;
+}
+
+export interface HostAgyInstallProgress {
+  state: 'idle' | 'fetching_manifest' | 'downloading' | 'verifying' | 'installed' | 'error';
+  platformKey?: string;
+  version?: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  installedPath?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface HostAgyBootstrapStatus {
+  installed: boolean;
+  agyBin: string;
+  version?: string;
+  authenticated: boolean;
+  account?: string;
+  method?: string;
+  raw?: string;
+  error?: string;
+  platformKey: string | null;
+  defaultInstallPath: string;
+  install: HostAgyInstallProgress;
+  pendingLogin: { loginId: string; authUrl: string; createdAt: string } | null;
+}
+
+export interface HostAgyWebConfigData {
+  path: string;
+  config: {
+    proxy: string;
+    noProxy: string;
+    agyBin?: string;
+  };
+  effectiveProxy: string;
+  proxySource: 'cli' | 'env' | 'config' | 'none';
+  effectiveNoProxy: string;
+  daemonProxy?: string;
+  daemonMode?: 'proxy' | 'embedded';
+  agyBin?: string;
+  daemonRestartRequired?: boolean;
+}
+
+export interface PlatformHostSettings {
+  loadSettings(): Promise<HostSettingsData>;
+  saveSettings(settings: Record<string, unknown>, expectedRevision?: string): Promise<HostSettingsData>;
+  loadStatus(): Promise<HostStatusData>;
+  loadQuota?(options?: { force?: boolean }): Promise<HostQuotaData>;
+  loadAgyWebConfig?(): Promise<HostAgyWebConfigData | null>;
+  saveAgyWebConfig?(patch: {
+    proxy?: string;
+    noProxy?: string;
+    agyBin?: string;
+    reloadDaemon?: boolean;
+  }): Promise<HostAgyWebConfigData>;
+  loadBootstrapStatus?(): Promise<HostAgyBootstrapStatus | null>;
+  installAgy?(options?: {
+    force?: boolean;
+    wait?: boolean;
+  }): Promise<{ ok: boolean; started?: boolean; progress: HostAgyInstallProgress }>;
+  subscribeInstallProgress?(onProgress: (progress: HostAgyInstallProgress) => void): () => void;
+  startAgyLogin?(): Promise<{ loginId: string; authUrl: string }>;
+  submitAgyLoginCode?(loginId: string, code: string): Promise<{ ok: boolean; error?: string }>;
+  cancelAgyLogin?(): Promise<void>;
+  logoutAgy?(): Promise<{ ok: boolean; message?: string }>;
+}
+
+export interface HostSessionSubagent {
+  sessionId: string;
+  role: string;
+  typeName?: string;
+  status: 'running' | 'completed';
+  createdAt?: string;
+  logPath?: string;
+}
+
+export interface HostSessionBackgroundTask {
+  taskId: string;
+  toolCallId?: string;
+  summary: string;
+  commandLine?: string;
+  status: 'running' | 'completed' | 'cancelled';
+  createdAt?: string;
+  completedAt?: string;
+  logPath?: string;
+  tail?: string;
+}
+
+export interface HostSessionUsage {
+  used: number;
+  size: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  model?: string;
+}
+
+export interface HostSessionActivity {
+  runningTasks: number;
+  runningSubagents: number;
+  activePrompt: boolean;
+  pendingPermission?: boolean;
+}
+
+export interface HostSessionArtifact {
+  path: string;
+  name: string;
+  relPath: string;
+  kind: 'artifact' | 'edited_file' | 'scratch';
+  size?: number;
+  modifiedAt?: string;
+}
+
+export interface HostSessionSearchHit {
+  sessionId: string;
+  snippet: string;
+  matchCount: number;
+}
+
+export interface HostSessionRuntime {
+  subagents: HostSessionSubagent[];
+  tasks: HostSessionBackgroundTask[];
+  usage?: HostSessionUsage;
+  activePrompt?: boolean;
+  editedFiles?: string[];
+}
+
+export interface HostKillTaskResult {
+  ok: boolean;
+  killedPids?: number[];
+  status?: 'completed' | 'cancelled';
+  alreadyExited?: boolean;
+  message?: string;
+}
+
+export interface HostSessionInternalEvent {
+  stepIndex: number;
+  kind: 'compaction' | 'agent_message' | 'system_notice';
+  userTurnIndex: number;
+  turnStartStepIndex?: number;
+  createdAt?: string;
+  sender?: string;
+  senderLabel?: string;
+  content: string;
+  truncated?: boolean;
+  tokens?: {
+    input?: number;
+    cacheRead?: number;
+    output?: number;
+  };
+}
+
+export interface HostActiveRuleFile {
+  path: string;
+  label: string;
+  scope: 'global' | 'workspace';
+  content: string;
+}
+
+export interface HostSessionInternalEventsResponse {
+  events: HostSessionInternalEvent[];
+  rules: HostActiveRuleFile[];
+}
+
+export interface PlatformSessionInspector {
+  getRuntime(sessionId: string): Promise<HostSessionRuntime>;
+  getSessionsActivity?(sessionIds: string[]): Promise<Record<string, HostSessionActivity>>;
+  subscribeTaskTails?(
+    sessionId: string,
+    taskIds: string[],
+    onTails: (tails: Record<string, string>) => void,
+  ): () => void;
+  killTask?(sessionId: string, taskId: string, commandLine?: string): Promise<HostKillTaskResult>;
+  dismissSubagent?(sessionId: string, subagentId: string): Promise<{ ok: boolean; message?: string }>;
+  getArtifacts?(sessionId: string): Promise<HostSessionArtifact[]>;
+  searchTranscripts?(query: string, sessionIds: string[], limit?: number): Promise<HostSessionSearchHit[]>;
+  getInternalEvents?(sessionId: string, cwd?: string | null): Promise<HostSessionInternalEventsResponse>;
+  getInternalEventFullContent?(sessionId: string, stepIndex: number): Promise<string | null>;
+}
+
+export type HostGitFileStatus = 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+export type HostGitDiffScope = 'all' | 'staged' | 'unstaged';
+
+export interface HostGitChangedFile {
+  path: string;
+  relPath: string;
+  status: HostGitFileStatus;
+  staged: boolean;
+  unstaged?: boolean;
+  additions: number;
+  deletions: number;
+}
+
+export interface HostGitStatus {
+  isGitRepo: boolean;
+  root: string | null;
+  branch: string | null;
+  files: HostGitChangedFile[];
+}
+
+export interface HostGitDiff {
+  path: string;
+  relPath: string;
+  original: string;
+  modified: string;
+  unified: string;
+  status: HostGitFileStatus;
+  scope?: string;
+  isBinary?: boolean;
+}
+
+export interface HostGitCommit {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
+export interface PlatformGit {
+  getStatus(cwd: string): Promise<HostGitStatus>;
+  getDiff(cwd: string, relPath: string, scope?: HostGitDiffScope): Promise<HostGitDiff>;
+  revertFile(cwd: string, relPath: string): Promise<void>;
+  stageFile?(cwd: string, relPath: string): Promise<void>;
+  unstageFile?(cwd: string, relPath: string): Promise<void>;
+  stageAll?(cwd: string): Promise<void>;
+  unstageAll?(cwd: string): Promise<void>;
+  commit?(cwd: string, message: string): Promise<{ ok: boolean; output: string }>;
+  getLog?(cwd: string, limit?: number): Promise<HostGitCommit[]>;
+  getCommitFiles?(cwd: string, hash: string): Promise<HostGitChangedFile[]>;
+  getCommitDiff?(cwd: string, hash: string, relPath: string): Promise<HostGitDiff>;
+}
+
+export interface HostSessionPrefs {
+  pinned: string[];
+  order?: string[];
+  archived: string[];
+  titles: Record<string, string>;
+}
+
+export type SessionPrefPatch =
+  | { op: 'pin'; sessionId: string }
+  | { op: 'unpin'; sessionId: string }
+  | { op: 'reorderPinned'; order: string[] }
+  | { op: 'promote'; sessionId: string }
+  | { op: 'reorderOrder'; order: string[] }
+  | { op: 'archive'; sessionId: string }
+  | { op: 'unarchive'; sessionId: string }
+  | { op: 'rename'; sessionId: string; title: string };
+
+export interface PlatformSessionPrefs {
+  load(): Promise<HostSessionPrefs>;
+  save(prefs: HostSessionPrefs): Promise<HostSessionPrefs>;
+  patch?(patch: SessionPrefPatch): Promise<HostSessionPrefs>;
+}
+
+export interface HostTerminalShell {
+  path: string;
+  name: string;
+}
+
+export interface HostTerminalShellsResult {
+  defaultShell: string;
+  shells: HostTerminalShell[];
+}
+
+export interface PlatformWebTerminal {
+  getWsUrl(
+    cwd: string,
+    options?: { termId?: string; reset?: boolean; shell?: string },
+  ): string;
+  killSession?(termId: string): Promise<void>;
+  listShells?(): Promise<HostTerminalShellsResult>;
+}
+
 export interface Platform {
   /** Host runtime kind. */
   platform: PlatformKind;
@@ -247,6 +604,18 @@ export interface Platform {
   dialogs?: Dialogs;
   /** System-clipboard access. Optional — callers guard with `?.`. */
   clipboard?: Clipboard;
+  /** Optional host-side skill discovery fallback for agents without `_acp/skills/list`. */
+  listSkills?(cwds?: string[]): Promise<Skill[]>;
+  /** Optional host CLI settings and status adapter (e.g. ~/.gemini/antigravity-cli/settings.json). */
+  hostSettings?: PlatformHostSettings;
+  /** Optional host session runtime inspector (subagents + background async tasks + token usage). */
+  sessionInspector?: PlatformSessionInspector;
+  /** Optional host git status/diff/revert adapter. */
+  git?: PlatformGit;
+  /** Optional host-persisted session pins, archives, and custom titles. */
+  sessionPrefs?: PlatformSessionPrefs;
+  /** Optional interactive PTY web terminal endpoint builder. */
+  webTerminal?: PlatformWebTerminal;
   /** Named async KV storage. web: localStorage; tauri: shell command / file. */
   storage(name?: string): PlatformStorage;
   /** External-editor delegate. When set, file opening is delegated to the host. */

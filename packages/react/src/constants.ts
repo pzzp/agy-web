@@ -9,3 +9,15 @@
  * always agree on the payload type.
  */
 export const SESSION_DRAG_MIME = 'application/x-acp-session';
+
+/** MIME type carrying an absolute file/directory path dragged from FileTree into ChatComposer. */
+export const FILE_DRAG_MIME = 'application/x-acp-file-path';
+
+/** MIME type carrying a workspace cwd during native drag-and-drop reordering in SessionList. */
+export const WORKSPACE_DRAG_MIME = 'application/x-acp-workspace-cwd';
+
+/** MIME type carrying a pinned session id during native drag-and-drop reordering in SessionList. */
+export const PINNED_SESSION_DRAG_MIME = 'application/x-acp-pinned-session';
+
+/** MIME type carrying a session id during same-bucket drag-and-drop reordering in SessionList. */
+export const SESSION_ORDER_DRAG_MIME = 'application/x-acp-session-order';

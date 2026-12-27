@@ -5,9 +5,11 @@ import React, {
   useCallback,
   useRef,
   useEffect,
+  useLayoutEffect,
   cloneElement,
   isValidElement,
 } from 'react';
+import { createPortal } from 'react-dom';
 import styles from './dropdown.module.scss';
 
 // =============================================================================
@@ -73,14 +75,19 @@ function DropdownRoot({ children, placement = 'bottom-start', className }: Dropd
     return () => document.removeEventListener('mousedown', handleClick);
   }, [open]);
 
-  // Close on Escape
+  // Close on Escape or workbench view switch
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
+    const handleViewChange = () => setOpen(false);
     document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('acp:view-change', handleViewChange);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('acp:view-change', handleViewChange);
+    };
   }, [open]);
 
   const ctx: DropdownContextValue = {
@@ -92,16 +99,10 @@ function DropdownRoot({ children, placement = 'bottom-start', className }: Dropd
     placement,
   };
 
-  const placementClass =
-    placement === 'top-start' ? styles.acpDropdownPlacementTopStart :
-    placement === 'top-end' ? styles.acpDropdownPlacementTopEnd :
-    placement === 'bottom-end' ? styles.acpDropdownPlacementBottomEnd :
-    styles.acpDropdownPlacementBottomStart;
-
   return (
     <DropdownContext.Provider value={ctx}>
       <div
-        className={`${styles.acpDropdown}${placementClass ? ` ${placementClass}` : ''}${className ? ` ${className}` : ''}`}
+        className={`${styles.acpDropdown}${className ? ` ${className}` : ''}`}
         data-acp-dropdown-open={open || undefined}
       >
         {children}
@@ -127,12 +128,15 @@ function Trigger({ children, asChild = false, className }: DropdownTriggerProps)
   if (asChild && isValidElement(children)) {
     const child = children as React.ReactElement<{
       ref?: React.Ref<HTMLElement>;
-      onClick?: () => void;
+      onClick?: (e: React.MouseEvent<HTMLElement>) => void;
       className?: string;
     }>;
     return cloneElement(child, {
       ref: triggerRef,
-      onClick: toggle,
+      onClick: (e: React.MouseEvent<HTMLElement>) => {
+        child.props.onClick?.(e);
+        toggle();
+      },
       className: `${child.props.className ?? ''}${open ? ` ${styles.acpDropdownTriggerActive}` : ''}`.trim(),
     });
   }
@@ -161,20 +165,105 @@ export interface DropdownContentProps {
 }
 
 function Content({ children, className, width = 220 }: DropdownContentProps) {
-  const { open, contentRef } = useDropdownContext();
+  const { open, close, triggerRef, contentRef, placement } = useDropdownContext();
+  const [coords, setCoords] = useState<{ top?: number; bottom?: number; left: number; transformOrigin: string } | null>(null);
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger || typeof window === 'undefined') return;
+    const rect = trigger.getBoundingClientRect();
+    const gap = 6;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const contentHeight = contentRef.current?.offsetHeight || 220;
+
+    const wantsTop = placement.startsWith('top');
+    const wantsEnd = placement.endsWith('end');
+
+    let left = wantsEnd ? rect.right - width : rect.left;
+    left = Math.max(8, Math.min(left, vw - width - 8));
+
+    const spaceBelow = vh - rect.bottom - gap;
+    const spaceAbove = rect.top - gap;
+    const placeTop = wantsTop
+      ? spaceAbove >= contentHeight || spaceAbove >= spaceBelow
+      : spaceBelow < contentHeight && spaceAbove > spaceBelow;
+
+    if (placeTop) {
+      setCoords({
+        bottom: Math.max(8, vh - rect.top + gap),
+        left,
+        transformOrigin: wantsEnd ? 'bottom right' : 'bottom left',
+      });
+    } else {
+      setCoords({
+        top: Math.min(vh - 48, rect.bottom + gap),
+        left,
+        transformOrigin: wantsEnd ? 'top right' : 'top left',
+      });
+    }
+  }, [placement, triggerRef, contentRef, width]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setCoords(null);
+      return;
+    }
+    updatePosition();
+    // Re-measure once after first paint when contentHeight is known
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePosition) : 0;
+    const handleScroll = (e: Event) => {
+      if (contentRef.current && e.target instanceof Node && contentRef.current.contains(e.target)) {
+        return;
+      }
+      const trigger = triggerRef.current;
+      if (trigger) {
+        const rect = trigger.getBoundingClientRect();
+        if (rect.bottom < 0 || rect.top > window.innerHeight) {
+          close();
+          return;
+        }
+      }
+      updatePosition();
+    };
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', handleScroll, true);
+    return () => {
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', handleScroll, true);
+    };
+  }, [open, updatePosition, close, contentRef, triggerRef]);
 
   if (!open) return null;
 
-  return (
+  const panel = (
     <div
       ref={contentRef}
       className={`${styles.acpDropdownContent}${className ? ` ${className}` : ''}`}
-      style={{ width }}
+      style={{
+        width,
+        ...(coords
+          ? {
+              position: 'fixed',
+              left: coords.left,
+              top: coords.top,
+              bottom: coords.bottom,
+              right: 'auto',
+              transformOrigin: coords.transformOrigin,
+            }
+          : {}),
+      }}
       role="menu"
     >
       {children}
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(panel, document.body);
+  }
+  return panel;
 }
 
 // =============================================================================
@@ -210,6 +299,8 @@ export interface DropdownItemProps {
   value?: React.ReactNode;
   disabled?: boolean;
   onClick?: () => void;
+  /** Keep the dropdown open after clicking (e.g. toggle switches, multi-step confirmation) */
+  keepOpen?: boolean;
   /** Extra slot on the right edge (e.g. toggle switch, badge) */
   children?: React.ReactNode;
   className?: string;
@@ -225,14 +316,18 @@ function Item({
   value,
   disabled,
   onClick,
+  keepOpen = false,
   children,
   className,
   role = 'menuitem',
   'aria-checked': ariaChecked,
 }: DropdownItemProps) {
+  const { close } = useDropdownContext();
+
   const handleClick = () => {
     if (disabled) return;
     onClick?.();
+    if (!keepOpen) close();
   };
 
   return (
@@ -266,7 +361,17 @@ export interface DropdownSubmenuProps {
 
 function Submenu({ icon, label, value, children, className }: DropdownSubmenuProps) {
   const [expanded, setExpanded] = useState(false);
+  const [submenuSide, setSubmenuSide] = useState<'right' | 'left' | 'inline'>('right');
+  const groupRef = useRef<HTMLDivElement>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const expandedRef = useRef(false);
+  const lastTouchAtRef = useRef(0);
+  const hoverOpenedAtRef = useRef(0);
+
+  const setExpandedSync = useCallback((next: boolean) => {
+    expandedRef.current = next;
+    setExpanded(next);
+  }, []);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -275,43 +380,92 @@ function Submenu({ icon, label, value, children, className }: DropdownSubmenuPro
     };
   }, []);
 
-  const handleEnter = useCallback(() => {
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    setExpanded(true);
+  useLayoutEffect(() => {
+    if (!expanded || !groupRef.current || typeof window === 'undefined') return;
+    const rect = groupRef.current.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const submenuWidth = 140;
+    if (rect.right + submenuWidth + 12 <= vw) {
+      setSubmenuSide('right');
+    } else if (rect.left - submenuWidth - 12 >= 0) {
+      setSubmenuSide('left');
+    } else {
+      setSubmenuSide('inline');
+    }
+  }, [expanded]);
+
+  const handleTouchStart = useCallback(() => {
+    lastTouchAtRef.current = Date.now();
   }, []);
 
+  const handleEnter = useCallback(() => {
+    if (Date.now() - lastTouchAtRef.current < 700) return;
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    if (!expandedRef.current) {
+      hoverOpenedAtRef.current = Date.now();
+      setExpandedSync(true);
+    }
+  }, [setExpandedSync]);
+
   const handleLeave = useCallback(() => {
-    timeoutRef.current = setTimeout(() => setExpanded(false), 200);
-  }, []);
+    if (Date.now() - lastTouchAtRef.current < 700) return;
+    timeoutRef.current = setTimeout(() => {
+      hoverOpenedAtRef.current = 0;
+      setExpandedSync(false);
+    }, 200);
+  }, [setExpandedSync]);
 
   const handleSubEnter = useCallback(() => {
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
   }, []);
 
-  const handleSubLeave = useCallback(() => {
-    timeoutRef.current = setTimeout(() => setExpanded(false), 200);
-  }, []);
+  const handleTriggerClick = useCallback(() => {
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    // If hover just opened this submenu (or mobile dispatched synthetic mouseenter
+    // right before click), keep it open instead of immediately double-toggling shut.
+    if (expandedRef.current && Date.now() - hoverOpenedAtRef.current < 400) {
+      hoverOpenedAtRef.current = 0;
+      return;
+    }
+    hoverOpenedAtRef.current = 0;
+    setExpandedSync(!expandedRef.current);
+  }, [setExpandedSync]);
+
+  const submenuSideClass =
+    submenuSide === 'left'
+      ? ` ${styles.acpDropdownSubmenuLeft}`
+      : submenuSide === 'inline'
+        ? ` ${styles.acpDropdownSubmenuInline}`
+        : '';
 
   return (
     <div
+      ref={groupRef}
       className={`${styles.acpDropdownSubmenuGroup}${expanded ? ` ${styles.acpDropdownSubmenuGroupExpanded}` : ''}${className ? ` ${className}` : ''}`}
+      onTouchStart={handleTouchStart}
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
     >
-      <div className={styles.acpDropdownItem} role="menuitem" aria-haspopup="true" aria-expanded={expanded}>
+      <button
+        type="button"
+        className={styles.acpDropdownItem}
+        role="menuitem"
+        aria-haspopup="true"
+        aria-expanded={expanded}
+        onClick={handleTriggerClick}
+      >
         {icon && <span className={styles.acpDropdownItemIcon}>{icon}</span>}
         <span className={styles.acpDropdownItemLabel}>{label}</span>
         {value && <span className={styles.acpDropdownItemValue}>{value}</span>}
         <span className={`${styles.acpDropdownChevron}${expanded ? ` ${styles.acpDropdownChevronExpanded}` : ''}`}>
           ›
         </span>
-      </div>
+      </button>
 
       {expanded && (
         <div
-          className={styles.acpDropdownSubmenu}
+          className={`${styles.acpDropdownSubmenu}${submenuSideClass}`}
           onMouseEnter={handleSubEnter}
-          onMouseLeave={handleSubLeave}
           role="menu"
         >
           {children}

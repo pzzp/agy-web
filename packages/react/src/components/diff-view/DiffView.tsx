@@ -18,7 +18,7 @@ export function DiffView({ diffs = [] }: DiffViewProps) {
     return (
       <div className={styles.acpDiffView}>
         <div className={styles.acpDiffViewHeader}>{t('diff.title')}</div>
-        <div className={styles.acpDiffEmptyState}>
+        <div className={styles.acpDiffViewEmptyState}>
           {t('diff.emptyState')}
         </div>
       </div>
@@ -33,10 +33,25 @@ export function DiffView({ diffs = [] }: DiffViewProps) {
           <div key={i} className={styles.acpDiffViewFile}>
             <div className={styles.acpDiffViewFilename}>{diff.path}</div>
             {diff.fileType && diff.fileType !== 'text' && (
-              <div className={styles.acpDiffViewOld}>{diff.fileType}</div>
+              <div className={styles.acpDiffViewContext}>{diff.fileType}</div>
             )}
             {diff.patchText ? (
-              <pre className={styles.acpDiffViewNew}>{diff.patchText}</pre>
+              <div className={styles.acpDiffViewPatch}>
+                {diff.patchText.split('\n').map((line, li) => {
+                  const cls = line.startsWith('@@')
+                    ? styles.acpDiffViewHunk
+                    : line.startsWith('+') && !line.startsWith('+++')
+                      ? styles.acpDiffViewNew
+                      : line.startsWith('-') && !line.startsWith('---')
+                        ? styles.acpDiffViewOld
+                        : styles.acpDiffViewContext;
+                  return (
+                    <div key={li} className={cls}>
+                      {line || ' '}
+                    </div>
+                  );
+                })}
+              </div>
             ) : diff.oldText || diff.newText ? (
               <>
                 {diff.oldText && (
@@ -45,7 +60,7 @@ export function DiffView({ diffs = [] }: DiffViewProps) {
                 <div className={styles.acpDiffViewNew}>+ {diff.newText}</div>
               </>
             ) : (
-              <div className={styles.acpDiffViewOld}>{t('diff.emptyState')}</div>
+              <div className={styles.acpDiffViewContext}>{t('diff.emptyState')}</div>
             )}
           </div>
         ))}

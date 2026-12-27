@@ -1,15 +1,30 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useContext } from 'react';
 import { useAcpContext } from '../context/AcpContext';
-import { queuePrompt, cancelPrompt, acpStore } from '@acp-components/core';
-import type { SessionId, ContentBlock, PromptResult } from '@acp-components/core';
+import { PlatformContext } from '../context/PlatformContext';
+import { sessionPrefsStore } from './useSessionPrefs';
+import {
+  queuePrompt,
+  steerPrompt,
+  cancelPrompt,
+  resumeQueuedPrompts,
+  interruptPendingSteers,
+  acpStore,
+} from '@acp-components/core';
+import type { AcpClient, SessionId, ContentBlock, PromptResult } from '@acp-components/core';
 
 export function usePrompt(sessionId: SessionId | null): {
   send: (contentBlocks: ContentBlock[]) => Promise<PromptResult | undefined>;
+  steer: (contentBlocks?: ContentBlock[]) => Promise<PromptResult | undefined>;
   cancel: () => Promise<void>;
+  resumeQueue: () => void;
+  interruptSteers: () => Promise<PromptResult | undefined>;
 } {
   const { getClient } = useAcpContext();
+  const platform = useContext(PlatformContext);
 
-  const client = useMemo(() => {
+  // Resolve the live client lazily on each call so in-place reconnectAgent()
+  // and post-mount workspace hydration always route through the current AcpClient.
+  const resolveClient = useCallback((): AcpClient | null => {
     if (!sessionId) return null;
     const state = acpStore.getState();
     for (const [, ws] of state.workspaces) {
@@ -19,15 +34,54 @@ export function usePrompt(sessionId: SessionId | null): {
     return null;
   }, [sessionId, getClient]);
 
+  const promoteIfUnpinned = useCallback(
+    (sid: SessionId) => {
+      const prefs = sessionPrefsStore.getState();
+      if (!prefs.pinned.includes(sid)) {
+        prefs.promoteSession(sid, platform?.sessionPrefs);
+      }
+    },
+    [platform?.sessionPrefs],
+  );
+
   const send = useCallback(async (contentBlocks: ContentBlock[]) => {
-    if (!sessionId || !client) return;
+    if (!sessionId) return;
+    const client = resolveClient();
+    if (!client) throw new Error('ACP client is not connected');
+    promoteIfUnpinned(sessionId);
     return queuePrompt(client, sessionId, contentBlocks);
-  }, [sessionId, client]);
+  }, [sessionId, resolveClient, promoteIfUnpinned]);
+
+  const steer = useCallback(async (contentBlocks: ContentBlock[] = []) => {
+    if (!sessionId) return;
+    const client = resolveClient();
+    if (!client) throw new Error('ACP client is not connected');
+    promoteIfUnpinned(sessionId);
+    return steerPrompt(client, sessionId, contentBlocks);
+  }, [sessionId, resolveClient, promoteIfUnpinned]);
 
   const cancel = useCallback(async () => {
-    if (!sessionId || !client) return;
+    if (!sessionId) return;
+    const client = resolveClient();
+    if (!client) return;
     return cancelPrompt(client, sessionId);
-  }, [sessionId, client]);
+  }, [sessionId, resolveClient]);
 
-  return { send, cancel };
+  const resumeQueue = useCallback(() => {
+    if (!sessionId) return;
+    const client = resolveClient();
+    if (!client) return;
+    promoteIfUnpinned(sessionId);
+    resumeQueuedPrompts(client, sessionId);
+  }, [sessionId, resolveClient, promoteIfUnpinned]);
+
+  const interruptSteers = useCallback(async () => {
+    if (!sessionId) return;
+    const client = resolveClient();
+    if (!client) return;
+    promoteIfUnpinned(sessionId);
+    return interruptPendingSteers(client, sessionId);
+  }, [sessionId, resolveClient, promoteIfUnpinned]);
+
+  return { send, steer, cancel, resumeQueue, interruptSteers };
 }

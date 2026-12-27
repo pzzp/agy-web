@@ -217,6 +217,23 @@ describe('acpStore — session list sync', () => {
     expect(acpStore.getState().workspaces.get('/a')!.sessions.has('s1')).toBe(true);
     expect(sessionStore.getState().sessions.has('s1')).toBe(true);
   });
+
+  it('setSessions and appendSessions filter out sessions from other workspaces', () => {
+    acpStore.getState().setSessions(
+      [makeSessionInfo('s-a', '/a/'), makeSessionInfo('s-b', '/b')],
+      'a1',
+      '/a',
+    );
+    expect([...acpStore.getState().workspaces.get('/a')!.sessions.keys()]).toEqual(['s-a']);
+
+    acpStore.getState().appendSessions(
+      [makeSessionInfo('s-a2', '/a'), makeSessionInfo('s-c', '/c')],
+      'a1',
+      '/a',
+      null,
+    );
+    expect([...acpStore.getState().workspaces.get('/a')!.sessions.keys()]).toEqual(['s-a', 's-a2']);
+  });
 });
 
 describe('acpStore — single session ops', () => {
@@ -283,5 +300,119 @@ describe('acpStore — auth', () => {
     expect(acpStore.getState().pendingAuth).toEqual({ agentId: 'a1' });
     acpStore.getState().clearAuthRequired();
     expect(acpStore.getState().pendingAuth).toBeNull();
+  });
+});
+
+describe('acpStore — lifecycle invariants', () => {
+  it('removeWorkspace prunes orphaned sessionStore entries', () => {
+    acpStore.getState().addWorkspace('/w1');
+    acpStore.getState().addSession(makeMeta('s-prune', '/w1', 'a1'));
+    sessionStore.getState().ensureSession('s-prune');
+    expect(sessionStore.getState().sessions.has('s-prune')).toBe(true);
+
+    acpStore.getState().removeWorkspace('/w1');
+    expect(sessionStore.getState().sessions.has('s-prune')).toBe(false);
+  });
+
+  it('setSessions and appendSessions preserve loaded flag on surviving sessions', () => {
+    acpStore.getState().addWorkspace('/w2');
+    acpStore.getState().addSession({ ...makeMeta('s-keep', '/w2', 'a1'), loaded: true });
+
+    acpStore.getState().setSessions([{ sessionId: 's-keep', cwd: '/w2', title: 'Updated' }], 'a1', '/w2');
+    expect(acpStore.getState().workspaces.get('/w2')?.sessions.get('s-keep')?.loaded).toBe(true);
+
+    acpStore.getState().appendSessions([{ sessionId: 's-keep', cwd: '/w2', title: 'Updated 2' }], 'a1', '/w2', null);
+    expect(acpStore.getState().workspaces.get('/w2')?.sessions.get('s-keep')?.loaded).toBe(true);
+  });
+
+  it('setSessions preserves sessions listed in preserveSessionIds (e.g. page-2+ split panes)', () => {
+    acpStore.getState().addWorkspace('/w3');
+    acpStore.getState().addSession({ ...makeMeta('s-p1', '/w3', 'a1'), loaded: true });
+    acpStore.getState().addSession({ ...makeMeta('s-pane', '/w3', 'a1'), loaded: true });
+    acpStore.getState().addSession({ ...makeMeta('s-drop', '/w3', 'a1'), loaded: true });
+    sessionStore.getState().ensureSession('s-p1');
+    sessionStore.getState().ensureSession('s-pane');
+    sessionStore.getState().ensureSession('s-drop');
+
+    acpStore.getState().setSessions(
+      [makeSessionInfo('s-p1', '/w3')],
+      'a1',
+      '/w3',
+      new Set(['s-pane']),
+    );
+
+    const ws = acpStore.getState().workspaces.get('/w3')!;
+    expect(ws.sessions.has('s-p1')).toBe(true);
+    expect(ws.sessions.has('s-pane')).toBe(true);
+    expect(ws.sessions.has('s-drop')).toBe(false);
+    expect(sessionStore.getState().sessions.has('s-pane')).toBe(true);
+    expect(sessionStore.getState().sessions.has('s-drop')).toBe(false);
+  });
+
+  it('markSessionsUnloaded marks loaded=false across workspaces while respecting keepLoadedIds and agentId', () => {
+    acpStore.getState().addWorkspace('/w-a');
+    acpStore.getState().addWorkspace('/w-b');
+    acpStore.getState().addSession({ ...makeMeta('s1', '/w-a', 'a1'), loaded: true });
+    acpStore.getState().addSession({ ...makeMeta('s2', '/w-a', 'a1'), loaded: true });
+    acpStore.getState().addSession({ ...makeMeta('s3', '/w-b', 'a2'), loaded: true });
+
+    // Only unload a1 sessions not in keepLoadedIds
+    acpStore.getState().markSessionsUnloaded(new Set(['s1']), 'a1');
+    expect(acpStore.getState().workspaces.get('/w-a')!.sessions.get('s1')!.loaded).toBe(true);
+    expect(acpStore.getState().workspaces.get('/w-a')!.sessions.get('s2')!.loaded).toBe(false);
+    expect(acpStore.getState().workspaces.get('/w-b')!.sessions.get('s3')!.loaded).toBe(true);
+
+    // Unload all sessions across all workspaces (no filter)
+    acpStore.getState().markSessionsUnloaded();
+    expect(acpStore.getState().workspaces.get('/w-a')!.sessions.get('s1')!.loaded).toBe(false);
+    expect(acpStore.getState().workspaces.get('/w-b')!.sessions.get('s3')!.loaded).toBe(false);
+
+    // Calling again when all are already unloaded is a referential no-op
+    const before = acpStore.getState();
+    acpStore.getState().markSessionsUnloaded();
+    expect(acpStore.getState()).toBe(before);
+  });
+
+  it('reorderWorkspaces updates workspace insertion order while preserving unspecified entries', () => {
+    acpStore.getState().addWorkspace('/w-a');
+    acpStore.getState().addWorkspace('/w-b');
+    acpStore.getState().addWorkspace('/w-c');
+
+    acpStore.getState().reorderWorkspaces(['/w-c', '/w-a']);
+    expect(Array.from(acpStore.getState().workspaces.keys())).toEqual(['/w-c', '/w-a', '/w-b']);
+
+    // Same order is a referential no-op
+    const before = acpStore.getState();
+    acpStore.getState().reorderWorkspaces(['/w-c', '/w-a', '/w-b']);
+    expect(acpStore.getState()).toBe(before);
+  });
+
+  it('setSessions and appendSessions never regress a newer local updatedAt timestamp', () => {
+    acpStore.getState().addWorkspace('/w-ts');
+    acpStore.getState().addSession({
+      ...makeMeta('s-live', '/w-ts', 'a1'),
+      updatedAt: '2026-12-21T12:00:00.000Z',
+    });
+
+    // Older timestamp from server refresh must NOT overwrite newer local activity
+    acpStore.getState().setSessions(
+      [{ sessionId: 's-live', cwd: '/w-ts', title: 'Live', updatedAt: '2026-12-21T11:00:00.000Z' }],
+      'a1',
+      '/w-ts',
+    );
+    expect(acpStore.getState().workspaces.get('/w-ts')?.sessions.get('s-live')?.updatedAt).toBe(
+      '2026-12-21T12:00:00.000Z',
+    );
+
+    // Newer timestamp from server DOES advance updatedAt
+    acpStore.getState().appendSessions(
+      [{ sessionId: 's-live', cwd: '/w-ts', title: 'Live', updatedAt: '2026-12-21T13:00:00.000Z' }],
+      'a1',
+      '/w-ts',
+      null,
+    );
+    expect(acpStore.getState().workspaces.get('/w-ts')?.sessions.get('s-live')?.updatedAt).toBe(
+      '2026-12-21T13:00:00.000Z',
+    );
   });
 });

@@ -59,9 +59,9 @@ export interface ProtocolAdapter {
     clientInfo?: Implementation,
   ): Promise<NormalizedInitializeResult>;
 
-  newSession(cwd: string, mcpServers?: McpServer[]): Promise<SessionCreated>;
+  newSession(cwd: string, mcpServers?: McpServer[], meta?: Record<string, unknown>): Promise<SessionCreated>;
   forkSession(sessionId: string, cwd: string, mcpServers?: McpServer[]): Promise<SessionCreated>;
-  prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResult>;
+  prompt(sessionId: string, prompt: ContentBlock[], meta?: Record<string, unknown>): Promise<PromptResult>;
   cancel(sessionId: string): Promise<void>;
   listSessions(cursor?: string, cwd?: string): Promise<SessionPage>;
   resumeSession(sessionId: string, cwd: string, mcpServers?: McpServer[], replayFromStart?: boolean): Promise<SessionSetup>;

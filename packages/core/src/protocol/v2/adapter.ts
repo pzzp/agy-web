@@ -279,8 +279,12 @@ export class V2Adapter implements ProtocolAdapter {
     };
   }
 
-  newSession(cwd: string, mcpServers: unknown[] = []): Promise<SessionCreated> {
-    return this.context.request(acp.methods.agent.session.new, { cwd, mcpServers: this.prepareMcpServers(mcpServers) })
+  newSession(cwd: string, mcpServers: unknown[] = [], meta?: Record<string, unknown>): Promise<SessionCreated> {
+    return this.context.request(acp.methods.agent.session.new, {
+      cwd,
+      mcpServers: this.prepareMcpServers(mcpServers),
+      ...(meta ? { _meta: meta } : {}),
+    })
       .then((value) => ({ ...normalizeSessionResponse(value), sessionId: value.sessionId }));
   }
 

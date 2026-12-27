@@ -3,7 +3,7 @@ import { resolve } from 'path';
 
 export default defineConfig({
   root: '.',
-  base: process.env.GITHUB_ACTIONS ? '/acp-components/' : '/',
+  base: './',
   resolve: {
     alias: {
       '@acp-components/core': resolve(__dirname, '../../packages/core/src/index.ts'),
@@ -18,7 +18,12 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:3100',
+        target: 'http://127.0.0.1:31004',
+        changeOrigin: true,
+      },
+      '/ws': {
+        target: 'ws://127.0.0.1:31004',
+        ws: true,
         changeOrigin: true,
       },
     },

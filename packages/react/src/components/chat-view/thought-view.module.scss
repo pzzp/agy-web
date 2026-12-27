@@ -22,6 +22,19 @@
 
   &__label {
     font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  &__preview {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-transform: none;
+    font-weight: 400;
+    color: var(--acp-color-text-muted);
+    opacity: 0.85;
   }
 
   &__chevron {

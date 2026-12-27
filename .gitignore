@@ -3,7 +3,11 @@ dist
 *.tsbuildinfo
 .vite
 examples/tauri/src-tauri/target
+examples/browser-bridge-extension.zip
 .DS_Store
 .bitfun/
 .claude
 .agents
+.env
+.env.local
+*.log

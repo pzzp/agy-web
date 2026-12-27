@@ -66,7 +66,7 @@
     flex: 1;
     font-weight: 600;
     font-size: 12px;
-    letter-spacing: -0.01em;
+    letter-spacing: var(--acp-letter-spacing, 0.02em);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -94,6 +94,113 @@
 
   &__content-text {
     white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+    font-family: var(--acp-font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+
+  &__badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--acp-color-bg-tertiary);
+    color: var(--acp-color-accent);
+    font-size: 10.5px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  &__badge-mono {
+    padding: 1px 6px;
+    border-radius: var(--acp-radius-xs);
+    background: var(--acp-color-bg-tertiary);
+    color: var(--acp-color-text-muted);
+    font-family: var(--acp-font-mono);
+    font-size: 10.5px;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  &__diff-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--acp-font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  &__diff-add {
+    color: var(--acp-color-success, #22c55e);
+  }
+
+  &__diff-del {
+    color: var(--acp-color-error, #ef4444);
+  }
+
+  &__cmd-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--acp-color-border-subtle);
+    background: var(--acp-color-bg-primary);
+  }
+
+  &__cmd-text {
+    flex: 1 1 0;
+    min-width: 0;
+    font-family: var(--acp-font-mono);
+    font-size: 11.5px;
+    color: var(--acp-color-text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__cmd-copy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--acp-color-border-subtle);
+    border-radius: var(--acp-radius-xs);
+    background: var(--acp-color-bg-tertiary);
+    color: var(--acp-color-text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+
+    &:hover {
+      color: var(--acp-color-text-primary);
+      background: var(--acp-color-bg-hover);
+    }
+  }
+
+  &__raw-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  &__raw-section {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  &__raw-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--acp-color-text-muted);
   }
 
   &__locations {

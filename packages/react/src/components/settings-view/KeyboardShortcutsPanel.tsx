@@ -28,7 +28,8 @@ interface RowAction {
 const UNCATEGORIZED = '__uncategorized__';
 
 export function KeyboardShortcutsPanel() {
-  const { t } = useI18n();
+  const { t, i18n } = useI18n();
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
   const { actions, overrides, format, setShortcut, resetShortcut, resetAllShortcuts } =
     useHotkeysContext();
   const platform = usePlatform();
@@ -121,6 +122,23 @@ export function KeyboardShortcutsPanel() {
     return Array.from(byGroup.entries());
   }, [actions, overrides, query]);
 
+  const workbenchShortcuts = useMemo(() => {
+    const all = [
+      { kbd: 'Ctrl+K / ⌘K', label: isZh ? '打开全局命令与文件面板' : 'Open Global Command & File Palette' },
+      { kbd: 'Ctrl+B / ⌘B', label: isZh ? '折叠 / 展开左侧侧边栏' : 'Toggle Left Sidebar Rail' },
+      { kbd: 'Ctrl+`', label: isZh ? '切换内嵌终端面板' : 'Toggle Embedded Terminal' },
+      { kbd: 'Ctrl+Shift+F', label: isZh ? '打开全局代码内容搜索' : 'Search Workspace Content' },
+      { kbd: 'Ctrl+Enter', label: isZh ? '立即插话发送（含队列消息）' : 'Steer Now (Flush Queued Messages)' },
+      { kbd: 'Esc Esc', label: isZh ? '双击 Esc 停止当前生成' : 'Double-Escape to Stop Generation' },
+      { kbd: 'Ctrl+S / ⌘S', label: isZh ? '在文件编辑器中保存修改' : 'Save Active File in Editor' },
+    ];
+    const q = query.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (item) => item.label.toLowerCase().includes(q) || item.kbd.toLowerCase().includes(q),
+    );
+  }, [isZh, query]);
+
   const hasOverrides = Object.keys(overrides).length > 0;
 
   return (
@@ -144,65 +162,83 @@ export function KeyboardShortcutsPanel() {
         </label>
       </div>
 
-      {groups.length === 0 ? (
+      {groups.length === 0 && workbenchShortcuts.length === 0 ? (
         <div className={styles.acpSettingsViewShortcutsEmpty}>
           {t('settingsView.shortcutsEmpty')}
         </div>
       ) : (
-        groups.map(([groupKey, rows]) => (
-          <React.Fragment key={groupKey}>
-            <div className={styles.acpSettingsViewShortcutsGroupTitle}>
-              {groupKey === UNCATEGORIZED
-                ? t('settingsView.shortcutsUncategorized')
-                : groupKey}
-            </div>
-            {rows.map(({ binding, resolved, overridden }) => {
-              const isRecording = recordingId === binding.id;
-              const rowConflict =
-                conflict && conflict.id === binding.id ? conflict : null;
-              return (
-                <div
-                  key={binding.id}
-                  className={styles.acpSettingsViewShortcutsRow}
-                  role="listitem"
-                >
-                  <span className={styles.acpSettingsViewShortcutsRowLabel}>
-                    {binding.label ?? binding.id}
-                  </span>
-                  {rowConflict && (
-                    <span className={styles.acpSettingsViewShortcutsConflict}>
-                      {t('settingsView.shortcutsConflict', { name: rowConflict.name })}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    className={`${styles.acpSettingsViewShortcutsKbd}${isRecording ? ` ${styles.acpSettingsViewShortcutsKbdRecording}` : ''}`}
-                    onClick={() => startRecording(binding.id)}
-                    aria-label={binding.label ?? binding.id}
+        <>
+          {groups.map(([groupKey, rows]) => (
+            <React.Fragment key={groupKey}>
+              <div className={styles.acpSettingsViewShortcutsGroupTitle}>
+                {groupKey === UNCATEGORIZED
+                  ? t('settingsView.shortcutsUncategorized')
+                  : groupKey}
+              </div>
+              {rows.map(({ binding, resolved, overridden }) => {
+                const isRecording = recordingId === binding.id;
+                const rowConflict =
+                  conflict && conflict.id === binding.id ? conflict : null;
+                return (
+                  <div
+                    key={binding.id}
+                    className={styles.acpSettingsViewShortcutsRow}
+                    role="listitem"
                   >
-                    {isRecording
-                      ? t('settingsView.shortcutsRecordingHint')
-                      : format(resolved) || resolved}
-                  </button>
-                  {overridden && (
+                    <span className={styles.acpSettingsViewShortcutsRowLabel}>
+                      {binding.label ?? binding.id}
+                    </span>
+                    {rowConflict && (
+                      <span className={styles.acpSettingsViewShortcutsConflict}>
+                        {t('settingsView.shortcutsConflict', { name: rowConflict.name })}
+                      </span>
+                    )}
                     <button
                       type="button"
-                      className={styles.acpSettingsViewShortcutsReset}
-                      onClick={() => {
-                        resetShortcut(binding.id);
-                        if (conflict?.id === binding.id) setConflict(null);
-                      }}
-                      aria-label={t('settingsView.shortcutsResetAriaLabel')}
-                      title={t('settingsView.shortcutsReset')}
+                      className={`${styles.acpSettingsViewShortcutsKbd}${isRecording ? ` ${styles.acpSettingsViewShortcutsKbdRecording}` : ''}`}
+                      onClick={() => startRecording(binding.id)}
+                      aria-label={binding.label ?? binding.id}
                     >
-                      <UndoOutlined />
+                      {isRecording
+                        ? t('settingsView.shortcutsRecordingHint')
+                        : format(resolved) || resolved}
                     </button>
-                  )}
+                    {overridden && (
+                      <button
+                        type="button"
+                        className={styles.acpSettingsViewShortcutsReset}
+                        onClick={() => {
+                          resetShortcut(binding.id);
+                          if (conflict?.id === binding.id) setConflict(null);
+                        }}
+                        aria-label={t('settingsView.shortcutsResetAriaLabel')}
+                        title={t('settingsView.shortcutsReset')}
+                      >
+                        <UndoOutlined />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </React.Fragment>
+          ))}
+
+          {workbenchShortcuts.length > 0 && (
+            <>
+              <div className={styles.acpSettingsViewShortcutsGroupTitle}>
+                {isZh ? '内置快捷操作' : 'Workbench Shortcuts'}
+              </div>
+              {workbenchShortcuts.map((item) => (
+                <div key={item.kbd} className={styles.acpSettingsViewShortcutsRow} role="listitem">
+                  <span className={styles.acpSettingsViewShortcutsRowLabel}>{item.label}</span>
+                  <span className={styles.acpSettingsViewShortcutsKbd} style={{ cursor: 'default' }}>
+                    {item.kbd}
+                  </span>
                 </div>
-              );
-            })}
-          </React.Fragment>
-        ))
+              ))}
+            </>
+          )}
+        </>
       )}
 
       <div className={styles.acpSettingsViewShortcutsFooter}>

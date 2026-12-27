@@ -7,12 +7,16 @@ export const enUS = {
   'commandPalette.noMatching': 'No matching commands',
 
   // ChatComposer
-  'composer.placeholder': 'Type a message... (Enter to send, Shift+Enter for newline, / for commands)',
+  'composer.placeholder': 'Type a message... (Enter to send/queue, Ctrl+Enter to steer now, Shift+Enter for newline)',
+  'composer.placeholderStreaming': 'Type a message... (Enter to queue, Ctrl+Enter to steer all now, Shift+Enter for newline)',
   'composer.ariaLabel': 'Message input',
   'composer.cancelAriaLabel': 'Cancel generation',
   'composer.cancel': 'Cancel',
   'composer.sendAriaLabel': 'Send message',
   'composer.send': 'Send (Enter)',
+  'composer.queue': 'Queue message (Enter)',
+  'composer.steer': 'Steer now (Ctrl+Enter)',
+  'composer.steerAriaLabel': 'Steer now',
 
   'composer.attachFile': 'Attach file',
   'composer.attachFileAriaLabel': 'Attach a file',
@@ -33,13 +37,15 @@ export const enUS = {
   'submission.cancelled': 'Cancelled before acceptance',
   'chat.scrollToBottom': 'Scroll to bottom',
   'chat.queueAriaLabel': 'Queued messages',
+  'chat.editQueuedMessage': 'Recall to edit',
+  'chat.editQueuedMessageAriaLabel': 'Recall queued message into composer to edit',
   'chat.dequeueMessage': 'Remove from queue',
   'chat.dequeueMessageAriaLabel': 'Remove queued message',
   'chat.queueImage': '[image]',
   'chat.queueFile': '[file]',
 
   // Workbench
-  'workbench.ariaLabel': 'ACP Workbench',
+  'workbench.ariaLabel': 'AGY Web',
   'workbench.resizeSidebar': 'Resize sidebar',
 
   // WorkbenchShell
@@ -183,6 +189,7 @@ export const enUS = {
   'settingsView.title': 'Settings',
   'settingsView.back': 'Back to Session',
   'settingsView.sectionAppearance': 'Appearance',
+  'settingsView.sectionAntigravity': 'Antigravity',
   'settingsView.sectionAgents': 'Agents',
   'settingsView.theme': 'Theme',
   'settingsView.themeDark': 'Dark',
@@ -250,6 +257,8 @@ export const enUS = {
   'newSession.addAgent': 'Add agent',
   'newSession.pickFolder': 'Choose a folder…',
   'newSession.selectModel': 'Model',
+  'newSession.selectThoughtLevel': 'Thinking level',
+  'newSession.thoughtLabel': 'Thinking: {label}',
   'newSession.selectMode': 'Mode',
 
   // SkillView

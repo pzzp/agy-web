@@ -1,5 +1,20 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { sendPrompt, cancelPrompt, queuePrompt, dequeuePrompt } from './prompt';
+import {
+  sendPrompt,
+  cancelPrompt,
+  queuePrompt,
+  dequeuePrompt,
+  dequeuePromptsFrom,
+  steerPrompt,
+  resumeQueuedPrompts,
+  interruptPendingSteers,
+  setQueueFlushMode,
+  flushQueuedPromptIfIdle,
+  rebindQueuedPromptClient,
+  rebindAllQueuedPromptClients,
+} from './prompt';
+import { AcpClient } from '../client/AcpClient';
+import { acpStore } from '../store/acpStore';
 import { sessionStore } from '../store/sessionStore';
 import type { PromptResponse } from '@agentclientprotocol/sdk/unstable';
 import type { ContentBlock } from '@agentclientprotocol/sdk';
@@ -11,7 +26,14 @@ interface FakePromptClient {
 }
 
 function resetSessionStore(): void {
+  setQueueFlushMode('all');
   sessionStore.setState({ sessions: new Map() });
+  acpStore.setState({
+    agents: new Map(),
+    workspaces: new Map(),
+    activeSessionId: null,
+    pendingAuth: null,
+  });
 }
 
 const SID = 'sess-1';
@@ -266,7 +288,29 @@ describe('queuePrompt', () => {
     await flushMicrotasks();
   });
 
-  it('flushes multiple queued messages in FIFO order', async () => {
+  it('merges all queued messages into one prompt by default (flush mode = all)', async () => {
+    const client = makeDeferredClient();
+    const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const block2: ContentBlock = { type: 'text', text: 'q2', _meta: null, annotations: null };
+    const block3: ContentBlock = { type: 'text', text: 'q3', _meta: null, annotations: null };
+    await queuePrompt(client as unknown as QueueClient, sid, [block2]);
+    await queuePrompt(client as unknown as QueueClient, sid, [block3]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(2);
+
+    client.finishTurn();
+    await first;
+    await flushMicrotasks();
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(client.prompt).toHaveBeenNthCalledWith(2, sid, [
+      { type: 'text', text: 'q2\n\nq3', _meta: null, annotations: null },
+    ]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(0);
+    client.finishTurn();
+    await flushMicrotasks();
+  });
+
+  it('flushes multiple queued messages in FIFO order when flush mode is one-by-one', async () => {
+    setQueueFlushMode('one-by-one');
     const client = makeDeferredClient();
     const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
     const block2: ContentBlock = { type: 'text', text: 'q2', _meta: null, annotations: null };
@@ -284,6 +328,54 @@ describe('queuePrompt', () => {
     await flushMicrotasks();
     expect(client.prompt).toHaveBeenNthCalledWith(3, sid, [block3]);
     expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(0);
+    client.finishTurn();
+    await flushMicrotasks();
+  });
+
+  it('dequeuePromptsFrom withdraws target item and all following items while keeping earlier ones', async () => {
+    const client = makeDeferredClient();
+    const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const b1: ContentBlock = { type: 'text', text: 'one', _meta: null, annotations: null };
+    const b2: ContentBlock = { type: 'text', text: 'two', _meta: null, annotations: null };
+    const b3: ContentBlock = { type: 'text', text: 'three', _meta: null, annotations: null };
+    await queuePrompt(client as unknown as QueueClient, sid, [b1]);
+    await queuePrompt(client as unknown as QueueClient, sid, [b2]);
+    await queuePrompt(client as unknown as QueueClient, sid, [b3]);
+
+    const secondId = sessionStore.getState().sessions.get(sid)!.queuedMessages[1].id;
+    const withdrawn = dequeuePromptsFrom(sid, secondId);
+    expect(withdrawn.map((m) => (m.content[0] as { text: string }).text)).toEqual(['two', 'three']);
+    expect(
+      sessionStore.getState().sessions.get(sid)!.queuedMessages.map((m) => (m.content[0] as { text: string }).text),
+    ).toEqual(['one']);
+
+    client.finishTurn();
+    await first;
+    await flushMicrotasks();
+    client.finishTurn();
+    await flushMicrotasks();
+  });
+
+  it('cancelPrompt pauses queued messages until resumeQueuedPrompts is called', async () => {
+    const client = makeDeferredClient();
+    const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const q1: ContentBlock = { type: 'text', text: 'after cancel', _meta: null, annotations: null };
+    await queuePrompt(client as unknown as QueueClient, sid, [q1]);
+
+    await cancelPrompt(client as unknown as QueueClient, sid);
+    expect(sessionStore.getState().sessions.get(sid)!.queuePaused).toBe(true);
+
+    client.finishTurn();
+    await first;
+    await flushMicrotasks();
+    // Must NOT auto-send after explicit cancel
+    expect(client.prompt).toHaveBeenCalledTimes(1);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+
+    resumeQueuedPrompts(client as unknown as QueueClient, sid);
+    await flushMicrotasks();
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(client.prompt).toHaveBeenNthCalledWith(2, sid, [q1]);
     client.finishTurn();
     await flushMicrotasks();
   });
@@ -313,5 +405,305 @@ describe('queuePrompt', () => {
     await first;
     await flushMicrotasks();
     expect(client.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('rebindQueuedPromptClient flushes queued messages over the rebound new client after streaming finishes', async () => {
+    const oldAbort = new AbortController();
+    const oldClient = { ...makeDeferredClient(), signal: oldAbort.signal };
+    const newAbort = new AbortController();
+    const newClient = { ...makeDeferredClient(), signal: newAbort.signal };
+
+    const first = queuePrompt(oldClient as unknown as QueueClient, sid, [textBlock]);
+    const queuedBlock: ContentBlock = { type: 'text', text: 'after reconnect', _meta: null, annotations: null };
+    await queuePrompt(oldClient as unknown as QueueClient, sid, [queuedBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+
+    // Simulate WebSocket disconnect (old client aborted) and reconnect with a new live client
+    oldAbort.abort();
+    rebindQueuedPromptClient(sid, newClient as unknown as QueueClient);
+
+    // End the active turn — must flush over newClient, NOT dead oldClient
+    oldClient.finishTurn();
+    await first;
+    await flushMicrotasks();
+
+    expect(oldClient.prompt).toHaveBeenCalledTimes(1);
+    expect(newClient.prompt).toHaveBeenCalledTimes(1);
+    expect(newClient.prompt).toHaveBeenCalledWith(sid, [queuedBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(0);
+
+    newClient.finishTurn();
+    await flushMicrotasks();
+  });
+
+  it('rebindAllQueuedPromptClients rebinds sessions by owning agentId and flushes only via flushQueuedPromptIfIdle', async () => {
+    acpStore.getState().addWorkspace('/w');
+    acpStore.getState().addSession({ id: sid, cwd: '/w', agentId: 'a1', loaded: true });
+
+    const oldAbort = new AbortController();
+    const oldClient = { ...makeDeferredClient(), signal: oldAbort.signal };
+    const newAbort = new AbortController();
+    const newClient = { ...makeDeferredClient(), signal: newAbort.signal };
+
+    const first = queuePrompt(oldClient as unknown as QueueClient, sid, [textBlock]);
+    const queuedBlock: ContentBlock = { type: 'text', text: 'after reload idle', _meta: null, annotations: null };
+    await queuePrompt(oldClient as unknown as QueueClient, sid, [queuedBlock]);
+
+    // Disconnect old client & end turn while aborted — message stays queued
+    oldAbort.abort();
+    oldClient.finishTurn();
+    await first;
+    await flushMicrotasks();
+    expect(oldClient.prompt).toHaveBeenCalledTimes(1);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+
+    // Rebind all queued prompt clients via agent lookup
+    rebindAllQueuedPromptClients((agentId) => (agentId === 'a1' ? (newClient as unknown as QueueClient) : undefined));
+
+    // Toggling isLoadingHistory true -> false alone (e.g. failed loadSession) must NOT flush
+    sessionStore.getState().resetSessionForReload(sid, { isLoadingHistory: true });
+    expect(newClient.prompt).not.toHaveBeenCalled();
+    sessionStore.getState().setIsLoadingHistory(sid, false);
+    await flushMicrotasks();
+    expect(newClient.prompt).not.toHaveBeenCalled();
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+
+    // Explicit flushQueuedPromptIfIdle (called in loadSession's success branch) flushes over newClient
+    flushQueuedPromptIfIdle(newClient as unknown as QueueClient, sid);
+    await flushMicrotasks();
+
+    expect(newClient.prompt).toHaveBeenCalledTimes(1);
+    expect(newClient.prompt).toHaveBeenCalledWith(sid, [queuedBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(0);
+
+    newClient.finishTurn();
+    await flushMicrotasks();
+  });
+
+  it('does not lose queued prompts when AcpClient.disconnect() runs before reconnect finishes', async () => {
+    const realClient = new AcpClient();
+    const promptSpy = vi.fn(() => new Promise<PromptResponse>(() => {}));
+    // Simulate a live connected AcpClient whose prompt rejects once disconnect() runs
+    let rejectInFlight!: (err: Error) => void;
+    const inFlightClient = Object.assign(realClient, {
+      prompt: vi.fn(
+        () =>
+          new Promise<PromptResponse>((_resolve, reject) => {
+            rejectInFlight = reject;
+          }),
+      ),
+    });
+
+    const first = queuePrompt(inFlightClient, sid, [textBlock]).catch(() => undefined);
+    const queuedBlock: ContentBlock = { type: 'text', text: 'must survive disconnect', _meta: null, annotations: null };
+    await queuePrompt(inFlightClient, sid, [queuedBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+
+    // Disconnect client (nulls internal connection; signal must remain aborted & status disconnected)
+    realClient.disconnect();
+    expect(realClient.signal?.aborted).toBe(true);
+    expect(realClient.status).toBe('disconnected');
+
+    // In-flight prompt rejects and flips isStreaming -> false BEFORE reconnectAgent finishes
+    rejectInFlight(new Error('transport closed'));
+    await first;
+    await flushMicrotasks();
+
+    // Queued prompt must NOT be shifted or sent onto the dead client
+    expect(inFlightClient.prompt).toHaveBeenCalledTimes(1);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+    expect(promptSpy).not.toHaveBeenCalled();
+
+    // Guard also blocks clients with status !== 'connected' even if signal is undefined
+    const disconnectedStub = { ...makeDeferredClient(), status: 'disconnected' as const };
+    flushQueuedPromptIfIdle(disconnectedStub as unknown as QueueClient, sid);
+    await flushMicrotasks();
+    expect(disconnectedStub.prompt).not.toHaveBeenCalled();
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(1);
+  });
+});
+
+describe('steerPrompt', () => {
+  const sid = 'steer-sess';
+
+  function makeConcurrentClient() {
+    const resolvers: Array<(value: PromptResponse) => void> = [];
+    const prompt = vi.fn(
+      () =>
+        new Promise<PromptResponse>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    return {
+      prompt,
+      cancel: vi.fn(),
+      resolveCall(index: number) {
+        resolvers[index]?.({ stopReason: 'end_turn', _meta: null } as PromptResponse);
+      },
+    };
+  }
+
+  it('merges all queued messages with current input and steers without cancelling', async () => {
+    const client = makeConcurrentClient();
+    const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const q1: ContentBlock = { type: 'text', text: 'queued one', _meta: null, annotations: null };
+    const q2: ContentBlock = { type: 'text', text: 'queued two', _meta: null, annotations: null };
+    const draft: ContentBlock = { type: 'text', text: 'draft steer', _meta: null, annotations: null };
+    await queuePrompt(client as unknown as QueueClient, sid, [q1]);
+    await queuePrompt(client as unknown as QueueClient, sid, [q2]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(2);
+
+    const steered = steerPrompt(client as unknown as QueueClient, sid, [draft]);
+    expect(client.cancel).not.toHaveBeenCalled();
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(client.prompt).toHaveBeenNthCalledWith(2, sid, [
+      { type: 'text', text: 'queued one\n\nqueued two\n\ndraft steer', _meta: null, annotations: null },
+    ]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(0);
+    // While turn is still running, steer is held in pendingSteers instead of cutting the active message
+    expect(sessionStore.getState().sessions.get(sid)!.pendingSteers).toHaveLength(1);
+    expect(sessionStore.getState().sessions.get(sid)!.messages).toHaveLength(1);
+
+    // When the superseded first prompt resolves while the steer prompt is still pending,
+    // isStreaming must remain true until the steer prompt finishes.
+    client.resolveCall(0);
+    await first;
+    await flushMicrotasks();
+    expect(sessionStore.getState().sessions.get(sid)!.isStreaming).toBe(true);
+
+    client.resolveCall(1);
+    await steered;
+    await flushMicrotasks();
+    expect(sessionStore.getState().sessions.get(sid)!.isStreaming).toBe(false);
+    expect(sessionStore.getState().sessions.get(sid)!.pendingSteers).toHaveLength(0);
+    expect(sessionStore.getState().sessions.get(sid)!.messages).toHaveLength(2);
+  });
+
+  it('interruptPendingSteers cancels active turn and immediately re-sends cancelled steer once idle', async () => {
+    const resolvers: Array<(value: PromptResponse) => void> = [];
+    const client = {
+      prompt: vi.fn(
+        () =>
+          new Promise<PromptResponse>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      ),
+      cancel: vi.fn(async () => {
+        resolvers[0]?.({ stopReason: 'cancelled', _meta: null } as PromptResponse);
+        resolvers[1]?.({ stopReason: 'cancelled', _meta: null } as PromptResponse);
+      }),
+    };
+
+    const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const steerBlock: ContentBlock = { type: 'text', text: 'interrupt steer', _meta: null, annotations: null };
+    const steered = steerPrompt(client as unknown as QueueClient, sid, [steerBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.pendingSteers).toHaveLength(1);
+
+    const interrupted = interruptPendingSteers(client as unknown as QueueClient, sid);
+    await first;
+    await steered;
+    await flushMicrotasks();
+
+    expect(client.cancel).toHaveBeenCalledWith(sid);
+    expect(client.prompt).toHaveBeenCalledTimes(3);
+    expect(client.prompt).toHaveBeenNthCalledWith(3, sid, [steerBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.pendingSteers).toHaveLength(0);
+
+    resolvers[2]?.({ stopReason: 'end_turn', _meta: null } as PromptResponse);
+    await interrupted;
+  });
+
+  it('interruptPendingSteers does NOT double-send when the in-flight steer settles non-cancelled or keeps running', async () => {
+    vi.useFakeTimers();
+    try {
+      const resolvers: Array<(value: PromptResponse) => void> = [];
+      const client = {
+        prompt: vi.fn(
+          () =>
+            new Promise<PromptResponse>((resolve) => {
+              resolvers.push(resolve);
+            }),
+        ),
+        cancel: vi.fn(async () => {
+          // Only prompt #1 is cancelled; steer prompt #2 was already promoted and keeps running
+          resolvers[0]?.({ stopReason: 'cancelled', _meta: null } as PromptResponse);
+        }),
+      };
+
+      const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+      const steerBlock: ContentBlock = { type: 'text', text: 'already promoted', _meta: null, annotations: null };
+      const steered = steerPrompt(client as unknown as QueueClient, sid, [steerBlock]);
+
+      const interrupted = interruptPendingSteers(client as unknown as QueueClient, sid);
+      await first;
+      await vi.advanceTimersByTimeAsync(1600);
+      await interrupted;
+
+      // Must NOT send a 3rd duplicate prompt when steer #2 never settled as cancelled
+      expect(client.prompt).toHaveBeenCalledTimes(2);
+
+      resolvers[1]?.({ stopReason: 'end_turn', _meta: null } as PromptResponse);
+      await steered;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends queued messages even when current input is empty', async () => {
+    const client = makeConcurrentClient();
+    const first = queuePrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const q1: ContentBlock = { type: 'text', text: 'only queued', _meta: null, annotations: null };
+    await queuePrompt(client as unknown as QueueClient, sid, [q1]);
+
+    const steered = steerPrompt(client as unknown as QueueClient, sid, []);
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(client.prompt).toHaveBeenNthCalledWith(2, sid, [
+      { type: 'text', text: 'only queued', _meta: null, annotations: null },
+    ]);
+    expect(sessionStore.getState().sessions.get(sid)!.queuedMessages).toHaveLength(0);
+
+    client.resolveCall(0);
+    client.resolveCall(1);
+    await Promise.all([first, steered]);
+  });
+
+  it('is a no-op when both queue and current input are empty', async () => {
+    const client = makeConcurrentClient();
+    sessionStore.getState().ensureSession(sid);
+    const res = await steerPrompt(client as unknown as QueueClient, sid, []);
+    expect(res).toBeUndefined();
+    expect(client.prompt).not.toHaveBeenCalled();
+  });
+
+  it('keeps isStreaming true when bridge reports acpActivePromptRemaining', async () => {
+    const client = {
+      prompt: vi.fn(async () => ({
+        stopReason: 'end_turn',
+        _meta: { acpActivePromptRemaining: true },
+      }) as unknown as PromptResponse),
+      cancel: vi.fn(),
+    };
+    sessionStore.getState().ensureSession(sid);
+    await steerPrompt(client as unknown as QueueClient, sid, [textBlock]);
+    expect(sessionStore.getState().sessions.get(sid)!.isStreaming).toBe(true);
+  });
+
+  it('sendPrompt advances session updatedAt in acpStore immediately', async () => {
+    acpStore.getState().addWorkspace('/w-act');
+    acpStore.getState().addSession({
+      id: 's-act',
+      cwd: '/w-act',
+      agentId: 'a1',
+      loaded: true,
+      updatedAt: '2020-01-01T00:00:00.000Z',
+    });
+    const client = {
+      prompt: vi.fn(async () => ({ stopReason: 'end_turn' }) as unknown as PromptResponse),
+      cancel: vi.fn(),
+    };
+    await sendPrompt(client as unknown as QueueClient, 's-act', [textBlock]);
+    const updatedAt = acpStore.getState().workspaces.get('/w-act')?.sessions.get('s-act')?.updatedAt;
+    expect(updatedAt).toBeDefined();
+    expect(Date.parse(updatedAt!)).toBeGreaterThan(Date.parse('2020-01-01T00:00:00.000Z'));
   });
 });

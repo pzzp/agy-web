@@ -1,12 +1,15 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { fileViewerStore } from './fileViewerStore';
+import { DEFAULT_FILE_VIEWER_SESSION_KEY, fileViewerStore } from './fileViewerStore';
 import type { FileContentReader, FileOpenDelegate } from './fileViewerStore';
 
 function resetStore(): void {
   fileViewerStore.setState({
+    activeSessionId: DEFAULT_FILE_VIEWER_SESSION_KEY,
+    sessions: {},
     openFiles: [],
     activeFilePath: null,
     revealLine: null,
+    dirtyContents: {},
     fileContentReader: null,
     fileOpenDelegate: null,
   });
@@ -137,5 +140,103 @@ describe('fileViewerStore — injected readers / delegates', () => {
     fileViewerStore.getState().setFileContentReader(reader);
     fileViewerStore.getState().setFileOpenDelegate(delegate);
     expect(fileViewerStore.getState()).toBe(before);
+  });
+});
+
+describe('fileViewerStore — dirtyContents', () => {
+  it('setDirtyContent and clearDirtyContent track unsaved edits and are idempotent', () => {
+    fileViewerStore.getState().setDirtyContent('/a.ts', 'unsaved edit');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({ '/a.ts': 'unsaved edit' });
+
+    const beforeSame = fileViewerStore.getState();
+    fileViewerStore.getState().setDirtyContent('/a.ts', 'unsaved edit');
+    expect(fileViewerStore.getState()).toBe(beforeSame);
+
+    fileViewerStore.getState().clearDirtyContent('/a.ts');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({});
+
+    const beforeClearAgain = fileViewerStore.getState();
+    fileViewerStore.getState().clearDirtyContent('/a.ts');
+    expect(fileViewerStore.getState()).toBe(beforeClearAgain);
+  });
+
+  it('closeTab removes dirty content for the closed path while preserving other dirty tabs', () => {
+    fileViewerStore.getState().addTab('/a.ts', 'typescript');
+    fileViewerStore.getState().addTab('/b.ts', 'typescript');
+    fileViewerStore.getState().setDirtyContent('/a.ts', 'dirty A');
+    fileViewerStore.getState().setDirtyContent('/b.ts', 'dirty B');
+
+    fileViewerStore.getState().closeTab('/a.ts');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({ '/b.ts': 'dirty B' });
+  });
+
+  it('setFileContent clears dirtyContents entry when fresh content matches dirty buffer', () => {
+    fileViewerStore.getState().addTab('/a.ts', 'typescript');
+    fileViewerStore.getState().setDirtyContent('/a.ts', 'saved content');
+    // Different content keeps dirty entry intact
+    fileViewerStore.getState().setFileContent('/a.ts', 'older disk content');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({ '/a.ts': 'saved content' });
+    // Matching content clears dirty entry
+    fileViewerStore.getState().setFileContent('/a.ts', 'saved content');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({});
+  });
+
+  it('ignores inherited Object.prototype keys in dirtyContents checks', () => {
+    const before = fileViewerStore.getState();
+    fileViewerStore.getState().clearDirtyContent('toString');
+    expect(fileViewerStore.getState()).toBe(before);
+
+    fileViewerStore.getState().addTab('toString', 'plaintext');
+    fileViewerStore.getState().closeTab('toString');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({});
+  });
+});
+
+describe('fileViewerStore — per-session scoping', () => {
+  it('isolates openFiles, activeFilePath, and dirtyContents across session switches', () => {
+    fileViewerStore.getState().setSessionContext('sess-a');
+    fileViewerStore.getState().addTab('/a/one.ts', 'typescript');
+    fileViewerStore.getState().setFileContent('/a/one.ts', 'const a = 1;');
+    fileViewerStore.getState().setActiveFilePath('/a/one.ts');
+    fileViewerStore.getState().setDirtyContent('/a/one.ts', 'const a = 2;');
+
+    // Switching to sess-b yields a clean slate while preserving sess-a dirty detection
+    fileViewerStore.getState().setSessionContext('sess-b');
+    expect(fileViewerStore.getState().openFiles).toEqual([]);
+    expect(fileViewerStore.getState().activeFilePath).toBeNull();
+    expect(fileViewerStore.getState().dirtyContents).toEqual({});
+    expect(fileViewerStore.getState().hasAnyDirtyContents()).toBe(true);
+
+    fileViewerStore.getState().addTab('/b/two.ts', 'typescript');
+    fileViewerStore.getState().setActiveFilePath('/b/two.ts');
+
+    // Switching back to sess-a restores its exact tabs and unsaved edits
+    fileViewerStore.getState().setSessionContext('sess-a');
+    expect(fileViewerStore.getState().openFiles.map((f) => f.path)).toEqual(['/a/one.ts']);
+    expect(fileViewerStore.getState().activeFilePath).toBe('/a/one.ts');
+    expect(fileViewerStore.getState().dirtyContents).toEqual({ '/a/one.ts': 'const a = 2;' });
+  });
+
+  it('delivers targeted async content to inactive and migrated sessions without polluting active session', () => {
+    fileViewerStore.getState().setSessionContext('draft:1');
+    fileViewerStore.getState().addTab('/d/file.ts', 'typescript');
+    fileViewerStore.getState().setActiveFilePath('/d/file.ts');
+
+    // Migrate draft -> real while fetch is in flight, then switch away
+    fileViewerStore.getState().migrateSession('draft:1', 'sess-real');
+    fileViewerStore.getState().setSessionContext('sess-other');
+
+    // In-flight read originally started for 'draft:1' resolves now
+    fileViewerStore.getState().setFileContent('/d/file.ts', 'loaded body', 'draft:1');
+    expect(fileViewerStore.getState().openFiles).toEqual([]);
+
+    fileViewerStore.getState().setSessionContext('sess-real');
+    expect(fileViewerStore.getState().openFiles[0]?.content).toBe('loaded body');
+    expect(fileViewerStore.getState().openFiles[0]?.loading).toBe(false);
+
+    // Removing the session clears its state cleanly
+    fileViewerStore.getState().removeSession('sess-real');
+    expect(fileViewerStore.getState().openFiles).toEqual([]);
+    expect(fileViewerStore.getState().activeFilePath).toBeNull();
   });
 });

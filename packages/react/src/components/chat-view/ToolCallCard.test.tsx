@@ -38,4 +38,26 @@ describe('ToolCallCard file locations', () => {
     fireEvent.click(screen.getByRole('button', { name: /main\.ts/ }));
     expect(onNavigate).toHaveBeenCalledWith('/workspace/src/main.ts', 12);
   });
+
+  it('renders rawInput/rawOutput fallback and strips ANSI escapes when content is empty', () => {
+    const execTool: ToolCallState = {
+      toolCallId: 'exec-1',
+      title: 'Run tests',
+      name: 'run_command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { CommandLine: 'pnpm test' },
+      rawOutput: '\x1b[32mPASS\x1b[0m all tests',
+    };
+    render(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={execTool}
+        expanded
+        onExpandedChange={() => {}}
+      />,
+    );
+    expect(screen.getByText('$ pnpm test')).toBeDefined();
+    expect(screen.getByText('PASS all tests')).toBeDefined();
+  });
 });

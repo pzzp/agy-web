@@ -17,8 +17,35 @@ export function findWorkspaceBySession(
   return null;
 }
 
+function normalizeCwd(cwd: string): string {
+  if (!cwd) return cwd;
+  const trimmed = cwd.replace(/[/\\]+$/, '');
+  if (!trimmed) return cwd.startsWith('\\') ? '\\' : '/';
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}${cwd[2] || '/'}`;
+  return trimmed;
+}
+
+function findWorkspaceKey(workspaces: Map<string, WorkspaceState>, cwd: string): string | null {
+  if (workspaces.has(cwd)) return cwd;
+  const target = normalizeCwd(cwd);
+  for (const key of workspaces.keys()) {
+    if (normalizeCwd(key) === target) return key;
+  }
+  return null;
+}
+
 function createWorkspace(cwd: string): WorkspaceState {
   return { cwd, sessions: new Map(), sessionListCursors: new Map() };
+}
+
+function pickNewerIso(existing?: string, incoming?: string): string | undefined {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  const existingMs = Date.parse(existing);
+  const incomingMs = Date.parse(incoming);
+  if (Number.isNaN(existingMs)) return incoming;
+  if (Number.isNaN(incomingMs)) return existing;
+  return incomingMs >= existingMs ? incoming : existing;
 }
 
 interface AcpStoreState {
@@ -29,13 +56,20 @@ interface AcpStoreState {
 
   addWorkspace: (cwd: string) => void;
   removeWorkspace: (cwd: string) => void;
+  reorderWorkspaces: (orderedCwds: string[]) => void;
 
   addAgent: (agent: AgentConnection) => void;
   removeAgent: (id: string) => void;
   updateAgent: (id: string, update: Partial<AgentConnection>) => void;
 
-  setSessions: (sessions: SessionInfo[], agentId: string, cwd: string) => void;
+  setSessions: (
+    sessions: SessionInfo[],
+    agentId: string,
+    cwd: string,
+    preserveSessionIds?: ReadonlySet<SessionId>,
+  ) => void;
   appendSessions: (sessions: SessionInfo[], agentId: string, cwd: string, nextCursor: string | null) => void;
+  markSessionsUnloaded: (keepLoadedIds?: ReadonlySet<SessionId>, agentId?: string) => void;
   addSession: (session: SessionMeta) => void;
   removeSession: (id: SessionId) => void;
   updateSession: (id: SessionId, update: Partial<SessionMeta>) => void;
@@ -61,7 +95,15 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
       return { workspaces: next };
     }),
 
-  removeWorkspace: (cwd) =>
+  removeWorkspace: (cwd) => {
+    const removedSessionIds: SessionId[] = [];
+    const wsBefore = acpStore.getState().workspaces.get(cwd);
+    if (wsBefore) {
+      for (const sid of wsBefore.sessions.keys()) {
+        removedSessionIds.push(sid);
+      }
+    }
+
     set((state) => {
       const ws = state.workspaces.get(cwd);
       if (!ws) return state;
@@ -77,6 +119,35 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
 
       if (activeSessionId !== state.activeSessionId) {
         return { workspaces: next, activeSessionId: null };
+      }
+      return { workspaces: next };
+    });
+
+    for (const sid of removedSessionIds) {
+      sessionStore.getState().removeSession(sid);
+    }
+  },
+
+  reorderWorkspaces: (orderedCwds) =>
+    set((state) => {
+      if (state.workspaces.size <= 1 || orderedCwds.length === 0) return state;
+      const currentKeys = Array.from(state.workspaces.keys());
+      const next = new Map<string, WorkspaceState>();
+      for (const raw of orderedCwds) {
+        const key = findWorkspaceKey(state.workspaces, raw);
+        if (key && !next.has(key)) {
+          next.set(key, state.workspaces.get(key)!);
+        }
+      }
+      for (const [key, ws] of state.workspaces) {
+        if (!next.has(key)) next.set(key, ws);
+      }
+      const nextKeys = Array.from(next.keys());
+      if (
+        nextKeys.length === currentKeys.length &&
+        nextKeys.every((k, i) => k === currentKeys[i])
+      ) {
+        return state;
       }
       return { workspaces: next };
     }),
@@ -162,7 +233,10 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
 
   // --- Session management ---
 
-  setSessions: (sessions, agentId, cwd) => {
+  setSessions: (sessions, agentId, cwd, preserveSessionIds) => {
+    const targetCwd = normalizeCwd(cwd);
+    const matchingSessions = sessions.filter((s) => !s.cwd || normalizeCwd(s.cwd) === targetCwd);
+
     // Snapshot the sessions being DROPPED by this replace (i.e. owned by this
     // agent but absent from the new list) BEFORE mutating, so their message
     // cache in `sessionStore` can be dropped AFTER the `set` (the reducer must
@@ -170,11 +244,20 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
     // replace (same id reappears in `sessions`) keep their cache — only truly
     // removed ids are pruned. Mirrors the per-session cleanup in `removeAgent`.
     const droppedSessionIds: SessionId[] = [];
-    const wsBefore = acpStore.getState().workspaces.get(cwd);
+    const currentState = acpStore.getState();
+    const activeSid = currentState.activeSessionId;
+    const wsKey = findWorkspaceKey(currentState.workspaces, cwd);
+    const wsBefore = wsKey ? currentState.workspaces.get(wsKey) : undefined;
     if (wsBefore) {
-      const survivorIds = new Set(sessions.map((s) => s.sessionId));
+      const survivorIds = new Set(matchingSessions.map((s) => s.sessionId));
       for (const [sid, meta] of wsBefore.sessions) {
-        if (meta.agentId === agentId && !survivorIds.has(sid)) {
+        // Keep activeSessionId, local draft sessions, and explicitly preserved
+        // sessions (e.g. visible split panes) intact across page-1 reconnect
+        // refreshes so sessions originally loaded from page 2+ or local drafts
+        // are not orphaned.
+        const isPreserved =
+          sid === activeSid || sid.startsWith('draft:') || Boolean(preserveSessionIds?.has(sid));
+        if (meta.agentId === agentId && !survivorIds.has(sid) && !isPreserved) {
           droppedSessionIds.push(sid);
         }
       }
@@ -182,28 +265,44 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
 
     set((state) => {
       const next = new Map(state.workspaces);
-      const ws = next.get(cwd);
-      if (!ws) return state;
+      const resolvedKey = findWorkspaceKey(next, cwd);
+      const ws = resolvedKey ? next.get(resolvedKey) : undefined;
+      if (!ws || !resolvedKey) return state;
       const nextSessions = new Map(ws.sessions);
+      const prevLoaded = new Map<SessionId, boolean>();
+      const prevUpdatedAt = new Map<SessionId, string | undefined>();
+      const preservedMetas: SessionMeta[] = [];
       for (const [sid, meta] of ws.sessions) {
-        if (meta.agentId === agentId) nextSessions.delete(sid);
+        if (meta.agentId === agentId) {
+          prevLoaded.set(sid, meta.loaded);
+          prevUpdatedAt.set(sid, meta.updatedAt);
+          if (sid === state.activeSessionId || sid.startsWith('draft:') || preserveSessionIds?.has(sid)) {
+            preservedMetas.push(meta);
+          }
+          nextSessions.delete(sid);
+        }
       }
-      for (const s of sessions) {
+      for (const s of matchingSessions) {
         nextSessions.set(s.sessionId, {
           id: s.sessionId,
           title: s.title ?? undefined,
           cwd: s.cwd,
-          updatedAt: s.updatedAt ?? undefined,
+          updatedAt: pickNewerIso(prevUpdatedAt.get(s.sessionId), s.updatedAt ?? undefined),
           additionalDirectories: s.additionalDirectories,
           archived: s.archived,
           _meta: s._meta,
           agentId,
-          loaded: false,
+          loaded: prevLoaded.get(s.sessionId) ?? false,
         });
+      }
+      for (const preserved of preservedMetas) {
+        if (!nextSessions.has(preserved.id)) {
+          nextSessions.set(preserved.id, preserved);
+        }
       }
       const cursors = new Map(ws.sessionListCursors);
       cursors.delete(agentId);
-      next.set(cwd, { ...ws, sessions: nextSessions, sessionListCursors: cursors });
+      next.set(resolvedKey, { ...ws, sessions: nextSessions, sessionListCursors: cursors });
       return { workspaces: next };
     });
 
@@ -216,20 +315,24 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
   appendSessions: (sessions, agentId, cwd, nextCursor) =>
     set((state) => {
       const next = new Map(state.workspaces);
-      const ws = next.get(cwd);
-      if (!ws) return state;
+      const resolvedKey = findWorkspaceKey(next, cwd);
+      const ws = resolvedKey ? next.get(resolvedKey) : undefined;
+      if (!ws || !resolvedKey) return state;
+      const targetCwd = normalizeCwd(cwd);
+      const matchingSessions = sessions.filter((s) => !s.cwd || normalizeCwd(s.cwd) === targetCwd);
       const nextSessions = new Map(ws.sessions);
-      for (const s of sessions) {
+      for (const s of matchingSessions) {
+        const existing = ws.sessions.get(s.sessionId);
         nextSessions.set(s.sessionId, {
           id: s.sessionId,
           title: s.title ?? undefined,
           cwd: s.cwd,
-          updatedAt: s.updatedAt ?? undefined,
+          updatedAt: pickNewerIso(existing?.updatedAt, s.updatedAt ?? undefined),
           additionalDirectories: s.additionalDirectories,
           archived: s.archived,
           _meta: s._meta,
           agentId,
-          loaded: false,
+          loaded: existing?.loaded ?? false,
         });
       }
       const cursors = new Map(ws.sessionListCursors);
@@ -238,18 +341,42 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
       } else {
         cursors.delete(agentId);
       }
-      next.set(cwd, { ...ws, sessions: nextSessions, sessionListCursors: cursors });
+      next.set(resolvedKey, { ...ws, sessions: nextSessions, sessionListCursors: cursors });
       return { workspaces: next };
+    }),
+
+  markSessionsUnloaded: (keepLoadedIds, agentId) =>
+    set((state) => {
+      let anyChanged = false;
+      const nextWorkspaces = new Map(state.workspaces);
+      for (const [cwd, ws] of state.workspaces) {
+        let wsChanged = false;
+        const nextSessions = new Map(ws.sessions);
+        for (const [sid, meta] of ws.sessions) {
+          if (agentId !== undefined && meta.agentId !== agentId) continue;
+          if (sid.startsWith('draft:') || keepLoadedIds?.has(sid)) continue;
+          if (meta.loaded) {
+            nextSessions.set(sid, { ...meta, loaded: false });
+            wsChanged = true;
+            anyChanged = true;
+          }
+        }
+        if (wsChanged) {
+          nextWorkspaces.set(cwd, { ...ws, sessions: nextSessions });
+        }
+      }
+      return anyChanged ? { workspaces: nextWorkspaces } : state;
     }),
 
   addSession: (session) =>
     set((state) => {
       const next = new Map(state.workspaces);
-      const ws = next.get(session.cwd);
-      if (!ws) return state;
+      const resolvedKey = findWorkspaceKey(next, session.cwd);
+      const ws = resolvedKey ? next.get(resolvedKey) : undefined;
+      if (!ws || !resolvedKey) return state;
       const nextSessions = new Map(ws.sessions);
       nextSessions.set(session.id, session);
-      next.set(session.cwd, { ...ws, sessions: nextSessions });
+      next.set(resolvedKey, { ...ws, sessions: nextSessions });
       return { workspaces: next };
     }),
 

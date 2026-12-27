@@ -1,17 +1,25 @@
 import React, { useState, useCallback, useEffect } from 'react';
-import { CopyOutlined, CheckOutlined, EditOutlined } from '@ant-design/icons';
+import { CopyOutlined, CheckOutlined, EditOutlined, ForkOutlined, RollbackOutlined } from '@ant-design/icons';
 import { useI18n } from '../../i18n';
 import { usePlatform } from '../../context/PlatformContext';
 import styles from './user-message.module.scss';
 
 export interface UserMessageActionsProps {
   textContent: string;
-  onEdit: (text: string) => void;
+  onEdit?: (text: string) => void;
+  onForkHere?: () => void;
+  onUnwindHere?: (text: string) => void;
 }
 
-export function UserMessageActions({ textContent, onEdit }: UserMessageActionsProps) {
+export function UserMessageActions({
+  textContent,
+  onEdit,
+  onForkHere,
+  onUnwindHere,
+}: UserMessageActionsProps) {
   const [copied, setCopied] = useState(false);
-  const { t } = useI18n();
+  const { t, i18n } = useI18n();
+  const isZh = i18n.language?.startsWith('zh');
   const { clipboard } = usePlatform();
 
   useEffect(() => {
@@ -33,7 +41,7 @@ export function UserMessageActions({ textContent, onEdit }: UserMessageActionsPr
   }, [textContent, clipboard]);
 
   const handleEdit = useCallback(() => {
-    onEdit(textContent);
+    onEdit?.(textContent);
   }, [textContent, onEdit]);
 
   return (
@@ -46,14 +54,35 @@ export function UserMessageActions({ textContent, onEdit }: UserMessageActionsPr
       >
         {copied ? <CheckOutlined /> : <CopyOutlined />}
       </button>
-      <button
-        className={styles.acpUserMessageActionBtn}
-        onClick={handleEdit}
-        aria-label={t('userMessage.edit')}
-        title={t('userMessage.edit')}
-      >
-        <EditOutlined />
-      </button>
+      {onForkHere && (
+        <button
+          className={styles.acpUserMessageActionBtn}
+          onClick={onForkHere}
+          aria-label={isZh ? '从此消息之前分叉新会话' : 'Fork before this message'}
+          title={isZh ? '从此消息之前分叉新会话' : 'Fork before this message'}
+        >
+          <ForkOutlined />
+        </button>
+      )}
+      {onUnwindHere ? (
+        <button
+          className={styles.acpUserMessageActionBtn}
+          onClick={() => onUnwindHere(textContent)}
+          aria-label={isZh ? '回退到此轮并重新编辑' : 'Unwind to this turn and edit'}
+          title={isZh ? '回退到此轮并重新编辑' : 'Unwind to this turn and edit'}
+        >
+          <RollbackOutlined />
+        </button>
+      ) : onEdit ? (
+        <button
+          className={styles.acpUserMessageActionBtn}
+          onClick={handleEdit}
+          aria-label={t('userMessage.edit')}
+          title={t('userMessage.edit')}
+        >
+          <EditOutlined />
+        </button>
+      ) : null}
     </div>
   );
 }

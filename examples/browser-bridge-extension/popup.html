@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AGY Web Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div>
+      <div class="title">AGY Web Browser Bridge</div>
+      <div id="statusText" class="status-text">检查中...</div>
+    </div>
+    <span id="statusBadge" class="badge badge-neutral">...</span>
+  </header>
+
+  <div id="errorBox" class="error-box hidden"></div>
+
+  <section class="card">
+    <label class="toggle-row">
+      <span>启用本地桥接</span>
+      <input id="enabledInput" type="checkbox" />
+    </label>
+    <label class="toggle-row sub">
+      <span>允许非只读请求（POST/PUT/DELETE）</span>
+      <input id="allowWriteInput" type="checkbox" />
+    </label>
+  </section>
+
+  <section class="card">
+    <label class="field-label" for="gatewayInput">AGY Web 地址</label>
+    <input id="gatewayInput" class="input" type="text" placeholder="http://127.0.0.1:31004" />
+
+    <label class="field-label" for="hostsInput">允许访问的域名（每行一个，支持 *.example.com）</label>
+    <textarea id="hostsInput" class="textarea" rows="3" placeholder="docs.example.com"></textarea>
+
+    <div class="btn-row">
+      <button id="saveBtn" class="btn btn-primary" type="button">保存并重连</button>
+      <button id="openGatewayBtn" class="btn btn-secondary" type="button">打开 AGY Web</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="audit-header">
+      <span class="field-label inline">最近请求记录</span>
+      <button id="clearAuditBtn" class="link-btn" type="button">清空</button>
+    </div>
+    <div id="auditList" class="audit-list"></div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

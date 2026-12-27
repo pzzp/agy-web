@@ -144,7 +144,7 @@ export function Select({
     }
   }, [open]);
 
-  // ── Close on outside click ────────────────────────────────────────────
+  // ── Close on outside click or workbench view switch ───────────────────
   useEffect(() => {
     if (!open) return;
     const handler = (e: MouseEvent) => {
@@ -152,8 +152,13 @@ export function Select({
       if (listRef.current?.contains(e.target as Node)) return;
       setOpen(false);
     };
+    const handleViewChange = () => setOpen(false);
     document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    window.addEventListener('acp:view-change', handleViewChange);
+    return () => {
+      document.removeEventListener('mousedown', handler);
+      window.removeEventListener('acp:view-change', handleViewChange);
+    };
   }, [open]);
 
   // ── Scroll focused option into view ───────────────────────────────────

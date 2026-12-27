@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useStore } from 'zustand/react';
 import { useShallow } from 'zustand/react/shallow';
 import { ThunderboltOutlined, SearchOutlined } from '@ant-design/icons';
-import type { Skill as CoreSkill } from '@acp-components/core';
+import { sessionStore, type Skill as CoreSkill } from '@acp-components/core';
 import { useAcpContext } from '../../context/AcpContext';
+import { usePlatform } from '../../context/PlatformContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
 import { useSkills } from '../../hooks/useSkills';
 import { useI18n } from '../../i18n';
@@ -267,7 +269,9 @@ export function SkillView({
 }: SkillViewProps) {
   const { t } = useI18n();
   const { getClient } = useAcpContext();
+  const platform = usePlatform();
   const agents = useAcpStore((s) => s.agents);
+  const sessions = useStore(sessionStore, (s) => s.sessions);
   // All currently-open workspace cwds — forwarded to the agent's
   // `_acp/skills/list` so it can scope the skills it reports to the open roots.
   // `useShallow` returns a stable array reference across renders as long as the
@@ -309,6 +313,20 @@ export function SkillView({
   // `listSkills()` per agent; results are written to `skillStore` via
   // `setAgentSkills`. `Promise.allSettled` so one agent's failure does not
   // block the others.
+  const commandFallbackKey = useMemo(() => {
+    const names = new Set<string>();
+    for (const ws of workspaces) {
+      for (const meta of ws.sessions.values()) {
+        const sess = sessions.get(meta.id);
+        if (!sess) continue;
+        for (const cmd of sess.availableCommands ?? []) {
+          names.add(`${meta.agentId}:${cmd.name}`);
+        }
+      }
+    }
+    return Array.from(names).sort().join('|');
+  }, [workspaces, sessions]);
+
   useEffect(() => {
     if (connectedAgents.length === 0) return;
 
@@ -321,23 +339,63 @@ export function SkillView({
       return { ...prev, ...next };
     });
 
-    // Snapshot the open-workspace cwd list for this fetch. `cwds` is a derived
-    // array (new reference per store change); its content is captured by
-    // `cwdsKey`, the effect dep below — so we read `cwds` inside the effect
-    // but only re-run on `cwdsKey`.
     const openCwds = cwds;
     let cancelled = false;
     Promise.allSettled(
       connectedAgents.map(async (a) => {
         const client = getClient(a.id);
-        if (!client) throw new Error(`No client for agent ${a.id}`);
-        const skills = await client.listSkills(openCwds);
+        let skills: CoreSkill[] = [];
+        let rpcFailed = false;
+        if (client) {
+          try {
+            skills = await client.listSkills(openCwds);
+          } catch {
+            rpcFailed = true;
+          }
+        }
+        if (skills.length === 0) {
+          const fallback: CoreSkill[] = [];
+          const seenNames = new Set<string>();
+          if (platform.listSkills) {
+            try {
+              for (const item of await platform.listSkills(openCwds)) {
+                const k = `${item.cwd ?? ''}:${item.name}`;
+                if (seenNames.has(k)) continue;
+                seenNames.add(k);
+                fallback.push(item);
+              }
+            } catch {
+              // ignore host skill listing errors
+            }
+          }
+          for (const ws of workspaces) {
+            for (const meta of ws.sessions.values()) {
+              if (meta.agentId !== a.id) continue;
+              const sess = sessions.get(meta.id);
+              if (!sess) continue;
+              for (const cmd of sess.availableCommands ?? []) {
+                const k = `:${cmd.name}`;
+                if (seenNames.has(k) || fallback.some((s) => s.name === cmd.name)) continue;
+                seenNames.add(k);
+                fallback.push({
+                  id: `cmd:${cmd.name}`,
+                  name: cmd.name,
+                  description: cmd.description,
+                  group: 'command',
+                });
+              }
+            }
+          }
+          if (fallback.length > 0 || !rpcFailed) {
+            skills = fallback;
+          } else {
+            throw new Error(`No skills available for ${a.id}`);
+          }
+        }
         return { agentId: a.id, skills };
       }),
     ).then((results) => {
       if (cancelled) return;
-      // Commit each successful fetch to the store, then reconcile load/error
-      // flags per agent (a rejected agent stays errored; the rest clear).
       results.forEach((r) => {
         if (r.status === 'fulfilled') {
           setAgentSkills(r.value.agentId, r.value.skills);
@@ -360,13 +418,8 @@ export function SkillView({
     return () => {
       cancelled = true;
     };
-    // Re-run when the connected-agent set or the open-workspace set changes.
-    // `getClient` is stable (useAcpProvider memoizes it); `setAgentSkills` is a
-    // useCallback. `cwds` is read inside the effect but its content is captured
-    // by `cwdsKey`, so we depend on the stable key (not the array reference,
-    // which changes every store read).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectedKey, cwdsKey]);
+  }, [connectedKey, cwdsKey, commandFallbackKey]);
 
   const handleSearch = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value),

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 export interface UseResizableOptions {
   /** Initial width in pixels */
   initialWidth: number;
+  /** Default width restored on double-click / reset() (defaults to the mount-time initialWidth) */
+  defaultWidth?: number;
   /** Minimum width in pixels */
   minWidth?: number;
   /** Maximum width in pixels */
@@ -38,6 +40,7 @@ function clamp(value: number, min: number, max: number): number {
 
 export function useResizable({
   initialWidth,
+  defaultWidth,
   minWidth = 120,
   maxWidth = 800,
   direction,
@@ -46,6 +49,7 @@ export function useResizable({
   const [width, setWidthState] = useState(initialWidth);
   const [isResizing, setIsResizing] = useState(false);
 
+  const initialDefaultWidthRef = useRef(initialWidth);
   const widthRef = useRef(width);
   const startXRef = useRef(0);
   const startWidthRef = useRef(0);
@@ -100,9 +104,10 @@ export function useResizable({
     [direction, commitWidth],
   );
 
+  const resetWidth = defaultWidth ?? initialDefaultWidthRef.current;
   const onDoubleClick = useCallback(() => {
-    commitWidth(initialWidth);
-  }, [initialWidth, commitWidth]);
+    commitWidth(resetWidth);
+  }, [resetWidth, commitWidth]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

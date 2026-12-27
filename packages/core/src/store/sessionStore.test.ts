@@ -168,10 +168,66 @@ describe('sessionStore — lifecycle', () => {
     sessionStore.getState().ensureSession(SID);
     sessionStore.getState().addMessage(SID, { id: 'm1', role: 'user', parts: [], timestamp: 0 });
     sessionStore.getState().setIsStreaming(SID, true);
+    sessionStore.getState().enqueueMessage(SID, { id: 'q1', content: [textBlock('queued')], queuedAt: 1 });
     sessionStore.getState().resetSession(SID);
     const data = getState();
     expect(data.messages).toEqual([]);
     expect(data.isStreaming).toBe(false);
+    expect(data.queuedMessages).toEqual([]);
+  });
+
+  it('resetSessionForReload clears messages/streaming/toolCalls/permissions while preserving queuedMessages', () => {
+    const store = sessionStore.getState();
+    store.ensureSession(SID);
+    store.addMessage(SID, { id: 'm1', role: 'user', parts: [ { type: 'content', content: [textBlock('hi')] } ], timestamp: 1 });
+    store.setIsStreaming(SID, true);
+    store.upsertToolCall(SID, {
+      toolCallId: 'tc-1',
+      title: 'Read',
+      status: 'in_progress',
+      content: [],
+      locations: [],
+      kind: 'read',
+      rawInput: null,
+      rawOutput: null,
+    });
+    store.setPlan(SID, [{ content: 'step 1', priority: 'high', status: 'pending' }]);
+    store.updateTerminal(SID, { terminalId: 'term-1', outputBase64: 'SGU=' });
+    store.addSubmission(SID, { id: 'sub-1', content: [], state: { status: 'pending' } });
+    const rejects: string[] = [];
+    store.addPermissionRequest(SID, {
+      id: 'p1',
+      sessionId: SID,
+      toolCall: { toolCallId: 'tc-1', title: 'Read' },
+      options: [],
+      resolve: () => {},
+      reject: () => { rejects.push('p1'); },
+    });
+    const queued = { id: 'q1', content: [textBlock('follow-up')], queuedAt: 123 };
+    store.enqueueMessage(SID, queued);
+
+    store.resetSessionForReload(SID);
+
+    const data = getState();
+    // resetSessionForReload must clear pendingPermissions locally WITHOUT invoking
+    // reject() so reloading never sends `{ outcome: 'cancelled' }` over the wire.
+    expect(rejects).toEqual([]);
+    expect(data.messages).toEqual([]);
+    expect(data.isStreaming).toBe(false);
+    expect(data.isLoadingHistory).toBe(false);
+    expect(data.foregroundState).toBe('idle');
+    expect(data.foregroundError).toBeNull();
+    expect(data.pendingToolCalls.size).toBe(0);
+    expect(data.pendingPermissions).toEqual([]);
+    expect(data.plan).toEqual([]);
+    expect(data.terminals.size).toBe(0);
+    expect(data.submissions.size).toBe(0);
+    expect(data.queuedMessages).toEqual([queued]);
+
+    // Optional atomic isLoadingHistory flag
+    store.resetSessionForReload(SID, { isLoadingHistory: true });
+    expect(getState().isLoadingHistory).toBe(true);
+    expect(getState().queuedMessages).toEqual([queued]);
   });
 
   it('all mutators are no-ops when the session does not exist', () => {
@@ -182,6 +238,13 @@ describe('sessionStore — lifecycle', () => {
     sessionStore.getState().upsertToolCall(SID, { toolCallId: 't1', title: 'T' });
     sessionStore.getState().setPlan(SID, []);
     expect(sessionStore.getState()).toBe(before);
+  });
+
+  it('setIsLoadingHistory(id, false) does not recreate a ghost entry for a removed session', () => {
+    const before = sessionStore.getState();
+    sessionStore.getState().setIsLoadingHistory('removed-sess', false);
+    expect(sessionStore.getState()).toBe(before);
+    expect(sessionStore.getState().sessions.has('removed-sess')).toBe(false);
   });
 });
 
@@ -535,6 +598,35 @@ describe('sessionStore — permissions', () => {
     expect(good).toEqual(['p2']);
     expect(getState().pendingPermissions).toEqual([]);
   });
+
+  it('dismissPendingPermissionsLocally removes matching permissions without invoking reject or resolve', () => {
+    const calls: string[] = [];
+    const r1: PermissionRequest = {
+      id: 'p1', sessionId: SID, toolCall: { toolCallId: 'tc-1', title: 'T1' }, options: [],
+      resolve: () => { calls.push('resolve:p1'); }, reject: () => { calls.push('reject:p1'); },
+    };
+    const r2: PermissionRequest = {
+      id: 'p2', sessionId: SID, toolCall: { toolCallId: 'tc-2', title: 'T2' }, options: [],
+      resolve: () => { calls.push('resolve:p2'); }, reject: () => { calls.push('reject:p2'); },
+    };
+    sessionStore.getState().addPermissionRequest(SID, r1);
+    sessionStore.getState().addPermissionRequest(SID, r2);
+
+    // Dismiss by toolCallId — only tc-1 removed, no wire resolve/reject fired.
+    sessionStore.getState().dismissPendingPermissionsLocally(SID, 'tc-1');
+    expect(getState().pendingPermissions.map((r) => r.id)).toEqual(['p2']);
+    expect(calls).toEqual([]);
+
+    // Non-matching toolCallId is a no-op (referentially unchanged).
+    const beforeNoMatch = sessionStore.getState();
+    sessionStore.getState().dismissPendingPermissionsLocally(SID, 'tc-missing');
+    expect(sessionStore.getState()).toBe(beforeNoMatch);
+
+    // Omitting toolCallId clears all remaining permissions locally without firing reject.
+    sessionStore.getState().dismissPendingPermissionsLocally(SID);
+    expect(getState().pendingPermissions).toEqual([]);
+    expect(calls).toEqual([]);
+  });
 });
 
 describe('sessionStore — plan / usage / config / commands / stopReason', () => {
@@ -601,5 +693,20 @@ describe('sessionStore — addMessage / updateMessage', () => {
     sessionStore.getState().addMessage(SID, m);
     sessionStore.getState().updateMessage(SID, 'm1', { stopReason: 'end_turn' });
     expect(getState().messages[0].stopReason).toBe('end_turn');
+  });
+
+  it('setSyncCursor keeps seq monotonic within the same epoch and generation', () => {
+    sessionStore.getState().setSyncCursor(SID, { epoch: 'e1', generation: 1, seq: 15, clientId: 'tab-1' });
+    // Late sync/load settlement with an older seq must not roll back live progress
+    sessionStore.getState().setSyncCursor(SID, { epoch: 'e1', generation: 1, seq: 10, clientId: 'tab-2' });
+    expect(getState().syncCursor).toEqual({ epoch: 'e1', generation: 1, seq: 15, clientId: 'tab-2' });
+
+    // Higher seq advances normally
+    sessionStore.getState().setSyncCursor(SID, { epoch: 'e1', generation: 1, seq: 20, clientId: 'tab-2' });
+    expect(getState().syncCursor?.seq).toBe(20);
+
+    // New generation or epoch resets seq cleanly
+    sessionStore.getState().setSyncCursor(SID, { epoch: 'e1', generation: 2, seq: 3, clientId: 'tab-2' });
+    expect(getState().syncCursor).toEqual({ epoch: 'e1', generation: 2, seq: 3, clientId: 'tab-2' });
   });
 });

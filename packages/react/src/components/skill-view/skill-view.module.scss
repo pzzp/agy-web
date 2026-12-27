@@ -27,6 +27,10 @@
   justify-content: space-between;
   gap: 8px;
   padding: 14px 14px 10px;
+
+  @media (max-width: 768px) {
+    padding-left: 40px;
+  }
 }
 
 .acp-skill-view__title {

@@ -163,6 +163,12 @@ export class AcpClient {
   private closeHandlers = new Set<() => void>();
   private closeNotified = false;
   /**
+   * Retained aborted controller once `disconnect()` (or close) has run so
+   * `client.signal` returns an already-aborted `AbortSignal` instead of
+   * `undefined` after `this.connection` is cleared.
+   */
+  private disconnectController: AbortController | null = null;
+  /**
    * Host-injected stdio transport factory (`Platform.process.createStdioTransport`).
    * Resolved by the React `AcpProvider` and injected before `connect()`. `null`
    * means the host cannot spawn a process — a `{ type: 'stdio' }` config then
@@ -213,7 +219,7 @@ export class AcpClient {
   }
 
   get signal(): AbortSignal | undefined {
-    return this.connection?.signal;
+    return this.connection?.signal ?? this.disconnectController?.signal;
   }
 
   /** Native draft-v2 API, including typed requests for optional capabilities. */
@@ -239,6 +245,12 @@ export class AcpClient {
   }
 
   private notifyClosed(): void {
+    if (!this.disconnectController) {
+      this.disconnectController = new AbortController();
+    }
+    if (!this.disconnectController.signal.aborted) {
+      this.disconnectController.abort();
+    }
     if (this.closeNotified) return;
     this.closeNotified = true;
     this.setStatus('disconnected');
@@ -281,6 +293,7 @@ export class AcpClient {
     this._transportConfig = config;
     this.protocolPreference = protocol;
     this.closeNotified = false;
+    this.disconnectController = null;
     this.setStatus('connecting');
     this._agentInfo = null;
     this._capabilities = null;
@@ -319,6 +332,12 @@ export class AcpClient {
     try {
       await this.connection.connect();
     } catch (err) {
+      if (!this.disconnectController) {
+        this.disconnectController = new AbortController();
+      }
+      if (!this.disconnectController.signal.aborted) {
+        this.disconnectController.abort();
+      }
       this.connection?.close();
       this.transport?.disconnect();
       this.setStatus('error');
@@ -355,8 +374,8 @@ export class AcpClient {
     return res;
   }
 
-  async newSession(cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
-    return this.requireAdapter().newSession(cwd, mcpServers);
+  async newSession(cwd: string, mcpServers: McpServer[] = [], meta?: Record<string, unknown>): Promise<SessionCreated> {
+    return this.requireAdapter().newSession(cwd, mcpServers, meta);
   }
 
   async forkSession(sessionId: string, cwd: string, mcpServers: McpServer[] = []): Promise<SessionCreated> {
@@ -364,8 +383,8 @@ export class AcpClient {
   }
 
   /** V1 resolves on completion; v2 resolves on insertion, independently of activity. */
-  async prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResult> {
-    return this.requireAdapter().prompt(sessionId, prompt);
+  async prompt(sessionId: string, prompt: ContentBlock[], meta?: Record<string, unknown>): Promise<PromptResult> {
+    return this.requireAdapter().prompt(sessionId, prompt, meta);
   }
 
   /** Observe session activity, not the outcome of an individual submission. V2 only. */
@@ -462,12 +481,19 @@ export class AcpClient {
   }
 
   disconnect(): void {
+    if (!this.disconnectController) {
+      this.disconnectController = new AbortController();
+    }
+    if (!this.disconnectController.signal.aborted) {
+      this.disconnectController.abort();
+    }
     const connection = this.connection;
-    connection?.close();
-    this.transport?.disconnect();
-    this.transport = null;
+    const transport = this.transport;
     this.connection = null;
-    if (!connection) this.notifyClosed();
+    this.transport = null;
+    connection?.close();
+    transport?.disconnect();
+    this.notifyClosed();
   }
 
   private requireAdapter() {

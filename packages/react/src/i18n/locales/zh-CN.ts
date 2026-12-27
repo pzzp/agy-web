@@ -7,12 +7,16 @@
   'commandPalette.noMatching': '无匹配命令',
 
   // ChatComposer
-  'composer.placeholder': '输入消息...（Enter 发送，Shift+Enter 换行，/ 触发命令）',
+  'composer.placeholder': '输入消息...（Enter 发送/排队，Ctrl+Enter 立即插话发送，Shift+Enter 换行）',
+  'composer.placeholderStreaming': '输入消息...（Enter 加入队列，Ctrl+Enter 立即插话发送全部，Shift+Enter 换行）',
   'composer.ariaLabel': '消息输入',
   'composer.cancelAriaLabel': '取消生成',
   'composer.cancel': '取消',
   'composer.sendAriaLabel': '发送消息',
   'composer.send': '发送（Enter）',
+  'composer.queue': '加入队列（Enter）',
+  'composer.steer': '立即插话发送（Ctrl+Enter）',
+  'composer.steerAriaLabel': '立即插话发送',
 
   'composer.attachFile': '添加文件',
   'composer.attachFileAriaLabel': '添加文件',
@@ -33,13 +37,15 @@
   'submission.cancelled': '接受前已取消',
   'chat.scrollToBottom': '滚动到底部',
   'chat.queueAriaLabel': '排队消息',
+  'chat.editQueuedMessage': '撤回编辑',
+  'chat.editQueuedMessageAriaLabel': '撤回该排队消息到输入框编辑',
   'chat.dequeueMessage': '移出队列',
   'chat.dequeueMessageAriaLabel': '移除排队消息',
   'chat.queueImage': '[图片]',
   'chat.queueFile': '[文件]',
 
   // Workbench
-  'workbench.ariaLabel': 'ACP 工作台',
+  'workbench.ariaLabel': 'AGY Web',
   'workbench.resizeSidebar': '调整侧边栏宽度',
 
   // WorkbenchShell
@@ -183,6 +189,7 @@
   'settingsView.title': '设置',
   'settingsView.back': '返回会话',
   'settingsView.sectionAppearance': '外观',
+  'settingsView.sectionAntigravity': 'Antigravity 配置',
   'settingsView.sectionAgents': '智能体',
   'settingsView.theme': '主题',
   'settingsView.themeDark': '深色',
@@ -251,6 +258,8 @@
   'newSession.addAgent': '添加智能体',
   'newSession.pickFolder': '选择文件夹…',
   'newSession.selectModel': '模型',
+  'newSession.selectThoughtLevel': '思考强度',
+  'newSession.thoughtLabel': '思考: {label}',
   'newSession.selectMode': '模式',
 
   // SkillView

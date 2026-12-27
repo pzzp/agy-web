@@ -1,3 +1,5 @@
+import '@fontsource-variable/inter';
+import '@fontsource-variable/jetbrains-mono';
 import './styles.css';
 
 export { AcpProvider } from './components/workbench';
@@ -25,6 +27,11 @@ export type {
   SessionViewTabId,
 } from './components/session-view/SessionView';
 export { SESSION_VIEW_TAB_FILES } from './components/session-view/SessionView';
+export {
+  SESSION_VIEW_TAB_CHANGES,
+  SESSION_VIEW_TAB_ARTIFACTS,
+  SESSION_VIEW_TAB_SEARCH,
+} from './components/session-view/SessionPanel';
 export { SessionList } from './components/session-list';
 export { Sidebar } from './components/sidebar';
 export type {
@@ -41,8 +48,17 @@ export type { SettingsViewProps } from './components/settings-view/SettingsView'
 export {
   SETTINGS_SECTIONS,
   SETTINGS_SECTION_APPEARANCE,
+  SETTINGS_SECTION_ANTIGRAVITY,
+  SETTINGS_SECTION_SHORTCUTS,
   SETTINGS_SECTION_AGENTS,
 } from './components/settings-view/SettingsView';
+export { WebTerminalPanel } from './components/terminal-panel/WebTerminalPanel';
+export type { WebTerminalPanelProps } from './components/terminal-panel/WebTerminalPanel';
+export { GlobalCommandPalette } from './components/global-palette/GlobalCommandPalette';
+export type { GlobalCommandPaletteProps } from './components/global-palette/GlobalCommandPalette';
+export { DirectoryPickerModal } from './components/directory-picker/DirectoryPickerModal';
+export type { DirectoryPickerModalProps } from './components/directory-picker/DirectoryPickerModal';
+export { ToastContainer } from './components/toast/ToastContainer';
 export { Markdown } from './components/markdown';
 export type { MarkdownProps } from './components/markdown/Markdown';
 export { ChatView, MessageBubble, ChatComposer, ToolCallCard, StreamingIndicator, ThoughtView, PlanView } from './components/chat-view';
@@ -56,6 +72,8 @@ export { DiffView } from './components/diff-view';
 export type { DiffViewProps } from './components/diff-view/DiffView';
 export { PermissionPrompt } from './components/permission-prompt';
 export type { PermissionPromptProps } from './components/permission-prompt/PermissionPrompt';
+export { ElicitationPrompt } from './components/elicitation-prompt';
+export type { ElicitationPromptProps } from './components/elicitation-prompt';
 export { LoginDialog } from './components/login-dialog';
 export { ConnectionStatus, UsageBar } from './components/status-bar';
 export type { UsageBarProps } from './components/status-bar/UsageBar';
@@ -66,7 +84,7 @@ export type { SelectProps, SelectOption, SelectOptionGroup } from './components/
 export { CommandPalette } from './components/command-palette';
 export type { CommandPaletteProps } from './components/command-palette/CommandPalette';
 export { FileTree } from './components/file-tree';
-export type { FileTreeProps, FileTreeNode } from './components/file-tree/FileTree';
+export type { FileTreeProps, FileTreeNode, DroppedUploadFile } from './components/file-tree/FileTree';
 export { FileViewer } from './components/file-viewer';
 export type { FileViewerProps } from './components/file-viewer/FileViewer';
 export { SettingsMenu } from './components/settings-menu/SettingsMenu';
@@ -89,11 +107,23 @@ export { useSessionStore } from './hooks/useSessionStore';
 export { useSessionSubmissions, useSessionForegroundState, useSessionForegroundError } from './hooks/useSession';
 export { useSessions } from './hooks/useSessions';
 export { useWorkspaces } from './hooks/useWorkspaces';
-export { useSessionMessages, useSessionIsStreaming, useSessionPlan, useSessionAvailableCommands, useSessionPendingToolCalls, useSessionPendingPermissions, useSessionConfigOptions, useSessionUsage, useSessionQueuedMessages, useSessionTerminals } from './hooks/useSession';
+export { useSessionMessages, useSessionIsStreaming, useSessionIsLoadingHistory, useSessionIsSyncing, useSessionTurnIndex, useSessionLoadedFromRound, useSessionSubagents, useSessionPlan, useSessionAvailableCommands, useSessionPendingToolCalls, useSessionPendingPermissions, useSessionConfigOptions, useSessionUsage, useSessionQueuedMessages, useSessionPendingSteers, useSessionQueuePaused, useSessionTerminals } from './hooks/useSession';
 export { usePrompt } from './hooks/usePrompt';
 export { useComposerStorage } from './hooks/useComposerStorage';
 export { useToolCalls } from './hooks/useToolCalls';
 export { usePermission } from './hooks/usePermission';
+export {
+  elicitationStore,
+  enqueueElicitationForm,
+  enqueueElicitationUrl,
+  completeElicitationById,
+  useElicitation,
+} from './hooks/useElicitation';
+export type {
+  PendingElicitation,
+  PendingElicitationForm,
+  PendingElicitationUrl,
+} from './hooks/useElicitation';
 export { useConnectionStatus, useAllAgentStatuses } from './hooks/useConnectionStatus';
 export { useExtensions } from './hooks/useExtensions';
 export { useCopy } from './hooks/useCopy';
@@ -101,10 +131,38 @@ export type { UseCopyReturn } from './hooks/useCopy';
 export { useFileTree } from './hooks/useFileTree';
 export { useFileViewer } from './hooks/useFileViewer';
 export type { OpenFileEntry, UseFileViewerReturn } from './hooks/useFileViewer';
+export { toastStore, showToast, dismissToast, useToasts } from './hooks/useToast';
+export type { ToastItem, ToastKind, ToastOptions } from './hooks/useToast';
+export { workbenchUiStore } from './hooks/useWorkbenchUi';
+export { sessionUnreadStore } from './hooks/useSessionUnread';
+export type {
+  WorkbenchUiState,
+  RightPanelTabId,
+  WorkDetailsMode,
+  QueueFlushMode,
+  PersistedTerminalTab,
+} from './hooks/useWorkbenchUi';
 export { useSkills } from './hooks/useSkills';
 export type { UseSkillsReturn } from './hooks/useSkills';
 export { loadWorkspaces, saveWorkspaces } from './components/platform/PlatformWorkspacesAuto';
 export { loadAgents, saveAgents } from './utils/agentStorage';
+export {
+  hydrateSessionFromCache,
+  loadSessionSnapshot,
+  saveSessionSnapshot,
+  deleteSessionSnapshot,
+  clearSessionSnapshots,
+  getCachedRounds,
+  putCachedRounds,
+  useSessionSnapshotPersistence,
+} from './utils/sessionCache';
+export {
+  getCachedSessionRuntime,
+  setCachedSessionRuntime,
+  clearSessionRuntimeCache,
+  prefetchSessionRuntime,
+} from './hooks/useSessionActivity';
+export type { CachedSessionSnapshot, CachedRoundRecord, SaveSessionSnapshotInput } from './utils/sessionCache';
 export { useResizable } from './hooks/useResizable';
 export type { UseResizableOptions, UseResizableReturn } from './hooks/useResizable';
 export { useHotkey, useHotkeys } from './hooks/useHotkey';
@@ -126,6 +184,39 @@ export type {
   PlatformProviderProps,
   PlatformMenu,
   MenuAction,
+  PlatformHostSettings,
+  PlatformSessionInspector,
+  PlatformGit,
+  PlatformSessionPrefs,
+  SessionPrefPatch,
+  PlatformWebTerminal,
+  HostTerminalShell,
+  HostTerminalShellsResult,
+  HostStatusData,
+  HostUsageRow,
+  HostSettingsData,
+  HostAgyInstallProgress,
+  HostAgyBootstrapStatus,
+  HostAgyWebConfigData,
+  HostModelEntry,
+  HostSessionSubagent,
+  HostSessionBackgroundTask,
+  HostSessionUsage,
+  HostSessionRuntime,
+  HostSessionActivity,
+  HostSessionArtifact,
+  HostSessionSearchHit,
+  HostKillTaskResult,
+  HostGitFileStatus,
+  HostGitDiffScope,
+  HostGitChangedFile,
+  HostGitStatus,
+  HostGitDiff,
+  HostGitCommit,
+  HostSessionPrefs,
+  HostSearchFileEntry,
+  HostContentSearchMatch,
+  HostContentSearchResult,
 } from './context/PlatformContext';
 export { PlatformProvider } from './components/platform';
 export { useSettings } from './context/SettingsContext';
@@ -150,6 +241,7 @@ export type {
   MessagePart,
   AgentConfig,
   AgentConnection,
+  ReconnectAgentOptions,
   WorkspaceState,
   DirectoryReadHandler,
   FileTreeWatchCallbacks,
