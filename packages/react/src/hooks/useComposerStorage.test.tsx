@@ -131,9 +131,6 @@ describe('useComposerStorage', () => {
     act(() => {
       window.dispatchEvent(new Event('beforeunload'));
     });
-    expect(window.localStorage.getItem('acp:composer:composer-drafts')).toBe(
-      JSON.stringify({ s2: 'keep', s1: 'last-second edit' }),
-    );
     expect(backed.get('composer-drafts')).toBe(
       JSON.stringify({ s2: 'keep', s1: 'last-second edit' }),
     );

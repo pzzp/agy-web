@@ -271,7 +271,6 @@ export function SkillView({
   const { getClient } = useAcpContext();
   const platform = usePlatform();
   const agents = useAcpStore((s) => s.agents);
-  const sessions = useStore(sessionStore, (s) => s.sessions);
   // All currently-open workspace cwds — forwarded to the agent's
   // `_acp/skills/list` so it can scope the skills it reports to the open roots.
   // `useShallow` returns a stable array reference across renders as long as the
@@ -307,17 +306,13 @@ export function SkillView({
     Record<string, { loading: boolean; error: boolean }>
   >({});
 
-  // Fetch the latest skills from every connected agent on mount, whenever the
-  // connected-agent set changes, and whenever the open-workspace set changes
-  // (so skills get re-scoped when the user opens/closes a workspace). One
-  // `listSkills()` per agent; results are written to `skillStore` via
-  // `setAgentSkills`. `Promise.allSettled` so one agent's failure does not
-  // block the others.
-  const commandFallbackKey = useMemo(() => {
+  // Subscribe only to the derived command-name key instead of the whole
+  // `sessionStore.sessions` Map so streaming text chunks never re-render SkillView.
+  const commandFallbackKey = useStore(sessionStore, (s) => {
     const names = new Set<string>();
     for (const ws of workspaces) {
       for (const meta of ws.sessions.values()) {
-        const sess = sessions.get(meta.id);
+        const sess = s.sessions.get(meta.id);
         if (!sess) continue;
         for (const cmd of sess.availableCommands ?? []) {
           names.add(`${meta.agentId}:${cmd.name}`);
@@ -325,7 +320,7 @@ export function SkillView({
       }
     }
     return Array.from(names).sort().join('|');
-  }, [workspaces, sessions]);
+  });
 
   useEffect(() => {
     if (connectedAgents.length === 0) return;
@@ -368,10 +363,11 @@ export function SkillView({
               // ignore host skill listing errors
             }
           }
+          const latestSessions = sessionStore.getState().sessions;
           for (const ws of workspaces) {
             for (const meta of ws.sessions.values()) {
               if (meta.agentId !== a.id) continue;
-              const sess = sessions.get(meta.id);
+              const sess = latestSessions.get(meta.id);
               if (!sess) continue;
               for (const cmd of sess.availableCommands ?? []) {
                 const k = `:${cmd.name}`;

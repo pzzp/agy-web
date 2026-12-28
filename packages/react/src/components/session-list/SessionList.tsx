@@ -169,28 +169,14 @@ function computeSessionStatus(
   return null;
 }
 
-function getSessionStatusSnapshot(sessionId: SessionId): SessionStatusType {
-  const data = sessionStore.getState().sessions.get(sessionId);
-  const act = sessionActivityStore.getState().bySession[sessionId];
-  const hasPendingElicitation = elicitationStore
-    .getState()
-    .pending.some((item) => item.sessionId === sessionId);
-  return computeSessionStatus(data, act, hasPendingElicitation);
-}
-
 function useSessionStatus(sessionId: SessionId): {
   type: SessionStatusType;
   runningTasks: number;
   runningSubagents: number;
 } {
-  const ref = useRef<SessionStatusType>(null);
-  const storeStatus = useStore(sessionStore, (s) => {
-    const next = computeSessionStatus(s.sessions.get(sessionId), undefined, false);
-    if (next === ref.current) return ref.current;
-    ref.current = next;
-    return next;
-  });
-
+  const storeStatus = useStore(sessionStore, (s) =>
+    computeSessionStatus(s.sessions.get(sessionId), undefined, false),
+  );
   const hasPendingElicitation = elicitationStore((s) =>
     s.pending.some((item) => item.sessionId === sessionId),
   );
@@ -198,18 +184,12 @@ function useSessionStatus(sessionId: SessionId): {
   const runningTasks = activity?.runningTasks ?? 0;
   const runningSubagents = activity?.runningSubagents ?? 0;
 
-  if (storeStatus === 'needs-action' || hasPendingElicitation || activity?.pendingPermission) {
-    return { type: 'needs-action', runningTasks, runningSubagents };
-  }
-  if (
-    storeStatus === 'running' ||
-    activity?.activePrompt ||
-    runningTasks > 0 ||
-    runningSubagents > 0
-  ) {
-    return { type: 'running', runningTasks, runningSubagents };
-  }
-  return { type: null, runningTasks: 0, runningSubagents: 0 };
+  const type =
+    storeStatus === 'needs-action'
+      ? 'needs-action'
+      : computeSessionStatus(undefined, activity, hasPendingElicitation) ?? storeStatus;
+  if (!type) return { type: null, runningTasks: 0, runningSubagents: 0 };
+  return { type, runningTasks, runningSubagents };
 }
 
 function useFormatTime() {
@@ -790,7 +770,6 @@ function WorkspaceGroup({
   const { removeWorkspace } = useWorkspaces();
   const agents = useAcpStore((s) => s.agents);
   const { activeSessionId, setActiveSession, loadMoreSessions } = useSessions();
-  const activityBySession = sessionActivityStore((s) => s.bySession);
   const [visibleCap, setVisibleCap] = useState(WORKSPACE_WATERMARK);
   const isFiltered = Boolean(searchQuery.trim() || activeOnly);
   const effectiveCollapsed = collapsed && !isFiltered;
@@ -862,13 +841,12 @@ function WorkspaceGroup({
         isDraftSessionId(s.id) ||
         pinnedOrderMap.has(s.id) ||
         unreadIds.has(s.id) ||
-        Boolean(activityBySession[s.id]) ||
-        getSessionStatusSnapshot(s.id) !== null;
+        activeSet.has(s.id);
       if (mustShow) visible.push(s);
       else overflow.push(s);
     }
     return { displayedSessions: visible, hiddenCount: overflow.length };
-  }, [isFiltered, sortedSessions, visibleCap, activeSessionId, pinnedOrderMap, unreadIds, activityBySession]);
+  }, [isFiltered, sortedSessions, visibleCap, activeSessionId, pinnedOrderMap, unreadIds, activeSet]);
 
   const showAgent = agents.size > 1;
   const agentList = Array.from(agents.values());
@@ -1183,14 +1161,7 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
   const storeActiveKey = useStore(sessionStore, (s) => {
     const active: string[] = [];
     for (const [sid, data] of s.sessions) {
-      if (
-        data.pendingPermissions.length > 0 ||
-        data.isStreaming ||
-        (!data.isLoadingHistory &&
-          Array.from(data.subagents.values()).some(
-            (sub) => sub.state?.state === 'running' || sub.state?.state === 'requires_action',
-          ))
-      ) {
+      if (computeSessionStatus(data, undefined, false) !== null) {
         active.push(sid);
       }
     }

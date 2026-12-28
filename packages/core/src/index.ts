@@ -66,7 +66,6 @@ export {
   probeAgentConfigOptions,
   authenticate,
   logout,
-  authenticateWithEnv,
 } from './actions/sessions';
 export type { CreateSessionOptions, FetchHistoricalRoundsOptions } from './actions/sessions';
 export {

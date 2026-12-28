@@ -453,16 +453,26 @@ export function ChatView({
   const loadedFromRoundRef = useRef(loadedFromRound);
   loadedFromRoundRef.current = loadedFromRound;
   const isPrependingRef = useRef(false);
-  const prependCooldownUntilRef = useRef(0);
   const isJumpingRef = useRef(false);
   const jumpTokenRef = useRef(0);
   const jumpRafIdRef = useRef<number | null>(null);
+  const focusComposerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const roundIndexByMsgIdRef = useRef<Map<string, number>>(new Map());
   const pendingJumpRef = useRef<{
     token: number;
     sessionId: string | null;
     roundIdx: number;
   } | null>(null);
   const [jumpRequestSeq, setJumpRequestSeq] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      if (focusComposerTimerRef.current !== null) {
+        clearTimeout(focusComposerTimerRef.current);
+        focusComposerTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const cancelActiveJump = useCallback(() => {
     jumpTokenRef.current += 1;
@@ -707,7 +717,7 @@ export function ChatView({
   ]);
 
   const handleKillInlineTask = useCallback(
-    async (cmd: { id: string; commandLine?: string }) => {
+    async (cmd: { id: string; shortId?: string; commandLine?: string }) => {
       if (!sessionId || !sessionInspector?.killTask) return;
       const capturedSessionId = sessionId;
       if (confirmKillTaskId !== cmd.id) {
@@ -722,10 +732,12 @@ export function ChatView({
         clearTimeout(confirmKillTimerRef.current);
         confirmKillTimerRef.current = null;
       }
+      const killTargetId = cmd.shortId ?? cmd.id;
+      const matchIds = cmd.shortId && cmd.shortId !== cmd.id ? [cmd.id, cmd.shortId] : [cmd.id];
       setConfirmKillTaskId(null);
       setKillingTaskIds((prev) => new Set(prev).add(cmd.id));
       try {
-        const res = await sessionInspector.killTask(capturedSessionId, cmd.id, cmd.commandLine);
+        const res = await sessionInspector.killTask(capturedSessionId, killTargetId, cmd.commandLine);
         if (res && res.ok === false) {
           showToast({
             kind: 'warning',
@@ -739,7 +751,7 @@ export function ChatView({
           if (sessionIdRef.current === capturedSessionId) {
             setHostTasks((prev) =>
               prev.map((ht) => {
-                const idHit = ht.taskId === cmd.id;
+                const idHit = matchIds.includes(ht.taskId);
                 const cmdHit =
                   ht.status === 'running' &&
                   Boolean(normTargetCmd) &&
@@ -751,7 +763,7 @@ export function ChatView({
             );
             lastTasksSigRef.current = '';
           }
-          resolveSessionLocalTask(capturedSessionId, [cmd.id], cmd.commandLine, resolvedStatus);
+          resolveSessionLocalTask(capturedSessionId, matchIds, cmd.commandLine, resolvedStatus);
           const prevAct = sessionActivityStore.getState().bySession[capturedSessionId];
           sessionActivityStore.getState().setSessionActivity(capturedSessionId, {
             runningTasks: Math.max(0, (prevAct?.runningTasks ?? 1) - 1),
@@ -1055,10 +1067,27 @@ export function ChatView({
         }
         if (effectiveTarget >= currentFrom) return false;
 
+        // Pin exact server round indices for both newly prepended historical
+        // rounds and currently loaded tail rounds so 0-message archived rounds
+        // never shift `data-acp-round-index` or internal-event alignment.
+        const existingMsgs = sessionStore.getState().sessions.get(sid)?.messages ?? [];
+        const existingRounds = groupMessagesIntoRounds(existingMsgs);
+        for (let rIdx = 0; rIdx < existingRounds.length; rIdx++) {
+          const keyId =
+            existingRounds[rIdx].userMessage?.id ?? existingRounds[rIdx].agentMessages[0]?.id;
+          if (keyId && !roundIndexByMsgIdRef.current.has(keyId)) {
+            roundIndexByMsgIdRef.current.set(keyId, currentFrom + rIdx);
+          }
+        }
         const toPrepend: Message[] = [];
         for (let i = effectiveTarget; i < currentFrom; i++) {
           const msgs = cached.get(i);
-          if (msgs) toPrepend.push(...msgs);
+          if (msgs) {
+            for (const m of msgs) {
+              roundIndexByMsgIdRef.current.set(m.id, i);
+            }
+            toPrepend.push(...msgs);
+          }
         }
         let unresolvedOrphans = batchUnresolvedOrphans;
         if (effectiveTarget > target && orphanUpdatesByRound.size > 0) {
@@ -1214,8 +1243,8 @@ export function ChatView({
 
   // Anchor the hidden-round prefix on session switch / history load completion
   // so appending new rounds (user sends or steer commits) never evicts top items
-  // or shifts Virtuoso's `firstItemIndex` upward (which would cause layout jumps
-  // and re-render every visible round).
+  // or shifts Virtuoso's `firstItemIndex` upward. Derived purely during render
+  // and committed inside `useLayoutEffect` (no render-phase setState or ref mutation).
   const [windowAnchor, setWindowAnchor] = useState<{
     sessionId: string | null;
     wasLoading: boolean;
@@ -1226,31 +1255,34 @@ export function ChatView({
     hiddenCount: Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS),
   }));
 
-  let hiddenRoundCount = windowAnchor.hiddenCount;
-  if (
+  const shouldResetWindow =
     windowAnchor.sessionId !== sessionId ||
-    (windowAnchor.wasLoading && !isLoadingHistory)
-  ) {
-    hiddenRoundCount = Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS);
-    setWindowAnchor({
-      sessionId,
-      wasLoading: isLoadingHistory,
-      hiddenCount: hiddenRoundCount,
-    });
-  } else if (windowAnchor.wasLoading !== isLoadingHistory) {
-    setWindowAnchor({
-      sessionId,
-      wasLoading: isLoadingHistory,
-      hiddenCount: windowAnchor.hiddenCount,
-    });
-  } else if (hiddenRoundCount > 0 && hiddenRoundCount >= rounds.length) {
-    hiddenRoundCount = Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS);
-    setWindowAnchor({
-      sessionId,
-      wasLoading: isLoadingHistory,
-      hiddenCount: hiddenRoundCount,
-    });
-  }
+    (windowAnchor.wasLoading && !isLoadingHistory) ||
+    (windowAnchor.hiddenCount > 0 && windowAnchor.hiddenCount >= rounds.length);
+
+  const hiddenRoundCount = shouldResetWindow
+    ? Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS)
+    : windowAnchor.hiddenCount;
+
+  useLayoutEffect(() => {
+    if (windowAnchor.sessionId !== sessionId || (windowAnchor.wasLoading && !isLoadingHistory)) {
+      roundIndexByMsgIdRef.current.clear();
+    }
+    if (shouldResetWindow || windowAnchor.wasLoading !== isLoadingHistory) {
+      setWindowAnchor({
+        sessionId,
+        wasLoading: isLoadingHistory,
+        hiddenCount: hiddenRoundCount,
+      });
+    }
+  }, [
+    sessionId,
+    isLoadingHistory,
+    shouldResetWindow,
+    hiddenRoundCount,
+    windowAnchor.sessionId,
+    windowAnchor.wasLoading,
+  ]);
 
   const visibleRounds = useMemo(() => {
     if (hiddenRoundCount <= 0) return rounds;
@@ -1259,51 +1291,67 @@ export function ChatView({
 
   const totalEarlierRounds = loadedFromRound + hiddenRoundCount;
 
-  // Keep Virtuoso's `firstItemIndex` strictly locked to the EXACT delta of
-  // prepended `visibleRounds.length` (even if an archived round materialized 0
-  // messages), preventing off-by-one scroll offsets during prepends.
-  const virtuosoIndexStateRef = useRef<{
+  // Keep Virtuoso's `firstItemIndex` locked to a stable anchor round's identity
+  // (`anchorVirtuosoIndex - anchorLocalIdx`) as a pure derivation — resilient
+  // to React StrictMode double renders, 0-message archived rounds, and
+  // concurrent prepend + tail-append batches.
+  const [virtuosoAnchor, setVirtuosoAnchor] = useState<{
     sessionId: string | null;
     wasLoading: boolean;
-    firstIndex: number;
-    prevVisibleLen: number;
-    prevEarlierRounds: number;
-  }>({
-    sessionId,
-    wasLoading: isLoadingHistory,
-    firstIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
-    prevVisibleLen: visibleRounds.length,
-    prevEarlierRounds: totalEarlierRounds,
-  });
-
-  if (
-    virtuosoIndexStateRef.current.sessionId !== sessionId ||
-    (virtuosoIndexStateRef.current.wasLoading && !isLoadingHistory)
-  ) {
-    virtuosoIndexStateRef.current = {
+    key: string | null;
+    virtuosoIndex: number;
+  }>(() => {
+    const first = visibleRounds[0];
+    return {
       sessionId,
       wasLoading: isLoadingHistory,
-      firstIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
-      prevVisibleLen: visibleRounds.length,
-      prevEarlierRounds: totalEarlierRounds,
+      key: first ? (first.userMessage?.id ?? first.agentMessages[0]?.id ?? null) : null,
+      virtuosoIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
     };
-  } else {
-    virtuosoIndexStateRef.current.wasLoading = isLoadingHistory;
-    if (totalEarlierRounds < virtuosoIndexStateRef.current.prevEarlierRounds) {
-      const prependedCount = Math.max(
-        0,
-        visibleRounds.length - virtuosoIndexStateRef.current.prevVisibleLen,
-      );
-      virtuosoIndexStateRef.current.firstIndex = Math.max(
-        0,
-        virtuosoIndexStateRef.current.firstIndex - prependedCount,
-      );
-    }
-    virtuosoIndexStateRef.current.prevVisibleLen = visibleRounds.length;
-    virtuosoIndexStateRef.current.prevEarlierRounds = totalEarlierRounds;
-  }
+  });
 
-  const firstItemIndex = virtuosoIndexStateRef.current.firstIndex;
+  useLayoutEffect(() => {
+    const needsReset =
+      virtuosoAnchor.sessionId !== sessionId ||
+      (virtuosoAnchor.wasLoading && !isLoadingHistory) ||
+      (virtuosoAnchor.key === null && visibleRounds.length > 0);
+    if (needsReset) {
+      const first = visibleRounds[0];
+      setVirtuosoAnchor({
+        sessionId,
+        wasLoading: isLoadingHistory,
+        key: first ? (first.userMessage?.id ?? first.agentMessages[0]?.id ?? null) : null,
+        virtuosoIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
+      });
+    } else if (virtuosoAnchor.wasLoading !== isLoadingHistory) {
+      setVirtuosoAnchor((prev) => ({ ...prev, wasLoading: isLoadingHistory }));
+    }
+  }, [
+    sessionId,
+    isLoadingHistory,
+    visibleRounds,
+    totalEarlierRounds,
+    virtuosoAnchor.sessionId,
+    virtuosoAnchor.wasLoading,
+    virtuosoAnchor.key,
+  ]);
+
+  const firstItemIndex = useMemo(() => {
+    if (
+      virtuosoAnchor.sessionId === sessionId &&
+      !isLoadingHistory &&
+      virtuosoAnchor.key !== null
+    ) {
+      const anchorLocalIdx = visibleRounds.findIndex(
+        (r) => (r.userMessage?.id ?? r.agentMessages[0]?.id ?? null) === virtuosoAnchor.key,
+      );
+      if (anchorLocalIdx >= 0) {
+        return Math.max(0, virtuosoAnchor.virtuosoIndex - anchorLocalIdx);
+      }
+    }
+    return VIRTUOSO_BASE_INDEX + totalEarlierRounds;
+  }, [virtuosoAnchor, sessionId, isLoadingHistory, visibleRounds, totalEarlierRounds]);
+
   const firstItemIndexRef = useRef(firstItemIndex);
   firstItemIndexRef.current = firstItemIndex;
   const totalEarlierRoundsRef = useRef(totalEarlierRounds);
@@ -1339,8 +1387,6 @@ export function ChatView({
       userScrolledUpRef.current = true;
       isJumpingRef.current = true;
       pendingPrependAnchorRef.current = null;
-      prependCooldownUntilRef.current =
-        (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 800;
       setActiveTurnIdx(roundIdx);
       pendingJumpRef.current = { token, sessionId, roundIdx };
 
@@ -1459,8 +1505,6 @@ export function ChatView({
       if (consecutiveAligned >= 2 || frame >= MAX_SETTLE_FRAMES) {
         if (jumpTokenRef.current === token) {
           isJumpingRef.current = false;
-          prependCooldownUntilRef.current =
-            (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 250;
         }
         return;
       }
@@ -1468,6 +1512,12 @@ export function ChatView({
     };
 
     jumpRafIdRef.current = window.requestAnimationFrame(step);
+    return () => {
+      if (jumpRafIdRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(jumpRafIdRef.current);
+        jumpRafIdRef.current = null;
+      }
+    };
   }, [jumpRequestSeq, sessionId, totalEarlierRounds, visibleRounds.length, cancelActiveJump]);
 
   useEffect(() => {
@@ -1528,10 +1578,12 @@ export function ChatView({
   );
 
   const focusComposerEnd = useCallback((textLength: number) => {
-    setTimeout(() => {
-      const ta =
-        chatViewRef.current?.querySelector<HTMLTextAreaElement>('textarea') ??
-        window.document.querySelector<HTMLTextAreaElement>(`.${styles.acpChatView} textarea`);
+    if (focusComposerTimerRef.current !== null) {
+      clearTimeout(focusComposerTimerRef.current);
+    }
+    focusComposerTimerRef.current = setTimeout(() => {
+      focusComposerTimerRef.current = null;
+      const ta = chatViewRef.current?.querySelector<HTMLTextAreaElement>('textarea');
       if (ta) {
         ta.focus();
         ta.setSelectionRange(textLength, textLength);
@@ -1551,6 +1603,8 @@ export function ChatView({
     if (!composerInsert || !sessionId || !composerHydrated) return;
     if (composerInsert.sessionId && composerInsert.sessionId !== sessionId) return;
     const { seq, text, mode } = composerInsert;
+    // Guard against duplicate consumption when two split panes show the same session.
+    if (workbenchUiStore.getState().composerInsert?.seq !== seq) return;
     workbenchUiStore.getState().clearComposerInsert(seq);
     const nextValue =
       mode === 'quote'
@@ -1855,12 +1909,11 @@ export function ChatView({
   );
 
   const handleComposerSteer = useCallback(
-    async (blocks: ContentBlock[]) => {
+    async (blocks: ContentBlock[]): Promise<boolean | void> => {
       if (!sessionId) return;
       if (isDraftSessionId(sessionId)) {
         if (blocks.length === 0) return;
-        await materializeDraftAndSend(sessionId, blocks);
-        return;
+        return materializeDraftAndSend(sessionId, blocks);
       }
       const capturedSid = sessionId;
       const prevMsgs = sessionStore.getState().sessions.get(capturedSid)?.messages ?? [];
@@ -2072,8 +2125,6 @@ export function ChatView({
 
     isPrependingRef.current = true;
     userScrolledDuringSettleRef.current = false;
-    prependCooldownUntilRef.current =
-      (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 180;
 
     if (!userScrolledUpRef.current) {
       // User was reading at the bottom during initial background prefetch:
@@ -2097,6 +2148,18 @@ export function ChatView({
           prevScrollTopRef.current = scroller.scrollTop;
         }
         isPrependingRef.current = false;
+        // If the user kept scrolling up to the very top while this prepend was
+        // settling, trigger the next batch cleanly so scrolling never stalls.
+        if (
+          userScrolledUpRef.current &&
+          !isJumpingRef.current &&
+          totalEarlierRoundsRef.current > 0 &&
+          scrollerElRef.current === scroller &&
+          scroller.scrollTop <= 16 &&
+          scroller.scrollHeight > scroller.clientHeight + 40
+        ) {
+          handleLoadEarlierRef.current();
+        }
       });
     } else {
       isPrependingRef.current = false;
@@ -2161,7 +2224,7 @@ export function ChatView({
   const [internalEditingShareId, setInternalEditingShareId] = useState<string | null>(null);
   const [loadingEditingShare, setLoadingEditingShare] = useState(false);
   const lastShareClickedIdRef = useRef<string | null>(null);
-  const pendingSelectAllAfterLoadRef = useRef(false);
+  const [pendingShareBulkSelect, setPendingShareBulkSelect] = useState<'all' | 'outputs' | null>(null);
   const pendingRestoreShareIdsRef = useRef<Set<string> | null>(null);
   const sharePopoverRef = useRef<HTMLDivElement>(null);
 
@@ -2248,7 +2311,7 @@ export function ChatView({
   // Load existing 1-to-many shares when entering share mode (works for main sessions and subagents).
   useEffect(() => {
     if (!shareMode || !sessionId) {
-      pendingSelectAllAfterLoadRef.current = false;
+      setPendingShareBulkSelect(null);
       pendingRestoreShareIdsRef.current = null;
       setExistingSharesOpen(false);
       setLoadingEditingShare(false);
@@ -2294,7 +2357,7 @@ export function ChatView({
     let cancelled = false;
     setCreatedShare(null);
     lastShareClickedIdRef.current = null;
-    pendingSelectAllAfterLoadRef.current = false;
+    setPendingShareBulkSelect(null);
     pendingRestoreShareIdsRef.current = null;
 
     if (!activeEditingShareId) {
@@ -2359,26 +2422,38 @@ export function ChatView({
     };
   }, [shareMode, sessionId, activeEditingShareId, isZh, platform, setActiveEditingShareId]);
 
-  // Complete Select All or restored update selection once earlier rounds finish loading.
+  // Complete Select All / Outputs Only or restored update selection once earlier rounds finish loading.
   useEffect(() => {
     if (!shareMode) return;
     if (loadedFromRound === 0 && !loadingEarlierRounds) {
-      if (pendingSelectAllAfterLoadRef.current) {
-        pendingSelectAllAfterLoadRef.current = false;
-        setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocks));
+      if (pendingShareBulkSelect) {
+        const mode = pendingShareBulkSelect;
+        setPendingShareBulkSelect(null);
+        setShareSelectedIds(
+          collectDefaultSelectedBlockIds(
+            shareBlocks,
+            mode === 'outputs' ? { assistantOnly: true } : undefined,
+          ),
+        );
       } else if (pendingRestoreShareIdsRef.current) {
         const restored = pendingRestoreShareIdsRef.current;
         pendingRestoreShareIdsRef.current = null;
         setShareSelectedIds(new Set(restored));
       }
     }
-  }, [shareMode, loadedFromRound, loadingEarlierRounds, shareBlocks]);
+  }, [shareMode, loadedFromRound, loadingEarlierRounds, pendingShareBulkSelect, shareBlocks]);
 
-  // Close popover or exit share mode on Escape.
+  // Close popover or exit share mode on Escape (only if not already handled and
+  // not originating from a different split pane).
   useEffect(() => {
     if (!shareMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const otherChatPane = activeEl?.closest(`.${styles.acpChatView}`);
+      if (otherChatPane && chatViewRef.current && otherChatPane !== chatViewRef.current) {
+        return;
+      }
       e.preventDefault();
       if (existingSharesOpen) {
         setExistingSharesOpen(false);
@@ -2430,11 +2505,34 @@ export function ChatView({
     [shareBlockOrder],
   );
 
+  const loadAllRoundsForShareBulk = useCallback(
+    (mode: 'all' | 'outputs') => {
+      setPendingShareBulkSelect(mode);
+      void loadRoundRange(0)
+        .then((ok) => {
+          if (!ok) {
+            setPendingShareBulkSelect(null);
+            showToast({
+              kind: 'error',
+              message: isZh ? '加载完整会话历史失败' : 'Failed to load earlier rounds',
+            });
+          }
+        })
+        .catch(() => {
+          setPendingShareBulkSelect(null);
+          showToast({
+            kind: 'error',
+            message: isZh ? '加载完整会话历史失败' : 'Failed to load earlier rounds',
+          });
+        });
+    },
+    [loadRoundRange, isZh],
+  );
+
   const handleShareSelectAll = useCallback(() => {
     setCreatedShare(null);
     if (loadedFromRound > 0) {
-      pendingSelectAllAfterLoadRef.current = true;
-      void loadRoundRange(0);
+      loadAllRoundsForShareBulk('all');
       return;
     }
     if (allDefaultShareSelected && selectedShareCount === defaultShareBlockIds.size) {
@@ -2444,7 +2542,7 @@ export function ChatView({
     setShareSelectedIds(new Set(defaultShareBlockIds));
   }, [
     loadedFromRound,
-    loadRoundRange,
+    loadAllRoundsForShareBulk,
     allDefaultShareSelected,
     selectedShareCount,
     defaultShareBlockIds,
@@ -2452,8 +2550,12 @@ export function ChatView({
 
   const handleShareOutputsOnly = useCallback(() => {
     setCreatedShare(null);
+    if (loadedFromRound > 0) {
+      loadAllRoundsForShareBulk('outputs');
+      return;
+    }
     setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocks, { assistantOnly: true }));
-  }, [shareBlocks]);
+  }, [loadedFromRound, loadAllRoundsForShareBulk, shareBlocks]);
 
   const handleShareClear = useCallback(() => {
     setCreatedShare(null);
@@ -2588,7 +2690,11 @@ export function ChatView({
   const itemContent = useCallback(
     (virtuosoIndex: number, round: Round) => {
       const localIndex = virtuosoIndex - firstItemIndexRef.current;
-      const actualRoundIdx = totalEarlierRoundsRef.current + localIndex;
+      const roundKeyMsgId = round.userMessage?.id ?? round.agentMessages[0]?.id;
+      const explicitRoundIdx = roundKeyMsgId
+        ? roundIndexByMsgIdRef.current.get(roundKeyMsgId)
+        : undefined;
+      const actualRoundIdx = explicitRoundIdx ?? totalEarlierRoundsRef.current + localIndex;
       const isLastRound = actualRoundIdx === loadedFromRoundRef.current + roundsLengthRef.current - 1;
       const isSearchHit = activeMatchedRoundIdx === actualRoundIdx;
       const canBranch = !isSubagent && !!agent;
@@ -2718,10 +2824,18 @@ export function ChatView({
     }
   }, [sessionId, hiddenRoundCount, loadedFromRound, loadingEarlierRounds, loadRoundRange]);
 
+  const handleLoadEarlierRef = useRef(handleLoadEarlier);
+  handleLoadEarlierRef.current = handleLoadEarlier;
+
   const handleStartReached = useCallback(() => {
-    if (totalEarlierRounds <= 0 || loadingEarlierRounds || isJumpingRef.current) return;
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now < prependCooldownUntilRef.current) return;
+    if (
+      totalEarlierRounds <= 0 ||
+      loadingEarlierRounds ||
+      isJumpingRef.current ||
+      isPrependingRef.current
+    ) {
+      return;
+    }
     const el = scrollerElRef.current;
     // Only auto-load on scroll-up when the conversation actually overflows the
     // viewport (avoids an unbounded cascade on short screens while initial
@@ -2923,7 +3037,7 @@ export function ChatView({
                   }`}
                   aria-hidden="true"
                 >
-                  {loadingEarlierRounds && pendingSelectAllAfterLoadRef.current ? (
+                  {loadingEarlierRounds && pendingShareBulkSelect === 'all' ? (
                     <LoadingOutlined spin />
                   ) : allDefaultShareSelected ? (
                     <CheckOutlined />
@@ -2936,7 +3050,8 @@ export function ChatView({
                 className={styles.acpShareTopChip}
                 onClick={handleShareOutputsOnly}
               >
-                {isZh ? '仅模型输出' : 'Outputs Only'}
+                {loadingEarlierRounds && pendingShareBulkSelect === 'outputs' && <LoadingOutlined spin />}
+                <span>{isZh ? '仅模型输出' : 'Outputs Only'}</span>
               </button>
               <button
                 type="button"
@@ -3179,17 +3294,13 @@ export function ChatView({
                 if (
                   userScrolledUpRef.current &&
                   !isJumpingRef.current &&
+                  !isPrependingRef.current &&
                   totalEarlierRounds > 0 &&
                   !loadingEarlierRounds &&
                   localStart <= SCROLL_PREFETCH_LOOKAHEAD_ROUNDS
                 ) {
-                  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
                   const el = scrollerElRef.current;
-                  if (
-                    now >= prependCooldownUntilRef.current &&
-                    el &&
-                    el.scrollHeight > el.clientHeight + 40
-                  ) {
+                  if (el && el.scrollHeight > el.clientHeight + 40) {
                     handleLoadEarlier();
                   }
                 }

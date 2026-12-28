@@ -82,13 +82,16 @@ function isHostAllowed(urlStr, allowedHosts) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return false;
   }
-  const host = parsed.hostname.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const hostPort = parsed.host.toLowerCase();
   for (const rule of allowedHosts || []) {
     if (!rule) continue;
     if (rule.startsWith('*.')) {
       const suffix = rule.slice(1); // keeps leading '.'
-      if (host.endsWith(suffix) && host.length > suffix.length) return true;
-    } else if (host === rule) {
+      if (hostname.endsWith(suffix) && hostname.length > suffix.length) return true;
+    } else if (rule.includes(':')) {
+      if (hostPort === rule) return true;
+    } else if (hostname === rule) {
       return true;
     }
   }
@@ -255,82 +258,53 @@ async function executeFetchAction(params, settings) {
     }
   }
 
-  const maxRedirects = 5;
-  let currentUrl = targetUrl;
-  let currentMethod = method;
-  let currentBody =
-    method !== 'GET' && method !== 'HEAD' && params?.body !== undefined
-      ? typeof params.body === 'string'
-        ? params.body
-        : JSON.stringify(params.body)
-      : undefined;
-  let resp = null;
-
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const init = {
-      method: currentMethod,
-      headers,
-      credentials: 'include',
-      redirect: 'manual',
-    };
-    if (currentMethod !== 'GET' && currentMethod !== 'HEAD' && currentBody !== undefined) {
-      init.body = currentBody;
-    }
-
-    resp = await fetch(currentUrl, init);
-    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
-      const location = resp.headers.get('location');
-      if (!location) {
-        throw {
-          code: 'HOST_NOT_ALLOWED',
-          message: `Blocked opaque or unresolvable redirect from ${currentUrl}`,
-        };
-      }
-      if (hop === maxRedirects) {
-        throw {
-          code: 'TOO_MANY_REDIRECTS',
-          message: `Exceeded maximum redirects (${maxRedirects})`,
-        };
-      }
-      let nextUrl;
-      try {
-        nextUrl = new URL(location, currentUrl).toString();
-      } catch {
-        throw {
-          code: 'HOST_NOT_ALLOWED',
-          message: `Invalid redirect target: ${location}`,
-        };
-      }
-      if (isLikelyLoginUrl(nextUrl)) {
-        throw {
-          code: 'AUTH_REQUIRED',
-          message: `Local browser session is not logged in (redirected to ${nextUrl})`,
-        };
-      }
-      if (!isHostAllowed(nextUrl, settings.allowedHosts)) {
-        throw {
-          code: 'HOST_NOT_ALLOWED',
-          message: `Redirect target is outside browser bridge allowlist: ${nextUrl}`,
-        };
-      }
-      if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && currentMethod === 'POST')) {
-        currentMethod = 'GET';
-        currentBody = undefined;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-    break;
+  const isSafeMethod = method === 'GET' || method === 'HEAD';
+  const init = {
+    method,
+    headers,
+    credentials: 'include',
+    // Chrome MV3 `redirect: 'manual'` yields an `opaqueredirect` with empty
+    // headers (`location === null`), breaking legitimate 3xx/HTTP->HTTPS/SSO
+    // redirects. Follow redirects for read-only GET/HEAD and enforce strict
+    // post-redirect login + allowlist checks before reading any body; block
+    // redirects outright for mutating methods.
+    redirect: isSafeMethod ? 'follow' : 'manual',
+  };
+  if (!isSafeMethod && params?.body !== undefined) {
+    init.body = typeof params.body === 'string' ? params.body : JSON.stringify(params.body);
   }
 
-  const finalUrl = resp?.url || currentUrl;
+  const resp = await fetch(targetUrl, init);
+  if (!isSafeMethod && (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400))) {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore
+    }
+    throw {
+      code: 'HOST_NOT_ALLOWED',
+      message: `Refused redirect on mutating ${method} request from ${targetUrl}`,
+    };
+  }
+
+  const finalUrl = resp.url || targetUrl;
   if (isLikelyLoginUrl(finalUrl)) {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore
+    }
     throw {
       code: 'AUTH_REQUIRED',
       message: `Local browser session is not logged in (redirected to ${finalUrl})`,
     };
   }
   if (!isHostAllowed(finalUrl, settings.allowedHosts)) {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore
+    }
     throw {
       code: 'HOST_NOT_ALLOWED',
       message: `Redirect target is outside browser bridge allowlist: ${finalUrl}`,
@@ -456,8 +430,8 @@ async function extractPageInTab(options) {
     return allowedHosts.some((rule) => {
       if (!rule) return false;
       if (rule.startsWith('*.')) {
-        const suffix = rule.slice(2);
-        return hostname === suffix || hostname.endsWith(`.${suffix}`);
+        const suffix = rule.slice(1); // keeps leading '.'
+        return hostname.endsWith(suffix) && hostname.length > suffix.length;
       }
       return rule.includes(':') ? hostPort === rule : hostname === rule;
     });
@@ -837,8 +811,8 @@ async function runPageActionsInTab(options) {
     return allowedHosts.some((rule) => {
       if (!rule) return false;
       if (rule.startsWith('*.')) {
-        const suffix = rule.slice(2);
-        return hostname === suffix || hostname.endsWith(`.${suffix}`);
+        const suffix = rule.slice(1); // keeps leading '.'
+        return hostname.endsWith(suffix) && hostname.length > suffix.length;
       }
       return rule.includes(':') ? hostPort === rule : hostname === rule;
     });

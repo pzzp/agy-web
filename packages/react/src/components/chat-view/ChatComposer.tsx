@@ -79,7 +79,7 @@ export interface ChatComposerProps {
    * ongoing work. When `queuedCount > 0`, may be called with `[]` even if the
    * input box is empty.
    */
-  onSteer?: (blocks: ContentBlock[]) => void | Promise<void>;
+  onSteer?: (blocks: ContentBlock[]) => void | boolean | Promise<void | boolean>;
   /** Number of host-managed queued messages waiting to be sent. */
   queuedCount?: number;
   /** Called when the cancel button is clicked (shown while `isStreaming`). */
@@ -607,6 +607,7 @@ export function ChatComposer({
       setActiveIndex(0);
       setPaletteSuppressed(true);
       const cursorTarget = before.length + insertion.length;
+      setCursorPos(cursorTarget);
       setTimeout(() => {
         const ta = textareaRef.current;
         if (ta) {
@@ -673,7 +674,11 @@ export function ChatComposer({
             })
           : [];
         if (mode === 'steer' && onSteer) {
-          await onSteer(blocks);
+          const result = await onSteer(blocks);
+          if (result === false) {
+            restoreSentAttachments(capturedSessionId, sentFiles);
+            return;
+          }
         } else if (hasInput) {
           const result = await onSend(blocks);
           if (result === false) {
@@ -716,12 +721,38 @@ export function ChatComposer({
   );
 
   const handleSend = useCallback(async () => {
-    await dispatchMessage(value, 'send');
-  }, [value, dispatchMessage]);
+    try {
+      await dispatchMessage(value, 'send');
+    } catch (err) {
+      console.error('Failed to send message:', err);
+      showToast({
+        kind: 'error',
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : isZh
+              ? '发送消息失败，请重试'
+              : 'Failed to send message',
+      });
+    }
+  }, [value, dispatchMessage, isZh]);
 
   const handleSteer = useCallback(async () => {
-    await dispatchMessage(value, 'steer');
-  }, [value, dispatchMessage]);
+    try {
+      await dispatchMessage(value, 'steer');
+    } catch (err) {
+      console.error('Failed to steer message:', err);
+      showToast({
+        kind: 'error',
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : isZh
+              ? '插话发送失败，请重试'
+              : 'Failed to send steer message',
+      });
+    }
+  }, [value, dispatchMessage, isZh]);
 
   useEffect(() => {
     if (!steerTriggerRef) return;
@@ -1038,13 +1069,10 @@ export function ChatComposer({
     return attachmentHistory;
   }, [attachmentHistory, historyFilter]);
 
-  const prevQuery = useRef(commandState?.query);
-  if (commandState?.query !== prevQuery.current) {
-    prevQuery.current = commandState?.query;
-    if (activeIndex !== 0) {
-      setActiveIndex(0);
-    }
-  }
+  const commandQuery = commandState?.query;
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [commandQuery]);
 
   const hasDraft = value.trim().length > 0 || attachedFiles.length > 0;
   const canSend = hasDraft && !disabled;

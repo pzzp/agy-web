@@ -3,7 +3,6 @@ import type { PlatformStorage, SessionId } from '@acp-components/core';
 import { usePlatform } from '../context/PlatformContext';
 
 const DRAFTS_KEY = 'composer-drafts';
-const LOCAL_FALLBACK_DRAFTS_KEY = 'acp:composer:composer-drafts';
 const SAVE_DEBOUNCE_MS = 500;
 
 export interface ComposerAttachedFile {
@@ -39,7 +38,7 @@ let hasPendingDraftFlush = false;
 let lastStorageRef: PlatformStorage | null = null;
 const sessionAttachmentsCache = new Map<string, ComposerAttachedFile[]>();
 
-function flushDraftsNow(storage?: PlatformStorage | null, syncFallback = false): void {
+function flushDraftsNow(storage?: PlatformStorage | null): void {
   if (globalDraftTimer !== null) {
     clearTimeout(globalDraftTimer);
     globalDraftTimer = null;
@@ -49,13 +48,6 @@ function flushDraftsNow(storage?: PlatformStorage | null, syncFallback = false):
 
   const serialized = JSON.stringify(draftsCache);
   const target = storage ?? lastStorageRef;
-  if (syncFallback && typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(LOCAL_FALLBACK_DRAFTS_KEY, serialized);
-    } catch {
-      // Ignore storage errors
-    }
-  }
   if (target) {
     void target.setItem(DRAFTS_KEY, serialized).catch(() => {});
   }
@@ -74,7 +66,7 @@ function scheduleDraftPersist(storage?: PlatformStorage | null): void {
   }
   globalDraftTimer = setTimeout(() => {
     globalDraftTimer = null;
-    flushDraftsNow(lastStorageRef, false);
+    flushDraftsNow(lastStorageRef);
   }, SAVE_DEBOUNCE_MS);
 }
 
@@ -115,7 +107,7 @@ function hydrate(storage: PlatformStorage): Promise<void> {
       isHydrated = true;
 
       if (hasPendingDraftFlush) {
-        flushDraftsNow(storage, false);
+        flushDraftsNow(storage);
       }
     })();
   }
@@ -133,9 +125,15 @@ export function clearComposerDraft(sessionId: SessionId | null | undefined): voi
     const next = { ...draftsCache };
     delete next[sessionId];
     draftsCache = next;
-    scheduleDraftPersist(lastStorageRef);
   }
-  dirtyDraftKeys.delete(sessionId);
+  if (!isHydrated) {
+    // Record the tombstone so late hydration deletes any persisted draft for
+    // this session instead of resurrecting it.
+    dirtyDraftKeys.add(sessionId);
+    hasPendingDraftFlush = true;
+    return;
+  }
+  scheduleDraftPersist(lastStorageRef);
 }
 
 export function seedComposerDraft(sessionId: SessionId, text: string): void {
@@ -153,7 +151,7 @@ export function seedComposerDraft(sessionId: SessionId, text: string): void {
   }
   hasPendingDraftFlush = true;
   if (lastStorageRef) {
-    flushDraftsNow(lastStorageRef, false);
+    flushDraftsNow(lastStorageRef);
   }
 }
 
@@ -241,18 +239,18 @@ export function useComposerStorage(sessionId: SessionId | null): {
   useEffect(() => {
     if (typeof window === 'undefined') {
       return () => {
-        flushDraftsNow(composerStorage, false);
+        flushDraftsNow(composerStorage);
       };
     }
     const handleUnload = () => {
-      flushDraftsNow(composerStorage, true);
+      flushDraftsNow(composerStorage);
     };
     window.addEventListener('beforeunload', handleUnload);
     window.addEventListener('pagehide', handleUnload);
     return () => {
       window.removeEventListener('beforeunload', handleUnload);
       window.removeEventListener('pagehide', handleUnload);
-      flushDraftsNow(composerStorage, false);
+      flushDraftsNow(composerStorage);
     };
   }, [composerStorage]);
 

@@ -353,6 +353,8 @@ export interface ActiveSessionState {
   pendingPermissionIds: string[];
   touchedSessionIds?: string[];
   trackedTasks?: TrackedAcpTask[];
+  dismissedSchedules?: string[];
+  dismissedSubagents?: string[];
 }
 
 export interface DaemonClient {
@@ -361,7 +363,8 @@ export interface DaemonClient {
   discoverSessionCwds(): Promise<string[]>;
   triggerBackgroundCwdsRefresh(): void;
   notifyActivityRefresh(removedTask?: { sessionId: string; taskId: string }): void;
-  notifyDismissSubagent(sessionId: string, subagentId: string): void;
+  notifyDismissSubagent(sessionId: string, subagentId: string): Promise<void>;
+  notifyDismissSchedule(sessionId: string, taskId: string): Promise<void>;
   reloadAgent(patch?: { agyBin?: string; proxy?: string; noProxy?: string }): Promise<boolean>;
 }
 
@@ -501,6 +504,8 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
             pendingPermissionSessionIds?: unknown;
             touchedSessionIds?: unknown;
             trackedTasks?: unknown;
+            dismissedSchedules?: unknown;
+            dismissedSubagents?: unknown;
           };
           return {
             agentPid: typeof data.agentPid === 'number' ? data.agentPid : null,
@@ -521,6 +526,20 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
               : {}),
             ...(Array.isArray(data.trackedTasks)
               ? { trackedTasks: data.trackedTasks as TrackedAcpTask[] }
+              : {}),
+            ...(Array.isArray(data.dismissedSchedules)
+              ? {
+                  dismissedSchedules: data.dismissedSchedules.filter(
+                    (v): v is string => typeof v === 'string',
+                  ),
+                }
+              : {}),
+            ...(Array.isArray(data.dismissedSubagents)
+              ? {
+                  dismissedSubagents: data.dismissedSubagents.filter(
+                    (v): v is string => typeof v === 'string',
+                  ),
+                }
               : {}),
           };
         }
@@ -546,6 +565,8 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
       pendingPermissionIds: localBridge?.getPendingPermissionSessionIds() ?? [],
       touchedSessionIds: localBridge?.getTouchedSessionIds() ?? [],
       trackedTasks: localBridge?.getTrackedTasks() ?? [],
+      dismissedSchedules: localBridge?.getDismissedSchedules() ?? [],
+      dismissedSubagents: localBridge?.getDismissedSubagents() ?? [],
     };
   }
 
@@ -569,16 +590,39 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     localBridge?.triggerActivityRefresh(true);
   }
 
-  function notifyDismissSubagent(sessionId: string, subagentId: string): void {
+  async function notifyDismissSubagent(sessionId: string, subagentId: string): Promise<void> {
     if (daemonHttpUrl) {
-      void fetch(`${daemonHttpUrl}/internal/dismiss-subagent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, subagentId }),
-        signal: AbortSignal.timeout(1500),
-      }).catch(() => {});
+      try {
+        await fetch(`${daemonHttpUrl}/internal/dismiss-subagent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, subagentId }),
+          signal: AbortSignal.timeout(1500),
+        });
+      } catch {
+        // Best-effort sync
+      }
       return;
     }
+    localBridge?.dismissSubagent(sessionId, subagentId);
+    localBridge?.triggerActivityRefresh(true);
+  }
+
+  async function notifyDismissSchedule(sessionId: string, taskId: string): Promise<void> {
+    if (daemonHttpUrl) {
+      try {
+        await fetch(`${daemonHttpUrl}/internal/dismiss-schedule`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, taskId }),
+          signal: AbortSignal.timeout(1500),
+        });
+      } catch {
+        // Best-effort sync
+      }
+      return;
+    }
+    localBridge?.dismissSchedule(sessionId, taskId);
     localBridge?.triggerActivityRefresh(true);
   }
 
@@ -637,6 +681,7 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     triggerBackgroundCwdsRefresh,
     notifyActivityRefresh,
     notifyDismissSubagent,
+    notifyDismissSchedule,
     reloadAgent,
   };
 }

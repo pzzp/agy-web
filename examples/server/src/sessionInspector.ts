@@ -65,6 +65,10 @@ export interface RuntimeAuthorityContext {
   trackedTasks?: readonly TrackedAcpTask[];
   touchedSessionIds?: ReadonlySet<string>;
   activePromptIds?: ReadonlySet<string>;
+  dismissedSchedules?: ReadonlySet<string>;
+  dismissedSubagents?: ReadonlySet<string>;
+  /** Optional output set populated by `inspectSessionsActivity` with `${sessionId}:${taskId}` keys still alive. */
+  aliveTrackedTaskKeys?: Set<string>;
 }
 
 export interface KillTaskResult {
@@ -72,6 +76,7 @@ export interface KillTaskResult {
   killedPids: number[];
   status?: 'completed' | 'cancelled';
   alreadyExited?: boolean;
+  isSchedule?: boolean;
   message: string;
 }
 
@@ -912,6 +917,7 @@ async function inspectSessionSubagents(
   agentStartedAtMs: number | null,
   agentPid?: number | null,
   activePromptIds?: ReadonlySet<string>,
+  authorityDismissedSubagents?: ReadonlySet<string>,
 ): Promise<SessionSubagentInfo[]> {
   if (!isSafeSessionId(sessionId)) return [];
   syncDismissScope(agentPid);
@@ -946,9 +952,13 @@ async function inspectSessionSubagents(
         }
       }
 
+      const dismissKey = `${sessionId}:${desc.childId}`;
       if (desc.state === 'SUBAGENT_STATE_KILLED') {
         status = 'completed';
-      } else if (dismissedSubagents.has(`${sessionId}:${desc.childId}`)) {
+      } else if (
+        dismissedSubagents.has(dismissKey) ||
+        authorityDismissedSubagents?.has(dismissKey)
+      ) {
         status = 'completed';
       } else if (liveTaskSessions.has(desc.childId) || activePromptIds?.has(desc.childId)) {
         status = 'running';
@@ -1409,22 +1419,6 @@ function applyTranscriptEntry(
   }
 }
 
-async function readFileRange(filePath: string, offset: number, length: number): Promise<Buffer> {
-  const fh = await open(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(length);
-    let total = 0;
-    while (total < length) {
-      const { bytesRead } = await fh.read(buf, total, length - total, offset + total);
-      if (bytesRead <= 0) break;
-      total += bytesRead;
-    }
-    return total === length ? buf : buf.subarray(0, total);
-  } finally {
-    await fh.close();
-  }
-}
-
 async function parseTranscriptCached(sessionId: string): Promise<CachedTranscriptParse | null> {
   if (!isSafeSessionId(sessionId)) return null;
   const prev = transcriptParseInFlight.get(sessionId);
@@ -1473,40 +1467,62 @@ async function parseTranscriptCachedSerial(
 
   const bytesToRead = fileStat.size - startOffset;
   if (bytesToRead > 0) {
-    let chunk: Buffer;
+    // Stream large transcripts in bounded 4 MiB chunks so cold reads never allocate
+    // 2-3x the entire file size in RAM while keeping exact byteOffset semantics.
+    const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+    let handle;
     try {
-      chunk = await readFileRange(transcriptPath, startOffset, bytesToRead);
+      handle = await open(transcriptPath, 'r');
     } catch {
       return null;
     }
+    try {
+      let readPos = startOffset;
+      let carry: Buffer = Buffer.alloc(0);
+      while (readPos < fileStat.size) {
+        const len = Math.min(MAX_CHUNK_BYTES, fileStat.size - readPos);
+        const buf = Buffer.allocUnsafe(len);
+        const { bytesRead } = await handle.read(buf, 0, len, readPos);
+        if (bytesRead <= 0) break;
+        readPos += bytesRead;
+        const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+        const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
 
-    const lastNlIdx = chunk.lastIndexOf(0x0a);
-    if (lastNlIdx >= 0) {
-      const completeText = chunk.subarray(0, lastNlIdx + 1).toString('utf-8');
-      for (const line of completeText.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          applyTranscriptEntry(sessionId, brainDir, JSON.parse(line) as TranscriptEntry, acc);
-        } catch {
-          // Ignore malformed JSONL line
+        const lastNlIdx = combined.lastIndexOf(0x0a);
+        if (lastNlIdx >= 0) {
+          const completeText = combined.subarray(0, lastNlIdx + 1).toString('utf-8');
+          for (const line of completeText.split('\n')) {
+            if (!line.trim()) continue;
+            try {
+              applyTranscriptEntry(sessionId, brainDir, JSON.parse(line) as TranscriptEntry, acc);
+            } catch {
+              // Ignore malformed JSONL line
+            }
+          }
+          nextByteOffset = readPos - (combined.length - (lastNlIdx + 1));
+          carry = combined.subarray(lastNlIdx + 1);
+        } else {
+          carry = combined;
         }
       }
-      nextByteOffset = startOffset + lastNlIdx + 1;
-    }
 
-    const trailingStart = lastNlIdx >= 0 ? lastNlIdx + 1 : 0;
-    if (trailingStart < chunk.length) {
-      const trailingText = chunk.subarray(trailingStart).toString('utf-8').trim();
-      if (!trailingText) {
-        nextByteOffset = startOffset + chunk.length;
-      } else {
-        try {
-          applyTranscriptEntry(sessionId, brainDir, JSON.parse(trailingText) as TranscriptEntry, acc);
-          nextByteOffset = startOffset + chunk.length;
-        } catch {
-          // Partial line at EOF — defer until next read
+      if (carry.length > 0) {
+        const trailingText = carry.toString('utf-8').trim();
+        if (!trailingText) {
+          nextByteOffset = readPos;
+        } else {
+          try {
+            applyTranscriptEntry(sessionId, brainDir, JSON.parse(trailingText) as TranscriptEntry, acc);
+            nextByteOffset = readPos;
+          } catch {
+            // Partial line at EOF — defer until next read
+          }
         }
       }
+    } catch {
+      return null;
+    } finally {
+      await handle.close();
     }
   }
 
@@ -1542,9 +1558,22 @@ export async function readTaskLogTail(
   return readTail(logPath, maxBytes);
 }
 
-function isTrackedScheduleActive(task: TrackedAcpTask, agentStartedAtMs: number | null): boolean {
+function isScheduleDismissed(
+  sessionId: string,
+  taskId: string,
+  authorityDismissed?: ReadonlySet<string>,
+): boolean {
+  const key = `${sessionId}:${taskId}`;
+  return dismissedSchedules.has(key) || Boolean(authorityDismissed?.has(key));
+}
+
+function isTrackedScheduleActive(
+  task: TrackedAcpTask,
+  agentStartedAtMs: number | null,
+  authorityDismissed?: ReadonlySet<string>,
+): boolean {
   if (!task.isSchedule) return false;
-  if (dismissedSchedules.has(`${task.sessionId}:${task.taskId}`)) return false;
+  if (isScheduleDismissed(task.sessionId, task.taskId, authorityDismissed)) return false;
   if (task.expiresAtMs !== undefined && Date.now() >= task.expiresAtMs) return false;
   if (agentStartedAtMs !== null && task.createdAtMs < agentStartedAtMs - LIFETIME_CLOCK_SKEW_MS) {
     return false;
@@ -1556,9 +1585,10 @@ function isScheduleTaskRunning(
   sessionId: string,
   task: TranscriptTaskRecord,
   agentStartedAtMs: number | null,
+  authorityDismissed?: ReadonlySet<string>,
 ): boolean {
   if (!task.isSchedule || task.status !== 'running') return false;
-  if (dismissedSchedules.has(`${sessionId}:${task.taskId}`)) return false;
+  if (isScheduleDismissed(sessionId, task.taskId, authorityDismissed)) return false;
   if (agentStartedAtMs !== null) {
     if (task.createdAtMs === undefined || task.createdAtMs < agentStartedAtMs - LIFETIME_CLOCK_SKEW_MS) {
       return false;
@@ -1661,6 +1691,7 @@ export async function inspectSessionRuntime(
     auth.agentStartedAtMs,
     auth.agentPid,
     authority?.activePromptIds,
+    authority?.dismissedSubagents,
   );
 
   // Merge live kernel tasks (authoritative for running shell tasks) with historical transcript tasks.
@@ -1687,7 +1718,7 @@ export async function inspectSessionRuntime(
   for (const tt of authority?.trackedTasks ?? []) {
     if (tt.sessionId !== sessionId || mergedTasks.has(tt.taskId)) continue;
     if (tt.isSchedule) {
-      if (!isTrackedScheduleActive(tt, auth.agentStartedAtMs)) continue;
+      if (!isTrackedScheduleActive(tt, auth.agentStartedAtMs, authority?.dismissedSchedules)) continue;
       mergedTasks.set(tt.taskId, {
         taskId: tt.taskId,
         ...(tt.toolCallId ? { toolCallId: tt.toolCallId } : {}),
@@ -1729,8 +1760,13 @@ export async function inspectSessionRuntime(
       if (mergedTasks.has(t.taskId)) continue;
       let status = t.status;
       if (t.isSchedule) {
-        if (status === 'running' && !isScheduleTaskRunning(sessionId, t, auth.agentStartedAtMs)) {
-          status = dismissedSchedules.has(`${sessionId}:${t.taskId}`) ? 'cancelled' : 'completed';
+        if (
+          status === 'running' &&
+          !isScheduleTaskRunning(sessionId, t, auth.agentStartedAtMs, authority?.dismissedSchedules)
+        ) {
+          status = isScheduleDismissed(sessionId, t.taskId, authority?.dismissedSchedules)
+            ? 'cancelled'
+            : 'completed';
         }
       } else if (status === 'running') {
         // When OS process inspection is authoritative, any shell task whose OS process is
@@ -1881,8 +1917,12 @@ export async function inspectSessionsActivity(
       const tracked = trackedBySession.get(sid);
       if (tracked) {
         for (const t of tracked) {
-          if (t.isSchedule && isTrackedScheduleActive(t, auth.agentStartedAtMs)) {
+          if (
+            t.isSchedule &&
+            isTrackedScheduleActive(t, auth.agentStartedAtMs, authority?.dismissedSchedules)
+          ) {
             runningTasks += 1;
+            authority?.aliveTrackedTaskKeys?.add(`${sid}:${t.taskId}`);
           } else if (
             process.platform === 'win32' &&
             !t.isSchedule &&
@@ -1901,6 +1941,7 @@ export async function inspectSessionsActivity(
             ) !== null
           ) {
             runningTasks += 1;
+            authority?.aliveTrackedTaskKeys?.add(`${sid}:${t.taskId}`);
           }
         }
       }
@@ -1911,6 +1952,7 @@ export async function inspectSessionsActivity(
         auth.agentStartedAtMs,
         auth.agentPid,
         activePromptIds,
+        authority?.dismissedSubagents,
       );
       const runningSubagents = subagents.filter((s) => s.status === 'running').length;
       const activePrompt = activePromptIds.has(sid);
@@ -2013,13 +2055,20 @@ export async function killSessionTask(
   syncDismissScope(resolvedPid);
 
   const taskInfo = parsed?.tasks.find((t) => t.taskId === shortId || t.taskId === taskId);
-  if (taskInfo?.isSchedule) {
-    dismissedSchedules.add(`${sessionId}:${taskInfo.taskId}`);
+  const trackedTaskInfo = options?.trackedTasks?.find(
+    (t) =>
+      t.sessionId === sessionId &&
+      (t.taskId === shortId || t.taskId === taskId || t.toolCallId === taskId),
+  );
+  if (taskInfo?.isSchedule || trackedTaskInfo?.isSchedule) {
+    const resolvedScheduleId = taskInfo?.taskId ?? trackedTaskInfo?.taskId ?? shortId;
+    dismissedSchedules.add(`${sessionId}:${resolvedScheduleId}`);
     return {
       ok: true,
       killedPids: [],
       status: 'cancelled',
       alreadyExited: true,
+      isSchedule: true,
       message: 'Dismissed schedule task from active list (in-process schedule has no OS child PID)',
     };
   }

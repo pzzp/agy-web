@@ -54,6 +54,7 @@ import {
   useI18n,
   usePlatform,
   useSessions,
+  workbenchUiStore,
   writeUiPref,
 } from '@acp-components/react';
 import type { HostAgyBootstrapStatus, Platform, SidebarViewId } from '@acp-components/react';
@@ -67,7 +68,6 @@ const CACHED_WORKSPACE_SESSIONS_KEY = 'acp:cached-workspace-sessions';
 const MAX_CACHED_WORKSPACE_SESSIONS = 250;
 const SIDEBAR_WIDTH_COOKIE = 'acp_sidebar_width';
 const SIDEBAR_WIDTH_STORAGE_KEY = 'acp:ui:sidebar-width';
-const SPLIT_PANES_STORAGE_KEY = 'acp:split-panes';
 
 function readPrefWithFallback(
   cookieName: string,
@@ -291,22 +291,7 @@ function clearStalePersistedSession(sessionId: string): void {
 }
 
 function readVisibleSplitPaneSessionIds(): string[] {
-  const ids = new Set<string>();
-  try {
-    const raw = window.sessionStorage.getItem(SPLIT_PANES_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { panes?: unknown };
-      if (Array.isArray(parsed?.panes)) {
-        for (const paneId of parsed.panes) {
-          if (typeof paneId === 'string' && paneId.trim()) {
-            ids.add(paneId.trim());
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore storage / parse errors
-  }
+  const ids = new Set<string>(workbenchUiStore.getState().visiblePaneSessionIds);
   const activeSid = acpStore.getState().activeSessionId;
   if (activeSid) ids.add(activeSid);
   return Array.from(ids);

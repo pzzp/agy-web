@@ -199,6 +199,12 @@ export async function handleSessionsRoutes(
           ...(state.touchedSessionIds
             ? { touchedSessionIds: new Set(state.touchedSessionIds) }
             : {}),
+          ...(state.dismissedSchedules
+            ? { dismissedSchedules: new Set(state.dismissedSchedules) }
+            : {}),
+          ...(state.dismissedSubagents
+            ? { dismissedSubagents: new Set(state.dismissedSubagents) }
+            : {}),
         },
       );
       return jsonRes({ active }, 200, true);
@@ -239,9 +245,13 @@ export async function handleSessionsRoutes(
         preferredAgentPid: state.agentPid,
         trackedTasks: state.trackedTasks,
       });
-      ctx.daemon.notifyActivityRefresh(
-        result.ok && taskId ? { sessionId: sid, taskId } : undefined,
-      );
+      if (result.ok && result.isSchedule && taskId) {
+        await ctx.daemon.notifyDismissSchedule(sid, taskId);
+      } else {
+        ctx.daemon.notifyActivityRefresh(
+          result.ok && taskId ? { sessionId: sid, taskId } : undefined,
+        );
+      }
       return jsonRes(result, 200, true);
     } catch (err) {
       return errorRes(err, 'Failed to kill task');
@@ -257,7 +267,9 @@ export async function handleSessionsRoutes(
       if (!subagentId) return jsonRes({ ok: false, error: 'Missing subagentId' }, 400);
       const health = await ctx.daemon.queryHealth();
       const result = await dismissSessionSubagent(sid, subagentId, health.agentPid);
-      ctx.daemon.notifyDismissSubagent(sid, subagentId);
+      if (result.ok) {
+        await ctx.daemon.notifyDismissSubagent(sid, subagentId);
+      }
       return jsonRes(result, result.ok ? 200 : 400, true);
     } catch (err) {
       return errorRes(err, 'Failed to dismiss subagent');
@@ -426,6 +438,12 @@ export async function handleSessionsRoutes(
           agentStartedAtMs: state.agentStartedAtMs,
           activePromptIds: new Set(state.activePromptIds),
           ...(state.trackedTasks ? { trackedTasks: state.trackedTasks } : {}),
+          ...(state.dismissedSchedules
+            ? { dismissedSchedules: new Set(state.dismissedSchedules) }
+            : {}),
+          ...(state.dismissedSubagents
+            ? { dismissedSubagents: new Set(state.dismissedSubagents) }
+            : {}),
         }),
         200,
         true,

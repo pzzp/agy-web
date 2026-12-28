@@ -113,20 +113,19 @@ function createTransport(config: TransportConfig): AcpTransport {
 export class AcpClient {
   private connection: ProtocolConnection | null = null;
   private transport: AcpTransport | null = null;
-  private _transportConfig: TransportConfig | null = null;
   private _status: ConnectionStatus = 'disconnected';
   private _agentInfo: Implementation | null = null;
   private _capabilities: AgentCapabilities | null = null;
   private _initialization: InitializeResult | null = null;
   private _hasSession = false;
-  private _clientInfo: Implementation | undefined = undefined;
-  private protocolPreference: AcpProtocolPreference = 'v1';
 
   private sessionEventHandlers = new Set<SessionEventHandler>();
   private permissionHandler: PermissionHandler | null = null;
   private statusHandlers = new Set<(status: ConnectionStatus) => void>();
   private closeHandlers = new Set<() => void>();
   private closeNotified = false;
+  private connectEpoch = 0;
+  private inFlightConnect: Promise<void> | null = null;
   /**
    * Retained aborted controller once `disconnect()` (or close) has run so
    * `client.signal` returns an already-aborted `AbortSignal` instead of
@@ -205,14 +204,13 @@ export class AcpClient {
 
   async connect(config: TransportConfig, protocol: AcpProtocolPreference): Promise<void> {
     if (protocol !== 'v1') throw new TypeError('Agent protocol must be explicitly set to v1');
-    if (this._status === 'connecting') {
-      return;
+    if (this._status === 'connecting' && this.inFlightConnect) {
+      return this.inFlightConnect;
     }
     if (this.transport || this.connection) {
       this.disconnect();
     }
-    this._transportConfig = config;
-    this.protocolPreference = protocol;
+    const epoch = ++this.connectEpoch;
     this.closeNotified = false;
     this.disconnectController = null;
     this.setStatus('connecting');
@@ -222,6 +220,9 @@ export class AcpClient {
     this._hasSession = false;
 
     const openTransport = async (): Promise<import('../protocol').AcpWireStream> => {
+      if (this.connectEpoch !== epoch) {
+        throw new Error('Connection aborted');
+      }
       const previous = this.transport;
       this.transport = null;
       previous?.disconnect();
@@ -230,37 +231,66 @@ export class AcpClient {
       // The protocol connection drains queued notifications before signalling
       // close. Do not let a raw transport close race that final drain.
       next.onError?.((_err) => {
-        if (this.transport === next) this.setStatus('error');
+        if (this.transport === next && this.connectEpoch === epoch) this.setStatus('error');
       });
-      return next.connect();
+      const stream = await next.connect();
+      if (this.connectEpoch !== epoch) {
+        next.disconnect();
+        if (this.transport === next) this.transport = null;
+        throw new Error('Connection aborted');
+      }
+      return stream;
     };
 
-    this.connection = new ProtocolConnection({
+    const conn = new ProtocolConnection({
       createStream: openTransport,
       onSessionEvent: (event) => {
         for (const h of this.sessionEventHandlers) h(event);
       },
       onPermission: (request, signal) => this.handlePermission(request, signal),
-      onClose: () => this.notifyClosed(),
+      onClose: () => {
+        if (this.connectEpoch === epoch) this.notifyClosed();
+      },
       services: { host: this.host, agentId: this.agentId },
       protocol,
     });
-    try {
-      await this.connection.connect();
-    } catch (err) {
-      if (!this.disconnectController) {
-        this.disconnectController = new AbortController();
+    this.connection = conn;
+
+    const connectPromise: Promise<void> = (async () => {
+      try {
+        await conn.connect();
+        if (this.connectEpoch !== epoch) {
+          conn.close();
+          if (this.connection === conn) this.connection = null;
+          throw new Error('Connection aborted');
+        }
+      } catch (err) {
+        if (this.connectEpoch !== epoch) {
+          conn.close();
+          if (this.connection === conn) this.connection = null;
+          throw err;
+        }
+        if (!this.disconnectController) {
+          this.disconnectController = new AbortController();
+        }
+        if (!this.disconnectController.signal.aborted) {
+          this.disconnectController.abort();
+        }
+        conn.close();
+        this.transport?.disconnect();
+        this.setStatus('error');
+        this.transport = null;
+        if (this.connection === conn) this.connection = null;
+        throw err;
+      } finally {
+        if (this.connectEpoch === epoch) {
+          this.inFlightConnect = null;
+        }
       }
-      if (!this.disconnectController.signal.aborted) {
-        this.disconnectController.abort();
-      }
-      this.connection?.close();
-      this.transport?.disconnect();
-      this.setStatus('error');
-      this.transport = null;
-      this.connection = null;
-      throw err;
-    }
+    })();
+
+    this.inFlightConnect = connectPromise;
+    return connectPromise;
   }
 
   /**
@@ -279,7 +309,6 @@ export class AcpClient {
   async initialize(clientInfo?: Implementation): Promise<InitializeResult> {
     if (!this.connection) throw new Error('Not connected');
 
-    this._clientInfo = clientInfo;
     const res = await this.connection.initialize(clientInfo);
     this._initialization = res;
     this._agentInfo = res.agentInfo ?? null;
@@ -367,6 +396,8 @@ export class AcpClient {
   }
 
   disconnect(): void {
+    this.connectEpoch++;
+    this.inFlightConnect = null;
     if (!this.disconnectController) {
       this.disconnectController = new AbortController();
     }
@@ -385,15 +416,5 @@ export class AcpClient {
   private requireAdapter() {
     if (!this.connection) throw new Error('Not connected');
     return this.connection.current;
-  }
-
-  async reconnectWithEnv(_additionalEnv: Record<string, string>): Promise<InitializeResult> {
-    if (!this._transportConfig) throw new Error('Not connected');
-    this.disconnect();
-    // Reset status so connect() allows reconnection
-    this._status = 'disconnected';
-
-    await this.connect(this._transportConfig, this.protocolPreference);
-    return this.initialize(this._clientInfo);
   }
 }

@@ -1561,7 +1561,7 @@ const Pane = memo(function Pane({
                 <ShareAltOutlined />
               </button>
             )}
-            {supportsFork && (
+            {supportsFork && effectiveSubagentPath.length === 0 && (
               <button
                 type="button"
                 className={styles.acpSplitPaneBtn}
@@ -2376,7 +2376,24 @@ export function SessionPanes({
     setPanes(survivor);
     setWidths(nextWidths);
     setActivePane(nextActive);
-  }, [sessionIdSet, sessionId, createPaneEntry]);
+
+    const nextActiveSessionId = survivor[nextActive]?.sessionId;
+    if (nextActiveSessionId && acpStore.getState().activeSessionId !== nextActiveSessionId) {
+      prevSessionIdRef.current = nextActiveSessionId;
+      setActiveSession(nextActiveSessionId);
+    }
+  }, [sessionIdSet, sessionId, createPaneEntry, setActiveSession]);
+
+  // Publish visible pane session IDs to workbenchUiStore so host reconnect/sync
+  // callers do not couple to SessionPanes' private sessionStorage key.
+  useEffect(() => {
+    workbenchUiStore
+      .getState()
+      .setVisiblePaneSessionIds(panes.map((p) => p.sessionId));
+    return () => {
+      workbenchUiStore.getState().setVisiblePaneSessionIds([]);
+    };
+  }, [panes]);
 
   // Eagerly hydrate cached IndexedDB snapshots for visible panes so page
   // reloads paint immediately even before the WebSocket handshake completes.
@@ -2492,17 +2509,26 @@ export function SessionPanes({
           ? prevActive - 1
           : Math.min(prevActive, Math.max(0, nextPanes.length - 1));
 
+      panesRef.current = nextPanes;
+      widthsRef.current = nextWidths;
+      activePaneRef.current = nextActive;
       setPanes(nextPanes);
       setWidths(nextWidths);
       setActivePane(nextActive);
 
       const nextActiveSessionId = nextPanes[nextActive]?.sessionId;
-      if (nextActiveSessionId && nextActiveSessionId !== prevSessionIdRef.current) {
-        prevSessionIdRef.current = nextActiveSessionId;
-        setActiveSession(nextActiveSessionId);
+      if (nextActiveSessionId) {
+        if (
+          nextActiveSessionId !== prevSessionIdRef.current ||
+          acpStore.getState().activeSessionId !== nextActiveSessionId
+        ) {
+          prevSessionIdRef.current = nextActiveSessionId;
+          setActiveSession(nextActiveSessionId);
+        }
+        loadPaneSessionIfNeeded(nextActiveSessionId);
       }
     },
-    [setActiveSession],
+    [setActiveSession, loadPaneSessionIfNeeded],
   );
 
   const focusPane = useCallback(

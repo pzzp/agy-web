@@ -100,6 +100,26 @@ export function appendPartBlockToMessages(
   ];
 }
 
+export function extractStepsPlan(
+  toolCall: ToolCallUpdate,
+): Array<{ content: string; priority: string; status: string }> | null {
+  const name = toolCall.name ?? '';
+  const title = toolCall.title ?? '';
+  if (name !== 'update_steps' && title !== 'Run update_steps') return null;
+  const input = (toolCall.rawInput ?? (toolCall as Record<string, unknown>).args) as
+    | { steps?: Array<{ title?: unknown; status?: unknown }> }
+    | undefined;
+  if (!input || !Array.isArray(input.steps)) return null;
+  const entries: Array<{ content: string; priority: string; status: string }> = [];
+  for (const step of input.steps) {
+    if (!step || typeof step.title !== 'string') continue;
+    const rawStatus = typeof step.status === 'string' ? step.status : 'pending';
+    const status = rawStatus === 'done' ? 'completed' : rawStatus;
+    entries.push({ content: step.title, priority: 'medium', status });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
 export function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
   const { title, kind, status, content, locations, canCancel, ...rest } = update;
   return {
@@ -439,6 +459,15 @@ export function materializeUpdatesToMessages(
           options.orphanToolCallUpdates.set(
             toolCallId,
             prev ? mergeToolCallPatch(prev, patch) : { ...patch },
+          );
+        }
+        const stepPlan = extractStepsPlan(update.toolCall);
+        if (stepPlan) {
+          messages = upsertPlanInMessages(
+            messages,
+            { type: 'plan', plan: stepPlan },
+            () => nextId('plan'),
+            0,
           );
         }
         break;

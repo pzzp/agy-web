@@ -2,9 +2,13 @@ import { AcpClient } from './client/AcpClient';
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, SessionEvent, SessionId, ToolCallUpdate } from './types';
+import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, SessionEvent, SessionId } from './types';
 import { mergeMetadata } from './protocol/metadata';
-import { messageHasTextBlock, toolCallPatch } from './utils/replayUpdates';
+import {
+  extractStepsPlan,
+  messageHasTextBlock,
+  toolCallPatch,
+} from './utils/replayUpdates';
 import {
   getClientTabId,
   probeAgentConfigOptions,
@@ -36,24 +40,6 @@ const BATCH_WINDOW_MS = 16; // ~1 frame at 60 fps — imperceptible delay, align
 /** Check whether a ContentBlock is a plain text block (suitable for batching). */
 function isTextBlock(block: ContentBlock): block is ContentBlock & { type: 'text'; text: string } {
   return block.type === 'text' && !('annotations' in block && block.annotations != null);
-}
-
-function extractStepsPlan(toolCall: ToolCallUpdate): Array<{ content: string; priority: string; status: string }> | null {
-  const name = toolCall.name ?? '';
-  const title = toolCall.title ?? '';
-  if (name !== 'update_steps' && title !== 'Run update_steps') return null;
-  const input = (toolCall.rawInput ?? (toolCall as Record<string, unknown>).args) as
-    | { steps?: Array<{ title?: unknown; status?: unknown }> }
-    | undefined;
-  if (!input || !Array.isArray(input.steps)) return null;
-  const entries: Array<{ content: string; priority: string; status: string }> = [];
-  for (const step of input.steps) {
-    if (!step || typeof step.title !== 'string') continue;
-    const rawStatus = typeof step.status === 'string' ? step.status : 'pending';
-    const status = rawStatus === 'done' ? 'completed' : rawStatus;
-    entries.push({ content: step.title, priority: 'medium', status });
-  }
-  return entries.length > 0 ? entries : null;
 }
 
 export interface HostActivityEntry {
@@ -115,6 +101,7 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
   // 某个 session 频繁触发 tool_call 不会再把其他 session 正在累积的文本提前冲掉。
   interface ChunkBatch {
     messageId: string;
+    protocolMessageId?: string;
     role: 'agent' | 'user';
     /** Whether this batch targets `appendContent` or `appendThought`. */
     batchType: 'content' | 'thought';
@@ -166,6 +153,17 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
       } else {
         store.appendThought(sessionId, batch.messageId, batch.role, block);
       }
+      if (batch.protocolMessageId) {
+        const msg = sessionStore
+          .getState()
+          .sessions.get(sessionId)
+          ?.messages.find((m) => m.id === batch.messageId);
+        if (msg && msg.protocolMessageId !== batch.protocolMessageId) {
+          store.updateMessage(sessionId, batch.messageId, {
+            protocolMessageId: batch.protocolMessageId,
+          });
+        }
+      }
     }
     batcher.buffer.clear();
   }
@@ -186,6 +184,7 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
     role: 'agent' | 'user',
     batchType: 'content' | 'thought',
     text: string,
+    protocolMessageId?: string,
   ): void {
     let batcher = batchers.get(sessionId);
     if (!batcher) {
@@ -197,8 +196,15 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
     const existing = batcher.buffer.get(key);
     if (existing) {
       existing.mergedText += text;
+      if (protocolMessageId) existing.protocolMessageId = protocolMessageId;
     } else {
-      batcher.buffer.set(key, { messageId, role, batchType, mergedText: text });
+      batcher.buffer.set(key, {
+        messageId,
+        ...(protocolMessageId ? { protocolMessageId } : {}),
+        role,
+        batchType,
+        mergedText: text,
+      });
     }
     scheduleFlush(sessionId, batcher);
   }
@@ -672,13 +678,26 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
               // committed user bubble, and the first agent reply into one paint frame.
               if (thought) store.appendThought(sessionId, id, role, update.content);
               else store.appendContent(sessionId, id, role, update.content);
+              if (messageId) {
+                store.updateMessage(sessionId, id, { protocolMessageId: messageId });
+              }
             } else {
-              enqueueTextChunk(sessionId, id, role, thought ? 'thought' : 'content', update.content.text);
+              enqueueTextChunk(
+                sessionId,
+                id,
+                role,
+                thought ? 'thought' : 'content',
+                update.content.text,
+                messageId,
+              );
             }
           } else {
             flushSessionBatcher(sessionId);
             if (thought) store.appendThought(sessionId, id, role, update.content);
             else store.appendContent(sessionId, id, role, update.content);
+            if (messageId) {
+              store.updateMessage(sessionId, id, { protocolMessageId: messageId });
+            }
           }
           break;
         }
@@ -789,7 +808,8 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
       }
       case 'notice':
         flushSessionBatcher(sessionId);
-        store.addMessage(sessionId, { id: generateMsgId(), role: 'agent', timestamp: Date.now(),
+        clearMsgIdCache(sessionId, 'user', 'agent', 'thought');
+        store.addMessage(sessionId, { id: generateMsgId(), role: 'system', timestamp: Date.now(),
           parts: [{ type: 'notice', title: update.title, description: update.description, severity: update.severity }] });
         break;
       case 'subagent':
@@ -930,7 +950,30 @@ export function createAcpProvider(
     return unsubClose;
   }
 
+  let destroyed = false;
+  const connectEpochByAgent = new Map<string, number>();
+
+  function isCurrentAgentAttempt(agentId: string, epoch: number): boolean {
+    return !destroyed && connectEpochByAgent.get(agentId) === epoch;
+  }
+
   async function connectAgent(config: AgentConfig): Promise<void> {
+    if (destroyed) return;
+    const epoch = (connectEpochByAgent.get(config.id) ?? 0) + 1;
+    connectEpochByAgent.set(config.id, epoch);
+
+    // Tear down any prior connection for this agent before replacing it.
+    const oldCleanup = scopedCleanupFns.get(config.id);
+    if (oldCleanup) {
+      oldCleanup();
+      scopedCleanupFns.delete(config.id);
+    }
+    const oldClient = scopedClientRegistry.get(config.id);
+    if (oldClient) {
+      oldClient.disconnect();
+      scopedClientRegistry.delete(config.id);
+    }
+
     scopedConfigRegistry.set(config.id, config);
     const client = new AcpClient(host, config.id);
 
@@ -939,6 +982,7 @@ export function createAcpProvider(
 
     // Status handler
     const unsubStatus = client.onStatusChange((status) => {
+      if (!isCurrentAgentAttempt(config.id, epoch)) return;
       acpStore.getState().updateAgent(config.id, { status });
     });
 
@@ -948,37 +992,65 @@ export function createAcpProvider(
     // Permission handler (also wires the `onClose` reject-all cleanup)
     const unsubPermission = scopedSetupPermissionHandler(client);
 
-    scopedCleanupFns.set(config.id, () => {
+    const cleanup = () => {
       unsubStatus();
       unsubSession();
       unsubPermission();
-    });
+    };
+    scopedCleanupFns.set(config.id, cleanup);
 
-    // Connect and initialize
-    await client.connect(config.transport, config.protocol);
-    const initRes = await client.initialize(config.clientInfo);
+    const teardownThisAttempt = () => {
+      cleanup();
+      if (scopedCleanupFns.get(config.id) === cleanup) {
+        scopedCleanupFns.delete(config.id);
+      }
+      client.disconnect();
+      if (scopedClientRegistry.get(config.id) === client) {
+        scopedClientRegistry.delete(config.id);
+      }
+    };
 
-    const bridgeMeta = (
-      initRes._meta as { acpBridge?: { epoch?: unknown; incrementalSync?: unknown } } | null | undefined
-    )?.acpBridge;
-    if (bridgeMeta?.incrementalSync === true && typeof client.extNotification === 'function') {
-      void client.extNotification('_acp/client/register', { clientId: getClientTabId() }).catch(() => {});
+    try {
+      // Connect and initialize
+      await client.connect(config.transport, config.protocol);
+      if (!isCurrentAgentAttempt(config.id, epoch)) {
+        teardownThisAttempt();
+        return;
+      }
+      const initRes = await client.initialize(config.clientInfo);
+      if (!isCurrentAgentAttempt(config.id, epoch)) {
+        teardownThisAttempt();
+        return;
+      }
+
+      const bridgeMeta = (
+        initRes._meta as { acpBridge?: { epoch?: unknown; incrementalSync?: unknown } } | null | undefined
+      )?.acpBridge;
+      if (bridgeMeta?.incrementalSync === true && typeof client.extNotification === 'function') {
+        void client.extNotification('_acp/client/register', { clientId: getClientTabId() }).catch(() => {});
+      }
+
+      acpStore.getState().updateAgent(config.id, {
+        agentInfo: client.agentInfo,
+        capabilities: client.capabilities,
+        status: 'connected',
+        authMethods: initRes.authMethods ?? [],
+        protocolVersion: client.protocolVersion ?? undefined,
+        hasSession: client.hasSession,
+      });
+
+      if (!acpStore.getState().agents.get(config.id)?.configOptions?.length) {
+        void probeAgentConfigOptions(client, config.id);
+      }
+
+      console.log(`Agent ${config.id} connected successfully.`);
+    } catch (err) {
+      teardownThisAttempt();
+      if (isCurrentAgentAttempt(config.id, epoch)) {
+        acpStore.getState().updateAgent(config.id, { status: 'error' });
+      }
+      throw err;
     }
-
-    acpStore.getState().updateAgent(config.id, {
-      agentInfo: client.agentInfo,
-      capabilities: client.capabilities,
-      status: 'connected',
-      authMethods: initRes.authMethods ?? [],
-      protocolVersion: client.protocolVersion ?? undefined,
-      hasSession: client.hasSession,
-    });
-
-    if (!acpStore.getState().agents.get(config.id)?.configOptions?.length) {
-      void probeAgentConfigOptions(client, config.id);
-    }
-
-    console.log(`Agent ${config.id} connected successfully.`);
   }
 
   let ready = false;
@@ -1054,9 +1126,9 @@ export function createAcpProvider(
   Promise.allSettled(agents.map((config) =>
     connectAgent(config).catch((err) => {
       console.error(`Agent ${config.id} connection failed:`, err);
-      acpStore.getState().updateAgent(config.id, { status: 'error' });
     })
   )).then(() => {
+    if (destroyed) return;
     ready = true;
     notify();
     // Refresh sessions for all existing workspaces once agents are connected,
@@ -1139,6 +1211,7 @@ export function createAcpProvider(
       cleanup();
       scopedCleanupFns.delete(agentId);
     }
+    connectEpochByAgent.delete(agentId);
     scopedConfigRegistry.delete(agentId);
     listedCwdsByAgent.delete(agentId);
 
@@ -1150,6 +1223,7 @@ export function createAcpProvider(
   }
 
   async function reconnectAgent(agentId: string, options?: ReconnectAgentOptions): Promise<void> {
+    if (destroyed) return;
     const config = scopedConfigRegistry.get(agentId);
     if (!config) return;
 
@@ -1160,38 +1234,13 @@ export function createAcpProvider(
       }
     }
 
-    const prevClient = scopedClientRegistry.get(agentId);
-    if (prevClient) {
-      prevClient.disconnect();
-      scopedClientRegistry.delete(agentId);
-    }
-    const prevCleanup = scopedCleanupFns.get(agentId);
-    if (prevCleanup) {
-      prevCleanup();
-      scopedCleanupFns.delete(agentId);
-    }
-
     // Old transport/socket subscriptions are gone; force non-reloaded sessions
     // to run `session/load` again when selected so bridge subscriptions &
     // pending permissions re-attach cleanly.
     acpStore.getState().markSessionsUnloaded(undefined, agentId);
     acpStore.getState().updateAgent(agentId, { status: 'connecting' });
-    try {
-      await connectAgent(config);
-    } catch (err) {
-      const partialCleanup = scopedCleanupFns.get(agentId);
-      if (partialCleanup) {
-        partialCleanup();
-        scopedCleanupFns.delete(agentId);
-      }
-      const partial = scopedClientRegistry.get(agentId);
-      if (partial) {
-        partial.disconnect();
-        scopedClientRegistry.delete(agentId);
-      }
-      acpStore.getState().updateAgent(agentId, { status: 'error' });
-      throw err;
-    }
+    await connectAgent(config);
+    if (destroyed) return;
 
     rebindAllQueuedPromptClients((id) => scopedClientRegistry.get(id));
 
@@ -1232,6 +1281,8 @@ export function createAcpProvider(
       return () => { listeners.delete(fn); };
     },
     destroy() {
+      destroyed = true;
+      connectEpochByAgent.clear();
       unsubWorkspace();
       for (const [, client] of scopedClientRegistry) client.disconnect();
       for (const [, cleanup] of scopedCleanupFns) cleanup();

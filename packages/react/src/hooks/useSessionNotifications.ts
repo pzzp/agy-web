@@ -149,7 +149,40 @@ export function useSessionNotifications(): void {
       }
     };
 
-    const unsubSess = sessionStore.subscribe(evaluate);
+    // Fast-path signature so streaming text/thought chunks in `sessionStore`
+    // short-circuit without scanning activity/titles on every incoming token.
+    let lastSessionNotifySig = '';
+    const computeSessionNotifySig = (sessions: ReadonlyMap<string, {
+      isStreaming: boolean;
+      isLoadingHistory: boolean;
+      pendingPermissions: readonly unknown[];
+      subagents: ReadonlyMap<string, { state?: { state?: string } | null }>;
+    }>): string => {
+      const parts: string[] = [];
+      for (const [sid, data] of sessions) {
+        let activeSub = false;
+        for (const sub of data.subagents.values()) {
+          if (sub.state?.state === 'running' || sub.state?.state === 'requires_action') {
+            activeSub = true;
+            break;
+          }
+        }
+        const perms = data.pendingPermissions.length;
+        if (data.isStreaming || data.isLoadingHistory || perms > 0 || activeSub) {
+          parts.push(
+            `${sid}:${data.isStreaming ? 1 : 0}:${data.isLoadingHistory ? 1 : 0}:${perms}:${activeSub ? 1 : 0}`,
+          );
+        }
+      }
+      return parts.join('|');
+    };
+
+    const unsubSess = sessionStore.subscribe((state) => {
+      const nextSig = computeSessionNotifySig(state.sessions);
+      if (nextSig === lastSessionNotifySig) return;
+      lastSessionNotifySig = nextSig;
+      evaluate();
+    });
     const unsubAct = sessionActivityStore.subscribe(evaluate);
     const unsubAcp = acpStore.subscribe(() => {
       const state = acpStore.getState();

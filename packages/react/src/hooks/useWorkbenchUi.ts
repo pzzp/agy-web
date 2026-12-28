@@ -68,7 +68,17 @@ const WORK_DETAILS_ORDER: readonly WorkDetailsMode[] = [
 const SESSION_TERMINALS_STORAGE_KEY = 'acp:session-terminals:v1';
 const SESSION_FILE_PANELS_STORAGE_KEY = 'acp:session-files:v1';
 const MAX_PERSISTED_TERMINAL_SESSIONS = 40;
+const MAX_MOUNTED_TERMINAL_SESSIONS = 8;
 const MAX_PERSISTED_FILE_SESSIONS = 40;
+
+function touchMountedTerminalSession(mounted: readonly string[], key: string): string[] {
+  const without = mounted.filter((k) => k !== key);
+  without.push(key);
+  if (without.length > MAX_MOUNTED_TERMINAL_SESSIONS) {
+    return without.slice(without.length - MAX_MOUNTED_TERMINAL_SESSIONS);
+  }
+  return without;
+}
 const MAX_PERSISTED_OPEN_FILES = 30;
 const MAX_PERSISTED_EXPANDED_DIRS = 100;
 const WEB_CUSTOM_PROMPT_STORAGE_KEY = 'acp:ui:web-custom-prompt';
@@ -396,6 +406,7 @@ export interface WorkbenchUiState {
   activeWorkbenchView: string;
   sessionTerminals: Record<string, SessionTerminalState>;
   mountedTerminalSessions: string[];
+  visiblePaneSessionIds: string[];
   sessionFilePanels: Record<string, SessionFilePanelState>;
   chatSearchRequest: ChatSearchRequest | null;
   composerInsert: ComposerInsertRequest | null;
@@ -410,6 +421,7 @@ export interface WorkbenchUiState {
 
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebarCollapsed: () => void;
+  setVisiblePaneSessionIds: (ids: string[]) => void;
   setRightPanelOpen: (open: boolean) => void;
   setRightPanelTab: (tab: RightPanelTabId) => void;
   openRightPanel: (tab?: RightPanelTabId) => void;
@@ -485,6 +497,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
   activeWorkbenchView: 'sessions',
   sessionTerminals: initialSessionTerminals,
   mountedTerminalSessions: [],
+  visiblePaneSessionIds: [],
   sessionFilePanels: initialSessionFilePanels,
   chatSearchRequest: null,
   composerInsert: null,
@@ -510,6 +523,11 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     const next = !get().sidebarCollapsed;
     writeUiPref('acp_sidebar_collapsed', 'acp:ui:sidebar-collapsed', next ? '1' : '0');
     set({ sidebarCollapsed: next });
+  },
+  setVisiblePaneSessionIds: (ids) => {
+    const prev = get().visiblePaneSessionIds;
+    if (prev.length === ids.length && prev.every((v, i) => v === ids[i])) return;
+    set({ visiblePaneSessionIds: ids });
   },
 
   setSessionRightPanelOpen: (sessionId, open) => {
@@ -715,32 +733,36 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
 
   ensureSessionTerminalMounted: (sessionId) => {
     const key = resolveTerminalSessionKey(sessionId);
-    set((s) =>
-      s.mountedTerminalSessions.includes(key)
-        ? s
-        : {
-            mountedTerminalSessions: [...s.mountedTerminalSessions, key],
-          },
-    );
+    set((s) => {
+      const next = touchMountedTerminalSession(s.mountedTerminalSessions, key);
+      if (
+        next.length === s.mountedTerminalSessions.length &&
+        next.every((v, i) => v === s.mountedTerminalSessions[i])
+      ) {
+        return s;
+      }
+      return { mountedTerminalSessions: next };
+    });
   },
 
   setSessionTerminalOpen: (sessionId, open) => {
     const key = resolveTerminalSessionKey(sessionId);
     const state = get();
     const prevEntry = state.sessionTerminals[key] ?? EMPTY_SESSION_TERMINAL_STATE;
-    const nextMounted =
-      open && !state.mountedTerminalSessions.includes(key)
-        ? [...state.mountedTerminalSessions, key]
-        : state.mountedTerminalSessions;
     const nextMap = { ...state.sessionTerminals };
+    let nextMounted = state.mountedTerminalSessions;
     if (!open && prevEntry.tabs.length === 0) {
       delete nextMap[key];
+      nextMounted = state.mountedTerminalSessions.filter((k) => k !== key);
     } else {
       nextMap[key] = {
         ...prevEntry,
         open,
         updatedAt: Date.now(),
       };
+      if (open) {
+        nextMounted = touchMountedTerminalSession(state.mountedTerminalSessions, key);
+      }
     }
     writeSessionTerminalsState(nextMap);
     set({
@@ -777,8 +799,10 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       return;
     }
     const nextMap = { ...state.sessionTerminals };
+    let nextMounted = state.mountedTerminalSessions;
     if (!nextOpen && tabs.length === 0) {
       delete nextMap[key];
+      nextMounted = state.mountedTerminalSessions.filter((k) => k !== key);
     } else {
       nextMap[key] = {
         open: nextOpen,
@@ -786,12 +810,11 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
         activeTabId: resolvedActive,
         updatedAt: Date.now(),
       };
+      if (tabs.length > 0) {
+        nextMounted = touchMountedTerminalSession(state.mountedTerminalSessions, key);
+      }
     }
     writeSessionTerminalsState(nextMap);
-    const nextMounted =
-      tabs.length > 0 && !state.mountedTerminalSessions.includes(key)
-        ? [...state.mountedTerminalSessions, key]
-        : state.mountedTerminalSessions;
     set({
       sessionTerminals: nextMap,
       mountedTerminalSessions: nextMounted,

@@ -58,7 +58,6 @@ interface CoalescableChunk {
   sessionId: string;
   sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk';
   messageId?: string;
-  protocolVersion?: unknown;
   meta?: unknown;
   parts: string[];
   totalLength: number;
@@ -178,9 +177,23 @@ function extractCoalescableChunk(
     if (
       key !== 'sessionId' &&
       key !== 'update' &&
-      key !== 'protocolVersion' &&
       !(allowMeta && key === '_meta')
     ) {
+      return null;
+    }
+  }
+  if (allowMeta && params._meta !== undefined) {
+    // Only coalesce chunks whose `_meta` contains solely the bridge-injected
+    // `acpSync` cursor; preserve any agent-supplied `_meta` fields verbatim.
+    if (
+      !params._meta ||
+      typeof params._meta !== 'object' ||
+      Array.isArray(params._meta)
+    ) {
+      return null;
+    }
+    const metaKeys = Object.keys(params._meta as Record<string, unknown>);
+    if (metaKeys.length !== 1 || metaKeys[0] !== 'acpSync') {
       return null;
     }
   }
@@ -208,7 +221,6 @@ function extractCoalescableChunk(
     sessionId: params.sessionId,
     sessionUpdate,
     ...(update.messageId !== undefined ? { messageId: update.messageId } : {}),
-    ...(params.protocolVersion !== undefined ? { protocolVersion: params.protocolVersion } : {}),
     ...(allowMeta && params._meta !== undefined ? { meta: params._meta } : {}),
     parts: [content.text],
     totalLength: content.text.length,
@@ -236,7 +248,6 @@ function serializeCoalescableChunk(c: CoalescableChunk): string {
   };
   const params: Record<string, unknown> = {
     sessionId: c.sessionId,
-    ...(c.protocolVersion !== undefined ? { protocolVersion: c.protocolVersion } : {}),
     update,
     ...(c.meta !== undefined ? { _meta: c.meta } : {}),
   };
@@ -367,9 +378,7 @@ export function partitionCachedUpdatesIntoRounds(
       const shouldStartNew =
         !current ||
         current.hasAgentActivity ||
-        (messageId !== undefined &&
-          current.userMessageId !== undefined &&
-          messageId !== current.userMessageId) ||
+        (current.entries.length > 0 && current.userMessageId !== messageId) ||
         (messageId === undefined && current.userHasText);
 
       const r = shouldStartNew ? startRound() : current;
@@ -492,7 +501,6 @@ export function coalesceDeltaLinesForSync(lines: readonly string[]): string[] {
       pending.sessionId === chunk.sessionId &&
       pending.sessionUpdate === chunk.sessionUpdate &&
       pending.messageId === chunk.messageId &&
-      pending.protocolVersion === chunk.protocolVersion &&
       pending.totalLength + text.length <= MAX_COALESCED_CHUNK_CHARS
     ) {
       pending.parts.push(text);
@@ -572,11 +580,12 @@ export class PersistentAcpBridge {
     { sessionId: string; loadGeneration: number }
   >();
   private readonly loadingSessionByBridgeId = new Map<number, string>();
-  private readonly socketProtocolVersion = new Map<BridgeSocket, number>();
   private readonly socketClientId = new Map<BridgeSocket, string>();
   private readonly touchedSessionIds = new Set<string>();
   private readonly toolCallMetaBySession = new Map<string, Map<string, TrackedToolCallMeta>>();
   private readonly trackedTasksBySession = new Map<string, Map<string, TrackedAcpTask>>();
+  private readonly dismissedSchedules = new Set<string>();
+  private readonly dismissedSubagents = new Set<string>();
   private readonly subagentWatchers = new Map<string, FSWatcher>();
   private agentStartedAtMs: number | null = null;
   private activityTimer: ReturnType<typeof setInterval> | null = null;
@@ -586,7 +595,6 @@ export class PersistentAcpBridge {
   private lastActivityJson = '{}';
   private lastActivitySnapshot: Record<string, SessionActivitySummary> = {};
   private bridgeEpoch = randomUUID();
-  private negotiatedProtocolVersion: number | null = null;
   private lastActiveWs: BridgeSocket | null = null;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -624,9 +632,8 @@ export class PersistentAcpBridge {
         // Ignore already exited
       }
     }
-    if (this.clients.size > 0 && this.isAgentInstalled()) {
-      this.ensureProcess();
-    }
+    // `resetProcessState` closes connected sockets with 1012 so tabs reconnect
+    // cleanly and run `initialize` against the fresh agent process.
   }
 
   getAgentStartedAtMs(): number | null {
@@ -635,6 +642,27 @@ export class PersistentAcpBridge {
 
   getTouchedSessionIds(): string[] {
     return Array.from(this.touchedSessionIds);
+  }
+
+  dismissSchedule(sessionId: string, taskId: string): void {
+    const shortId = normalizeShortTaskId(taskId);
+    if (!sessionId || !shortId) return;
+    this.dismissedSchedules.add(`${sessionId}:${shortId}`);
+    this.removeTrackedTask(sessionId, shortId);
+  }
+
+  dismissSubagent(sessionId: string, subagentId: string): void {
+    const clean = subagentId.trim();
+    if (!sessionId || !clean) return;
+    this.dismissedSubagents.add(`${sessionId}:${clean}`);
+  }
+
+  getDismissedSchedules(): string[] {
+    return Array.from(this.dismissedSchedules);
+  }
+
+  getDismissedSubagents(): string[] {
+    return Array.from(this.dismissedSubagents);
   }
 
   getTrackedTasks(): TrackedAcpTask[] {
@@ -783,6 +811,11 @@ export class PersistentAcpBridge {
         const logMatch = outputText.match(/^Task logs are available at:\s*file:\/\/([^\s\n]+)/m);
         const rawDesc = descMatch?.[1]?.trim() ?? '';
         const isSchedule = Boolean(meta?.isSchedule || /^(?:Timer|Cron):/i.test(rawDesc));
+        // On Linux, `/proc` `liveTasks` is authoritative for shell commands;
+        // only track schedules cross-platform and non-schedule commands on win32.
+        if (!isSchedule && process.platform !== 'win32') {
+          return;
+        }
         const now = Date.now();
         const expiresAtMs =
           isSchedule && meta?.durationSeconds !== undefined
@@ -818,7 +851,9 @@ export class PersistentAcpBridge {
     }
   }
 
-  async getLiveActivitySnapshot(): Promise<Record<string, SessionActivitySummary>> {
+  async getLiveActivitySnapshot(
+    aliveTrackedTaskKeys?: Set<string>,
+  ): Promise<Record<string, SessionActivitySummary>> {
     return inspectSessionsActivity(
       [],
       new Set(this.getActivePromptSessionIds()),
@@ -828,6 +863,9 @@ export class PersistentAcpBridge {
         agentStartedAtMs: this.getAgentStartedAtMs(),
         trackedTasks: this.getTrackedTasks(),
         touchedSessionIds: this.touchedSessionIds,
+        dismissedSchedules: this.dismissedSchedules,
+        dismissedSubagents: this.dismissedSubagents,
+        ...(aliveTrackedTaskKeys ? { aliveTrackedTaskKeys } : {}),
       },
     );
   }
@@ -907,17 +945,20 @@ export class PersistentAcpBridge {
     }
     this.activityBroadcastInFlight = true;
     try {
-      const snapshot = await this.getLiveActivitySnapshot();
-      // Reconcile & evict finished tracked non-schedule tasks and idle session
-      // metadata so completed background jobs never lock the 2s monitor on forever.
+      const aliveTrackedTaskKeys = new Set<string>();
+      const snapshot = await this.getLiveActivitySnapshot(aliveTrackedTaskKeys);
+      // Reconcile & evict finished tracked tasks per taskId so completed
+      // Windows background jobs or expired/dismissed schedules never leak or
+      // lock the 2s monitor on forever when sibling tasks remain active.
       const nowMs = Date.now();
       for (const [sid, taskMap] of this.trackedTasksBySession) {
-        const act = snapshot[sid];
-        const sessionHasRunningTasks = Boolean(act && act.runningTasks > 0);
         for (const [tid, task] of taskMap) {
+          const taskKey = `${sid}:${tid}`;
           if (task.expiresAtMs !== undefined && task.expiresAtMs <= nowMs) {
             taskMap.delete(tid);
-          } else if (!task.isSchedule && !sessionHasRunningTasks && nowMs - task.createdAtMs >= 5000) {
+          } else if (task.isSchedule && this.dismissedSchedules.has(taskKey)) {
+            taskMap.delete(tid);
+          } else if (!task.isSchedule && !aliveTrackedTaskKeys.has(taskKey) && nowMs - task.createdAtMs >= 5000) {
             taskMap.delete(tid);
           }
         }
@@ -1131,7 +1172,6 @@ export class PersistentAcpBridge {
       prev.sessionId === next.sessionId &&
       prev.sessionUpdate === next.sessionUpdate &&
       prev.messageId === next.messageId &&
-      prev.protocolVersion === next.protocolVersion &&
       prev.totalLength + next.totalLength <= MAX_COALESCED_CHUNK_CHARS
     );
   }
@@ -1340,7 +1380,6 @@ export class PersistentAcpBridge {
     }
     this.initialized = false;
     this.initPromise = null;
-    this.negotiatedProtocolVersion = null;
     this.bridgeEpoch = randomUUID();
     this.failPending(reason);
     this.pendingAgentRequests.clear();
@@ -1350,6 +1389,8 @@ export class PersistentAcpBridge {
     this.touchedSessionIds.clear();
     this.toolCallMetaBySession.clear();
     this.trackedTasksBySession.clear();
+    this.dismissedSchedules.clear();
+    this.dismissedSubagents.clear();
     this.closeAllSubagentWatchers();
     this.agentStartedAtMs = null;
     for (const cache of this.sessionCaches.values()) {
@@ -1364,6 +1405,7 @@ export class PersistentAcpBridge {
       cache.loadingWs = null;
       cache.roundIndexCacheKey = null;
       cache.roundIndexCache = null;
+      cache.lastBroadcastConfigSig = null;
       for (const waiter of cache.loadingWaiters) {
         if (waiter.ws.readyState === SOCKET_OPEN) {
           waiter.ws.send(
@@ -1400,6 +1442,18 @@ export class PersistentAcpBridge {
       this.proc = null;
     }
     this.scheduleActivityBroadcast(true);
+    // Close all attached sockets with 1012 (Service Restart) so browsers
+    // reconnect cleanly, re-run `initialize` against the fresh `agy acp`,
+    // receive the new `bridgeEpoch`, and reload visible sessions.
+    for (const client of Array.from(this.clients)) {
+      if (client.readyState === SOCKET_OPEN) {
+        try {
+          client.close(1012, reason);
+        } catch {
+          // Ignore already-closing sockets
+        }
+      }
+    }
   }
 
   attach(ws: BridgeSocket): void {
@@ -1431,7 +1485,6 @@ export class PersistentAcpBridge {
 
     const detach = () => {
       this.clients.delete(ws);
-      this.socketProtocolVersion.delete(ws);
       this.socketClientId.delete(ws);
       if (this.lastActiveWs === ws) {
         this.lastActiveWs = this.clients.values().next().value ?? null;
@@ -1503,8 +1556,6 @@ export class PersistentAcpBridge {
     }
     this.initialized = false;
     this.initPromise = null;
-    this.negotiatedProtocolVersion = null;
-    this.socketProtocolVersion.clear();
     this.socketClientId.clear();
     this.bridgeEpoch = randomUUID();
     this.failPending('Bridge shutting down');
@@ -1517,6 +1568,8 @@ export class PersistentAcpBridge {
     this.touchedSessionIds.clear();
     this.toolCallMetaBySession.clear();
     this.trackedTasksBySession.clear();
+    this.dismissedSchedules.clear();
+    this.dismissedSubagents.clear();
     this.closeAllSubagentWatchers();
     this.agentStartedAtMs = null;
   }
@@ -1894,6 +1947,7 @@ export class PersistentAcpBridge {
       cache.loadGeneration++;
       cache.roundIndexCacheKey = null;
       cache.roundIndexCache = null;
+      cache.lastBroadcastConfigSig = null;
       cache.loadingWaiters.push({ ws, origId, tailRounds });
       this.loadingSessionByBridgeId.set(bridgeId, sid);
 
@@ -2006,10 +2060,6 @@ export class PersistentAcpBridge {
         sessionId: sid,
       });
 
-      if (msg.method === 'initialize' && typeof params?.protocolVersion === 'number') {
-        this.socketProtocolVersion.set(ws, params.protocolVersion);
-      }
-
       if (msg.method === 'session/load' && sid) {
         const cache = this.getOrCreateCache(sid);
         cache.loadingReqId = bridgeId;
@@ -2023,6 +2073,7 @@ export class PersistentAcpBridge {
         cache.loadGeneration++;
         cache.roundIndexCacheKey = null;
         cache.roundIndexCache = null;
+        cache.lastBroadcastConfigSig = null;
         this.loadingSessionByBridgeId.set(bridgeId, sid);
       } else if (msg.method === 'session/prompt' && sid) {
         this.touchedSessionIds.add(sid);
@@ -2038,92 +2089,102 @@ export class PersistentAcpBridge {
           loadGeneration: cache.loadGeneration,
         });
         this.scheduleActivityBroadcast();
-        // Synthesize user_message_chunk replay entries for v1 (non-v2) prompts
+        // Synthesize user_message_chunk replay entries for ACP v1 prompts
         // so a mid-turn page reload still displays the user's message, and forward
         // them to other open tabs currently viewing this session (excluding any
         // socket currently loading/waiting on replay) to keep them in sync.
-        const isV2Prompt =
-          (this.socketProtocolVersion.get(ws) ?? this.negotiatedProtocolVersion ?? 1) >= 2;
-        if (!isV2Prompt) {
-          const promptBlocks = Array.isArray(params?.prompt) ? params.prompt : [];
-          const loadedSockets = this.loadedSessionSockets.get(sid);
-          const loadingWaiterSockets = new Set(cache.loadingWaiters.map((w) => w.ws));
-          const rawMeta =
-            params && typeof params._meta === 'object' && params._meta !== null
-              ? (params._meta as Record<string, unknown>)
-              : null;
-          const clientMsgId =
-            rawMeta && typeof rawMeta.acpClientMessageId === 'string' && rawMeta.acpClientMessageId.trim()
-              ? rawMeta.acpClientMessageId.trim()
-              : null;
-          // Strip bridge-private client message id before forwarding to the agent.
-          if (params && rawMeta && 'acpClientMessageId' in rawMeta) {
-            const cleanedMeta = { ...rawMeta };
-            delete cleanedMeta.acpClientMessageId;
-            if (Object.keys(cleanedMeta).length > 0) {
-              params._meta = cleanedMeta;
-            } else {
-              delete params._meta;
-            }
+        const promptBlocks = Array.isArray(params?.prompt) ? params.prompt : [];
+        const loadedSockets = this.loadedSessionSockets.get(sid);
+        const loadingWaiterSockets = new Set(cache.loadingWaiters.map((w) => w.ws));
+        const rawMeta =
+          params && typeof params._meta === 'object' && params._meta !== null
+            ? (params._meta as Record<string, unknown>)
+            : null;
+        const clientMsgId =
+          rawMeta && typeof rawMeta.acpClientMessageId === 'string' && rawMeta.acpClientMessageId.trim()
+            ? rawMeta.acpClientMessageId.trim()
+            : null;
+        // Strip bridge-private client message id before forwarding to the agent.
+        if (params && rawMeta && 'acpClientMessageId' in rawMeta) {
+          const cleanedMeta = { ...rawMeta };
+          delete cleanedMeta.acpClientMessageId;
+          if (Object.keys(cleanedMeta).length > 0) {
+            params._meta = cleanedMeta;
+          } else {
+            delete params._meta;
           }
-          const synthMessageId = clientMsgId ?? `user-prompt-${bridgeId}`;
-          const originClientId = this.socketClientId.get(ws);
-          let recordedPromptBlocks = 0;
-          for (const block of promptBlocks) {
-            if (block && typeof block === 'object') {
-              const chunkMsg: Record<string, unknown> = {
-                jsonrpc: '2.0',
-                method: 'session/update',
-                params: {
-                  sessionId: sid,
-                  update: {
-                    sessionUpdate: 'user_message_chunk',
-                    messageId: synthMessageId,
-                    content: block,
-                  },
+        }
+        const synthMessageId = clientMsgId ?? `user-prompt-${bridgeId}`;
+        const originClientId = this.socketClientId.get(ws);
+        let recordedPromptBlocks = 0;
+        for (const block of promptBlocks) {
+          if (block && typeof block === 'object') {
+            const chunkMsg: Record<string, unknown> = {
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'user_message_chunk',
+                  messageId: synthMessageId,
+                  content: block,
                 },
-              };
-              const { line: chunkLine } = this.recordDeltaUpdate(cache, chunkMsg, { originClientId });
-              recordedPromptBlocks++;
-              this.pushBounded(cache.liveUpdates, chunkLine);
-              if (loadedSockets) {
-                for (const otherWs of loadedSockets) {
-                  if (
-                    otherWs !== ws &&
-                    otherWs !== cache.loadingWs &&
-                    !loadingWaiterSockets.has(otherWs) &&
-                    (this.socketProtocolVersion.get(otherWs) ?? 1) < 2 &&
-                    otherWs.readyState === SOCKET_OPEN
-                  ) {
-                    otherWs.send(chunkLine);
-                  }
+              },
+            };
+            const { line: chunkLine } = this.recordDeltaUpdate(cache, chunkMsg, { originClientId });
+            recordedPromptBlocks++;
+            this.pushBounded(cache.liveUpdates, chunkLine);
+            if (loadedSockets) {
+              for (const otherWs of loadedSockets) {
+                if (
+                  otherWs !== ws &&
+                  otherWs !== cache.loadingWs &&
+                  !loadingWaiterSockets.has(otherWs) &&
+                  otherWs.readyState === SOCKET_OPEN
+                ) {
+                  otherWs.send(chunkLine);
                 }
               }
             }
           }
-          // Advance the sending tab's syncCursor immediately past its own synthesized
-          // user_message_chunk(s) so a subsequent reconnect does not replay them.
-          if (recordedPromptBlocks > 0 && ws.readyState === SOCKET_OPEN) {
-            ws.send(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                method: 'session/update',
-                params: {
-                  sessionId: sid,
-                  update: { sessionUpdate: '_acp_sync_cursor' },
-                  _meta: {
-                    acpSync: {
-                      epoch: this.bridgeEpoch,
-                      generation: cache.loadGeneration,
-                      seq: cache.nextSeq,
-                    },
+        }
+        // Advance the sending tab's syncCursor immediately past its own synthesized
+        // user_message_chunk(s) so a subsequent reconnect does not replay them.
+        if (recordedPromptBlocks > 0 && ws.readyState === SOCKET_OPEN) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: '_acp_sync_cursor' },
+                _meta: {
+                  acpSync: {
+                    epoch: this.bridgeEpoch,
+                    generation: cache.loadGeneration,
+                    seq: cache.nextSeq,
                   },
                 },
-              }),
-            );
-          }
+              },
+            }),
+          );
         }
       } else if ((msg.method === 'session/close' || msg.method === 'session/delete') && sid) {
+        const closingCache = this.sessionCaches.get(sid);
+        if (closingCache) {
+          for (const waiter of closingCache.loadingWaiters) {
+            if (waiter.ws.readyState === SOCKET_OPEN) {
+              waiter.ws.send(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: waiter.origId,
+                  error: { code: -32000, message: 'Session closed' },
+                }),
+              );
+            }
+          }
+          closingCache.loadingWaiters = [];
+        }
         this.sessionCaches.delete(sid);
         this.sessionOwners.delete(sid);
         this.loadedSessionSockets.delete(sid);
@@ -2357,10 +2418,6 @@ export class PersistentAcpBridge {
         clearTimeout(internal.timer);
         if (internal.method === 'initialize' && !msg.error) {
           this.initialized = true;
-          const initResult = msg.result as Record<string, unknown> | undefined;
-          if (typeof initResult?.protocolVersion === 'number') {
-            this.negotiatedProtocolVersion = initResult.protocolVersion;
-          }
         }
         if (msg.error) {
           const errMsg =
@@ -2401,6 +2458,19 @@ export class PersistentAcpBridge {
           }
           return;
         }
+        // Session was closed/deleted or superseded by a newer load while this
+        // `session/load` was in flight — still reply to the primary caller so
+        // its JSON-RPC request never hangs.
+        if (primaryEntry && primaryEntry.ws.readyState === SOCKET_OPEN) {
+          primaryEntry.ws.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: primaryEntry.origId,
+              error: msg.error ?? { code: -32000, message: 'Session load superseded or closed' },
+            }),
+          );
+        }
+        return;
       }
 
       // Handle completion of in-flight session/prompt (supports concurrent steer prompts).
@@ -2443,11 +2513,6 @@ export class PersistentAcpBridge {
 
         if (entry.method === 'initialize' && !msg.error) {
           this.initialized = true;
-          const initResult = msg.result as Record<string, unknown> | undefined;
-          if (typeof initResult?.protocolVersion === 'number') {
-            this.negotiatedProtocolVersion = initResult.protocolVersion;
-            this.socketProtocolVersion.set(entry.ws, initResult.protocolVersion);
-          }
           // Flush only non-session-scoped requests on init; session-scoped requests
           // flush right after `session/load` completes so `resetSession` never cancels them.
           setTimeout(() => this.flushPendingAgentRequestsTo(entry.ws, { onlyGlobal: true }), 0);

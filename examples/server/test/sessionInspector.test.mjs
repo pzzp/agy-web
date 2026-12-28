@@ -361,11 +361,17 @@ test('bridge tracks ACP background tasks, schedules, and manage_task kills in me
     });
 
     const tracked = bridge.getTrackedTasks();
-    assert.equal(tracked.length, 2);
-    const bgTask = tracked.find((t) => t.taskId === 'task-404');
+    if (process.platform === 'win32') {
+      assert.equal(tracked.length, 2);
+      const bgTask = tracked.find((t) => t.taskId === 'task-404');
+      assert.equal(bgTask?.summary, 'Verify suite');
+      assert.equal(bgTask?.toolCallId, 'call_bg_1');
+    } else {
+      // On Linux, `/proc` `liveTasks` is authoritative for shell commands; only
+      // in-process schedules are retained in `trackedTasksBySession`.
+      assert.equal(tracked.length, 1);
+    }
     const schedTask = tracked.find((t) => t.taskId === 'task-405');
-    assert.equal(bgTask?.summary, 'Verify suite');
-    assert.equal(bgTask?.toolCallId, 'call_bg_1');
     assert.equal(schedTask?.isSchedule, true);
     assert.ok(typeof schedTask?.expiresAtMs === 'number' && schedTask.expiresAtMs > now);
 

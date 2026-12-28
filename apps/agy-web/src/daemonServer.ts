@@ -223,6 +223,8 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
           pendingPermissionSessionIds: bridge.getPendingPermissionSessionIds(),
           touchedSessionIds: bridge.getTouchedSessionIds(),
           trackedTasks: bridge.getTrackedTasks(),
+          dismissedSchedules: bridge.getDismissedSchedules(),
+          dismissedSubagents: bridge.getDismissedSubagents(),
         });
       }
 
@@ -254,8 +256,27 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
           const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
           const subId = typeof body?.subagentId === 'string' ? body.subagentId.trim() : '';
           const res = await dismissSessionSubagent(sid, subId, bridge.getAgentPid());
+          if (res.ok) {
+            bridge.dismissSubagent(sid, subId);
+          }
           bridge.triggerActivityRefresh(true);
           return jsonResponse(res, res.ok ? 200 : 400);
+        } catch {
+          return jsonResponse({ ok: false, error: 'Invalid request body' }, 400);
+        }
+      }
+
+      if (url.pathname === '/internal/dismiss-schedule' && req.method === 'POST') {
+        try {
+          const body = (await req.json()) as { sessionId?: unknown; taskId?: unknown };
+          const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+          const taskId = typeof body?.taskId === 'string' ? body.taskId.trim() : '';
+          if (!sid || !taskId) {
+            return jsonResponse({ ok: false, error: 'Missing sessionId or taskId' }, 400);
+          }
+          bridge.dismissSchedule(sid, taskId);
+          bridge.triggerActivityRefresh(true);
+          return jsonResponse({ ok: true });
         } catch {
           return jsonResponse({ ok: false, error: 'Invalid request body' }, 400);
         }

@@ -127,6 +127,7 @@ export async function sendPrompt(
 
   let activePromptRemaining = false;
   let promptCancelled = false;
+  let promptSucceeded = false;
   try {
     const supportsBridgeSync =
       (
@@ -140,6 +141,7 @@ export async function sendPrompt(
         ? await client.prompt(sessionId, contentBlocks, { acpClientMessageId: clientMessageId })
         : await client.prompt(sessionId, contentBlocks);
     promptCancelled = isCancelledPromptOutcome(res);
+    promptSucceeded = !promptCancelled;
     if (
       res &&
       typeof res === 'object' &&
@@ -166,14 +168,14 @@ export async function sendPrompt(
   } finally {
     if (pendingSteerId) {
       untrackSteerFlight(sessionId, pendingSteerId);
-      if (steerFlight?.interrupted && promptCancelled) {
-        // Explicit interrupt cancelled the in-flight steer; drop the stale buffer
-        // entry cleanly so `interruptPendingSteers` can re-send it fresh.
-        store.removePendingSteer(sessionId, pendingSteerId);
-      } else {
+      if (promptSucceeded) {
         // Commit ONLY this settled steer so sibling in-flight/interrupted steers
         // are never prematurely promoted.
         store.commitPendingSteers(sessionId, pendingSteerId);
+      } else {
+        // Failed or cancelled steer must NOT be falsely committed as a sent user
+        // bubble (UI restores failed drafts to the composer).
+        store.removePendingSteer(sessionId, pendingSteerId);
       }
       steerFlightBox.resolve?.({ cancelled: promptCancelled });
     }
@@ -368,13 +370,7 @@ export function rebindAllQueuedPromptClients(
 
 export async function queuePrompt(client: AcpClient, sessionId: SessionId, contentBlocks: ContentBlock[]): Promise<PromptResult | undefined> {
   const data = sessionStore.getState().sessions.get(sessionId);
-  if (!data || !data.isStreaming) {
-    // User explicitly sent a new message while idle — clear any paused state and
-    // merge/send along with paused queued items if present? No, if idle and queue
-    // was paused, append or send directly; clearing pause lets normal flow resume.
-    if (data?.queuePaused && data.queuedMessages.length > 0) {
-      sessionStore.getState().setQueuePaused(sessionId, false);
-    }
+  if (!data || (!data.isStreaming && data.queuedMessages.length === 0)) {
     return sendPrompt(client, sessionId, contentBlocks);
   }
 
@@ -385,6 +381,12 @@ export async function queuePrompt(client: AcpClient, sessionId: SessionId, conte
   };
   sessionStore.getState().enqueueMessage(sessionId, queued);
   ensureFlushSubscription(client, sessionId);
+
+  // If the session is idle with a paused queue, preserve strict FIFO order by
+  // unpausing and flushing from the head (so previously queued items send first).
+  if (!data.isStreaming) {
+    resumeQueuedPrompts(client, sessionId);
+  }
   return undefined;
 }
 

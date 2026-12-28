@@ -30,10 +30,19 @@ interface SessionSyncBufferController {
 const sessionBatcherFlushers = new Map<SessionId, Set<() => void>>();
 const sessionUpdateResetHooks = new Set<(sessionId: SessionId) => void>();
 const sessionSyncBufferControllers = new Set<SessionSyncBufferController>();
-const inFlightLoads = new Map<SessionId, { client: AcpClient; seq: number; promise: Promise<boolean> }>();
+const inFlightLoads = new Map<
+  SessionId,
+  { client: AcpClient; seq: number; kind: 'full' | 'tail'; promise: Promise<boolean> }
+>();
 const inFlightSyncs = new Map<SessionId, { client: AcpClient; seq: number; promise: Promise<boolean> }>();
-const sessionLoadSeq = new Map<SessionId, number>();
-const sessionSyncSeq = new Map<SessionId, number>();
+/** Unified monotonic per-session operation epoch so sync, tail-load, and full-load supersede each other cleanly. */
+const sessionOpSeq = new Map<SessionId, number>();
+
+function bumpSessionOpSeq(sessionId: SessionId): number {
+  const next = (sessionOpSeq.get(sessionId) ?? 0) + 1;
+  sessionOpSeq.set(sessionId, next);
+  return next;
+}
 
 let cachedClientTabId: string | null = null;
 
@@ -406,6 +415,7 @@ export async function branchSessionAtMessage(
   acpStore.getState().addSession(branchedMeta);
   sessionStore.getState().ensureSession(res.sessionId);
   applySessionSetup(res.sessionId, res);
+  applySyncCursorFromMeta(res.sessionId, (res as { _meta?: unknown } | undefined)?._meta);
   cacheAgentConfigOptions(sourceMeta.agentId, res.configOptions);
   cacheAgentCommands(sourceMeta.agentId, res.availableCommands);
 
@@ -452,18 +462,16 @@ export async function branchSessionAtMessage(
 }
 
 export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: string): Promise<void> {
-  // Deduplicate concurrent `loadSession` calls for the same (client, sessionId)
-  // (e.g. `SessionPanes` auto-loader racing with `attemptInPlaceReconnect`).
-  // Without this, the second call resets `sessionStore` mid-stream while the
-  // first call prematurely clears `isLoadingHistory`.
+  // Deduplicate concurrent FULL `loadSession` calls for the same (client, sessionId).
+  // Never reuse an in-flight `loadTailSession` promise here: callers of `loadSession`
+  // require full history (and a failing tail load clears messages before returning false).
   const existing = inFlightLoads.get(sessionId);
-  if (existing && existing.client === client) {
+  if (existing && existing.client === client && existing.kind === 'full') {
     await existing.promise;
     return;
   }
 
-  const seq = (sessionLoadSeq.get(sessionId) ?? 0) + 1;
-  sessionLoadSeq.set(sessionId, seq);
+  const seq = bumpSessionOpSeq(sessionId);
 
   // Discard stale pre-reload chunk batchers and message-ID caches BEFORE
   // resetting the session so pre-reload chunks or message IDs cannot bleed into
@@ -476,9 +484,9 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
     let succeeded = false;
     try {
       const res = await client.loadSession(sessionId, cwd);
-      // If a newer loadSession call superseded this one (e.g. reconnect), do
-      // not clobber the newer load's state or clear its `isLoadingHistory`.
-      if (sessionLoadSeq.get(sessionId) !== seq) return false;
+      // If a newer load/sync call superseded this one (e.g. reconnect), do
+      // not clobber the newer operation's state or clear its `isLoadingHistory`.
+      if (sessionOpSeq.get(sessionId) !== seq) return false;
       applySessionSetup(sessionId, res);
       const meta = (res as { _meta?: Record<string, unknown> } | undefined)?._meta;
       applySyncCursorFromMeta(sessionId, meta);
@@ -504,14 +512,14 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
       if (current?.seq === seq) {
         inFlightLoads.delete(sessionId);
       }
-      if (!succeeded && sessionLoadSeq.get(sessionId) === seq) {
+      if (!succeeded && sessionOpSeq.get(sessionId) === seq) {
         flushSessionChunkBatcher(sessionId);
         sessionStore.getState().setIsLoadingHistory(sessionId, false);
       }
     }
   })();
 
-  inFlightLoads.set(sessionId, { client, seq, promise });
+  inFlightLoads.set(sessionId, { client, seq, kind: 'full', promise });
   await promise;
 }
 
@@ -547,8 +555,7 @@ export async function syncSession(client: AcpClient, sessionId: SessionId): Prom
   const cursor = sessionData?.syncCursor;
   if (!cursor || sessionData.messages.length === 0) return false;
 
-  const syncSeq = (sessionSyncSeq.get(sessionId) ?? 0) + 1;
-  sessionSyncSeq.set(sessionId, syncSeq);
+  const syncSeq = bumpSessionOpSeq(sessionId);
 
   const promise = (async (): Promise<boolean> => {
     let bufferCommitted = false;
@@ -562,7 +569,7 @@ export async function syncSession(client: AcpClient, sessionId: SessionId): Prom
         afterSeq: cursor.seq,
         clientId: getClientTabId(),
       });
-      if (sessionSyncSeq.get(sessionId) !== syncSeq) {
+      if (sessionOpSeq.get(sessionId) !== syncSeq) {
         return false;
       }
       if (!res || res.ok !== true) {
@@ -603,7 +610,7 @@ export async function syncSession(client: AcpClient, sessionId: SessionId): Prom
     } catch {
       return false;
     } finally {
-      const isCurrentSync = sessionSyncSeq.get(sessionId) === syncSeq;
+      const isCurrentSync = sessionOpSeq.get(sessionId) === syncSeq;
       if (!bufferCommitted && isCurrentSync) {
         discardSessionSyncBuffer(sessionId);
       }
@@ -644,8 +651,7 @@ export async function loadTailSession(
     }
   }
 
-  const seq = (sessionLoadSeq.get(sessionId) ?? 0) + 1;
-  sessionLoadSeq.set(sessionId, seq);
+  const seq = bumpSessionOpSeq(sessionId);
 
   // Clear pending batchers and reset session state BEFORE sending the RPC so
   // tail `session/update` notifications populate a clean transcript.
@@ -661,7 +667,7 @@ export async function loadTailSession(
         cwd,
         tailRounds,
       });
-      if (sessionLoadSeq.get(sessionId) !== seq) return false;
+      if (sessionOpSeq.get(sessionId) !== seq) return false;
       if (!res || res.ok !== true) {
         return false;
       }
@@ -723,14 +729,14 @@ export async function loadTailSession(
       if (current?.seq === seq) {
         inFlightLoads.delete(sessionId);
       }
-      if (!succeeded && sessionLoadSeq.get(sessionId) === seq) {
+      if (!succeeded && sessionOpSeq.get(sessionId) === seq) {
         flushSessionChunkBatcher(sessionId);
         sessionStore.getState().setIsLoadingHistory(sessionId, false);
       }
     }
   })();
 
-  inFlightLoads.set(sessionId, { client, seq, promise });
+  inFlightLoads.set(sessionId, { client, seq, kind: 'tail', promise });
   return await promise;
 }
 
@@ -848,12 +854,18 @@ export async function selectSession(client: AcpClient, sessionId: SessionId): Pr
 
 export async function closeSession(client: AcpClient, sessionId: SessionId): Promise<void> {
   await client.closeSession(sessionId);
+  sessionOpSeq.delete(sessionId);
+  inFlightLoads.delete(sessionId);
+  inFlightSyncs.delete(sessionId);
   acpStore.getState().removeSession(sessionId);
   sessionStore.getState().removeSession(sessionId);
 }
 
 export async function deleteSession(client: AcpClient, sessionId: SessionId): Promise<void> {
   await client.deleteSession(sessionId);
+  sessionOpSeq.delete(sessionId);
+  inFlightLoads.delete(sessionId);
+  inFlightSyncs.delete(sessionId);
   acpStore.getState().removeSession(sessionId);
   sessionStore.getState().removeSession(sessionId);
 }
@@ -942,21 +954,4 @@ export async function authenticate(client: AcpClient, methodId: string): Promise
 
 export async function logout(client: AcpClient): Promise<void> {
   await client.logout();
-}
-
-export async function authenticateWithEnv(
-  client: AcpClient,
-  agentId: string,
-  methodId: string,
-  envVars: Record<string, string>,
-): Promise<void> {
-  const initRes = await client.reconnectWithEnv(envVars);
-  acpStore.getState().updateAgent(agentId, {
-    status: 'connected',
-    agentInfo: client.agentInfo,
-    capabilities: client.capabilities,
-    authMethods: initRes.authMethods ?? [],
-  });
-  await client.authenticate(methodId);
-  acpStore.getState().clearAuthRequired();
 }
