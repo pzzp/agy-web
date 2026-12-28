@@ -62,6 +62,16 @@ function getLastVisibleCharRect(root: HTMLElement): DOMRect | null {
 }
 
 /**
+ * Pixel distance between the bottom of the scroll viewport and the bottom of
+ * the scrollable content. Returns 0 when the container is missing or fits
+ * without scrolling.
+ */
+export function getScrollDistanceFromBottom(scroller: HTMLElement | null): number {
+  if (!scroller) return 0;
+  return Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+}
+
+/**
  * Determine whether the last visible character (or content bottom) of the final
  * conversation round is currently visible inside `scroller`'s viewport.
  */
@@ -98,5 +108,5 @@ export function isConversationEndVisible(
     );
   }
 
-  return scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight) <= 4;
+  return getScrollDistanceFromBottom(scroller) <= 4;
 }

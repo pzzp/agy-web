@@ -124,7 +124,10 @@ import { useI18n } from '../../i18n';
 import styles from './chat-view.module.scss';
 import { PermissionPrompt } from '../permission-prompt/PermissionPrompt';
 import { ElicitationPrompt } from '../elicitation-prompt';
-import { isConversationEndVisible } from './scrollVisibility';
+import {
+  getScrollDistanceFromBottom,
+  isConversationEndVisible,
+} from './scrollVisibility';
 import {
   alignRoundToViewportTop,
   captureScrollAnchor,
@@ -181,6 +184,9 @@ const LOAD_MORE_ROUNDS_STEP = 6;
 const SCROLL_PREFETCH_LOOKAHEAD_ROUNDS = 3;
 const VIRTUOSO_BASE_INDEX = 100000;
 const VIRTUOSO_OVERSCAN = { top: 900, bottom: 400 };
+const AT_BOTTOM_THRESHOLD_PX = 40;
+const AUTO_FOLLOW_REENGAGE_PX = 16;
+const OFF_BOTTOM_SETTLE_MS = 200;
 
 interface Round {
   serverIndex: number;
@@ -916,6 +922,53 @@ export function ChatView({
 
   const pendingScrollToBottomRef = useRef(false);
 
+  // Derive scroll-to-bottom button visibility from actual DOM scroll geometry
+  // rather than relying on Virtuoso's edge-triggered, debounced atBottomStateChange
+  // (whose initial state is false and which drops edges during prepends/desyncs).
+  const syncBottomStateFromDom = useCallback(
+    (opts?: { reengageAutoFollow?: boolean }) => {
+      const scroller = scrollerElRef.current;
+      if (!scroller || isPrependingRef.current) return;
+
+      const distanceFromBottom = getScrollDistanceFromBottom(scroller);
+      if (distanceFromBottom <= AT_BOTTOM_THRESHOLD_PX) {
+        if (showBtnTimerRef.current) {
+          clearTimeout(showBtnTimerRef.current);
+          showBtnTimerRef.current = null;
+        }
+        setIsAtBottom(true);
+        if (opts?.reengageAutoFollow && distanceFromBottom <= AUTO_FOLLOW_REENGAGE_PX) {
+          userScrolledUpRef.current = false;
+        }
+        return;
+      }
+
+      if (userScrolledUpRef.current) {
+        if (showBtnTimerRef.current) {
+          clearTimeout(showBtnTimerRef.current);
+          showBtnTimerRef.current = null;
+        }
+        setIsAtBottom(false);
+        return;
+      }
+
+      // User has not explicitly scrolled up (e.g., initial mount settling or
+      // live streaming growth before auto-follow catches up): wait briefly
+      // before showing the button, and re-verify real DOM geometry when the
+      // window elapses. Keep an already-running timer so rapid chunks cannot
+      // starve button visibility.
+      if (!showBtnTimerRef.current) {
+        showBtnTimerRef.current = setTimeout(() => {
+          showBtnTimerRef.current = null;
+          const el = scrollerElRef.current;
+          if (!el || isPrependingRef.current) return;
+          setIsAtBottom(getScrollDistanceFromBottom(el) <= AT_BOTTOM_THRESHOLD_PX);
+        }, OFF_BOTTOM_SETTLE_MS);
+      }
+    },
+    [],
+  );
+
   const scrollConversationToBottom = useCallback(() => {
     const el = scrollerElRef.current;
     if (el) {
@@ -950,9 +1003,10 @@ export function ChatView({
     } else {
       userScrolledUpRef.current = true;
       pendingScrollToBottomRef.current = false;
+      syncBottomStateFromDom();
     }
     return endVisible;
-  }, [scrollConversationToBottom]);
+  }, [scrollConversationToBottom, syncBottomStateFromDom]);
 
   const turnNavEntries = useMemo<TurnNavigatorEntry[]>(() => {
     const pickFirstText = (msg?: Message): string => {
@@ -1498,6 +1552,7 @@ export function ChatView({
     } else if (scrollerElRef.current) {
       prevScrollTopRef.current = scrollerElRef.current.scrollTop;
     }
+    syncBottomStateFromDom();
 
     if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
       if (jumpTokenRef.current === token) {
@@ -1542,6 +1597,7 @@ export function ChatView({
         if (jumpTokenRef.current === token) {
           isJumpingRef.current = false;
         }
+        syncBottomStateFromDom();
         return;
       }
       jumpRafIdRef.current = window.requestAnimationFrame(step);
@@ -1556,6 +1612,7 @@ export function ChatView({
     rounds,
     visibleRounds,
     cancelActiveJump,
+    syncBottomStateFromDom,
   ]);
 
   useEffect(() => {
@@ -2008,6 +2065,11 @@ export function ChatView({
     const handleWheel = (e: WheelEvent) => {
       if (e.deltaY < 0) {
         userScrolledUpRef.current = true;
+      } else if (
+        e.deltaY > 0 &&
+        getScrollDistanceFromBottom(scroller) <= AUTO_FOLLOW_REENGAGE_PX
+      ) {
+        userScrolledUpRef.current = false;
       }
       if (isPrependingRef.current) {
         userScrolledDuringSettleRef.current = true;
@@ -2039,12 +2101,16 @@ export function ChatView({
     let activeTurnRafId: number | null = null;
     const handleScroll = () => {
       const curTop = scroller.scrollTop;
+      const scrolledDown = curTop > prevScrollTopRef.current;
       if (!isPrependingRef.current && !isJumpingRef.current && curTop < prevScrollTopRef.current - 4) {
         // Catches scrollbar drags, PageUp/Home, and keyboard scroll upward too.
         userScrolledUpRef.current = true;
       }
       prevScrollTopRef.current = curTop;
       setQuoteSelection((prev) => (prev ? null : prev));
+      syncBottomStateFromDom({
+        reengageAutoFollow: !isPrependingRef.current && !isJumpingRef.current && scrolledDown,
+      });
 
       if (!isJumpingRef.current && activeTurnRafId === null) {
         const updateActiveTurn = () => {
@@ -2063,6 +2129,14 @@ export function ChatView({
       }
     };
 
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            syncBottomStateFromDom();
+          })
+        : null;
+    resizeObserver?.observe(scroller);
+
     scroller.addEventListener('wheel', handleWheel, { passive: true });
     scroller.addEventListener('touchstart', handleTouchStart, { passive: true });
     scroller.addEventListener('touchmove', handleTouchMove, { passive: true });
@@ -2071,19 +2145,31 @@ export function ChatView({
       if (activeTurnRafId !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(activeTurnRafId);
       }
+      resizeObserver?.disconnect();
       scroller.removeEventListener('wheel', handleWheel);
       scroller.removeEventListener('touchstart', handleTouchStart);
       scroller.removeEventListener('touchmove', handleTouchMove);
       scroller.removeEventListener('scroll', handleScroll);
     };
-  }, [scrollerEl, cancelActiveJump]);
+  }, [scrollerEl, cancelActiveJump, syncBottomStateFromDom]);
 
   // When switching sessions (or unmounting), reset scroll intent and cancel any pending jump.
   useEffect(() => {
     userScrolledUpRef.current = false;
+    if (showBtnTimerRef.current) {
+      clearTimeout(showBtnTimerRef.current);
+      showBtnTimerRef.current = null;
+    }
+    setIsAtBottom(true);
     cancelActiveJump();
     return () => cancelActiveJump();
   }, [sessionId, cancelActiveJump]);
+
+  // Reconcile bottom state once history finishes loading and the scroller mounts.
+  useEffect(() => {
+    if (isLoadingHistory || !scrollerEl) return;
+    syncBottomStateFromDom();
+  }, [isLoadingHistory, scrollerEl, syncBottomStateFromDom]);
 
   // Clean up the debounce timer on unmount.
   useEffect(() => {
@@ -2095,58 +2181,48 @@ export function ChatView({
     };
   }, []);
 
-  const handleAtBottomStateChange = useCallback((atBottom: boolean) => {
-    if (atBottom) {
-      // Back at bottom — cancel any pending button-show and hide immediately.
-      if (showBtnTimerRef.current) {
-        clearTimeout(showBtnTimerRef.current);
-        showBtnTimerRef.current = null;
+  const handleAtBottomStateChange = useCallback(
+    (atBottom: boolean) => {
+      if (isPrependingRef.current) {
+        // Never force-scroll to bottom while prepending historical rounds above.
+        return;
       }
-      setIsAtBottom(true);
-      userScrolledUpRef.current = false;
-      return;
-    }
 
-    if (isPrependingRef.current) {
-      // Never force-scroll to bottom while prepending historical rounds above.
-      return;
-    }
-
-    if (userScrolledUpRef.current || !isStreamingRef.current) {
-      // User scrolled up (or we're idle and not streaming new content at bottom)
-      // — never teleport them back to the bottom.
-      if (showBtnTimerRef.current) {
-        clearTimeout(showBtnTimerRef.current);
-        showBtnTimerRef.current = null;
+      if (!atBottom && !userScrolledUpRef.current && isStreamingRef.current) {
+        // Content grew mid-stream and we fell off the bottom before followOutput
+        // caught up — scroll the native scroller element directly. Unlike
+        // Virtuoso's scrollToIndex (which computes its target from the item-size
+        // tree that lags behind the real DOM mid-stream), scrollHeight stays
+        // accurate while the last message is still growing.
+        const el = scrollerElRef.current;
+        if (el) {
+          el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+        }
       }
-      setIsAtBottom(false);
-      return;
-    }
 
-    // Content grew mid-stream and we fell off the bottom before followOutput caught up —
-    // scroll the native scroller element directly to catch up. Unlike
-    // Virtuoso's scrollToIndex (which computes its target from the item-size
-    // tree that lags behind the real DOM mid-stream), scrollHeight stays
-    // accurate while the last message is still growing.
-    const el = scrollerElRef.current;
-    if (el) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
-    }
+      syncBottomStateFromDom();
+    },
+    [syncBottomStateFromDom],
+  );
 
-    // Debounce the button-show so transient off-bottom states during streaming
-    // (between chunks / mid-follow-animation) don't flicker the button. Only
-    // show if we stay off-bottom for the full window.
-    if (showBtnTimerRef.current) clearTimeout(showBtnTimerRef.current);
-    showBtnTimerRef.current = setTimeout(() => {
-      showBtnTimerRef.current = null;
-      setIsAtBottom(false);
-    }, 200);
-  }, []);
+  const handleTotalListHeightChanged = useCallback(() => {
+    syncBottomStateFromDom();
+  }, [syncBottomStateFromDom]);
 
   const handleScrollToBottom = useCallback(() => {
+    cancelActiveJump();
     userScrolledUpRef.current = false;
-    virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: isStreaming ? 'auto' : 'smooth' });
-  }, [isStreaming]);
+    const el = scrollerElRef.current;
+    if (isStreaming) {
+      virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' });
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+      }
+      syncBottomStateFromDom();
+    } else {
+      virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'smooth' });
+    }
+  }, [cancelActiveJump, isStreaming, syncBottomStateFromDom]);
 
 
   // Pixel-exact scroll anchoring across historical prepends: synchronously
@@ -2186,6 +2262,7 @@ export function ChatView({
           prevScrollTopRef.current = scroller.scrollTop;
         }
         isPrependingRef.current = false;
+        syncBottomStateFromDom();
         // If the user kept scrolling up to the very top while this prepend was
         // settling, trigger the next batch cleanly so scrolling never stalls.
         if (
@@ -2201,6 +2278,7 @@ export function ChatView({
       });
     } else {
       isPrependingRef.current = false;
+      syncBottomStateFromDom();
     }
 
     return () => {
@@ -2209,7 +2287,7 @@ export function ChatView({
       }
       isPrependingRef.current = false;
     };
-  }, [sessionId, totalEarlierRounds, visibleRounds.length]);
+  }, [sessionId, totalEarlierRounds, visibleRounds.length, syncBottomStateFromDom]);
 
   // Keep scroll anchored to the bottom before browser paint when the pending-steer
   // bar unmounts into the transcript, when an atomic incremental sync completes,
@@ -3343,6 +3421,7 @@ export function ChatView({
               components={CHAT_VIRTUOSO_COMPONENTS}
               followOutput={followOutput}
               atBottomStateChange={handleAtBottomStateChange}
+              totalListHeightChanged={handleTotalListHeightChanged}
               startReached={totalEarlierRounds > 0 ? handleStartReached : undefined}
               rangeChanged={(range) => {
                 const localStart = range.startIndex - firstItemIndex;

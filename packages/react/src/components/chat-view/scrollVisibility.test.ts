@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { isConversationEndVisible } from './scrollVisibility';
+import { getScrollDistanceFromBottom, isConversationEndVisible } from './scrollVisibility';
 
 function makeRect(top: number, bottom: number, left = 0, width = 100): DOMRect {
   return {
@@ -125,5 +125,30 @@ describe('isConversationEndVisible', () => {
 
     lastRound.getBoundingClientRect = () => makeRect(320, 560);
     expect(isConversationEndVisible(scroller, 2)).toBe(false);
+  });
+});
+
+describe('getScrollDistanceFromBottom', () => {
+  it('returns 0 for null or non-scrollable containers and clamps overscroll to 0', () => {
+    expect(getScrollDistanceFromBottom(null)).toBe(0);
+    expect(
+      getScrollDistanceFromBottom(
+        makeScrollableContainer({ scrollHeight: 400, clientHeight: 600, scrollTop: 0 }),
+      ),
+    ).toBe(0);
+    expect(
+      getScrollDistanceFromBottom(
+        makeScrollableContainer({ scrollHeight: 1200, clientHeight: 500, scrollTop: 720 }),
+      ),
+    ).toBe(0);
+  });
+
+  it('returns exact pixel distance remaining below the viewport', () => {
+    const scroller = makeScrollableContainer({
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 1120,
+    });
+    expect(getScrollDistanceFromBottom(scroller)).toBe(380);
   });
 });
