@@ -10,6 +10,8 @@ import styles from './session-config-panel.module.scss';
 
 export interface SessionConfigPanelProps {
   sessionId: SessionId | null;
+  /** Optional fallback agentId when configuring a subagent not listed in top-level workspaces. */
+  agentIdOverride?: string | null;
 }
 
 function isGrouped(options: SessionConfigSelectOptions): options is SessionConfigSelectGroup[] {
@@ -26,7 +28,7 @@ function mapOptions(options: SessionConfigSelectOptions): (SelectOption | Select
   return options.map((o) => ({ value: o.value, label: o.name }));
 }
 
-export function SessionConfigPanel({ sessionId }: SessionConfigPanelProps) {
+export function SessionConfigPanel({ sessionId, agentIdOverride }: SessionConfigPanelProps) {
   const configOptions = useSessionConfigOptions(sessionId);
   const { getClient } = useAcpContext();
 
@@ -38,7 +40,8 @@ export function SessionConfigPanel({ sessionId }: SessionConfigPanelProps) {
     const meta = ws.sessions.get(sessionId);
     if (meta) { agentId = meta.agentId; break; }
   }
-  const client = agentId ? getClient(agentId) : null;
+  const resolvedAgentId = agentId ?? agentIdOverride ?? undefined;
+  const client = resolvedAgentId ? getClient(resolvedAgentId) : null;
 
   const handleChange = async (configId: string, value: string | boolean) => {
     if (!sessionId) return;

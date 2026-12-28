@@ -12,7 +12,10 @@ import {
 } from '@acp-components/core';
 import type { AcpClient, SessionId, ContentBlock, PromptResult } from '@acp-components/core';
 
-export function usePrompt(sessionId: SessionId | null): {
+export function usePrompt(
+  sessionId: SessionId | null,
+  agentIdOverride?: string | null,
+): {
   send: (contentBlocks: ContentBlock[]) => Promise<PromptResult | undefined>;
   steer: (contentBlocks?: ContentBlock[]) => Promise<PromptResult | undefined>;
   cancel: () => Promise<void>;
@@ -24,6 +27,8 @@ export function usePrompt(sessionId: SessionId | null): {
 
   // Resolve the live client lazily on each call so in-place reconnectAgent()
   // and post-mount workspace hydration always route through the current AcpClient.
+  // Subagent sessions are not registered in top-level workspaces, so they fall
+  // back to `agentIdOverride`.
   const resolveClient = useCallback((): AcpClient | null => {
     if (!sessionId) return null;
     const state = acpStore.getState();
@@ -31,11 +36,23 @@ export function usePrompt(sessionId: SessionId | null): {
       const meta = ws.sessions.get(sessionId);
       if (meta) return getClient(meta.agentId);
     }
+    if (agentIdOverride) {
+      return getClient(agentIdOverride);
+    }
     return null;
-  }, [sessionId, getClient]);
+  }, [sessionId, agentIdOverride, getClient]);
 
   const promoteIfUnpinned = useCallback(
     (sid: SessionId) => {
+      // Only promote top-level workspace sessions in the sidebar; subagents do not live there.
+      let isTopLevel = false;
+      for (const [, ws] of acpStore.getState().workspaces) {
+        if (ws.sessions.has(sid)) {
+          isTopLevel = true;
+          break;
+        }
+      }
+      if (!isTopLevel) return;
       const prefs = sessionPrefsStore.getState();
       if (!prefs.pinned.includes(sid)) {
         prefs.promoteSession(sid, platform?.sessionPrefs);

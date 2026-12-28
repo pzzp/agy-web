@@ -873,7 +873,9 @@ const Pane = memo(function Pane({
       workspaceCwd
     ) {
       const client = getClient(agentId);
-      if (client) {
+      const isDirectStreaming =
+        sessionStore.getState().sessions.get(activeLeafSubagentId)?.isStreaming ?? false;
+      if (client && !isDirectStreaming) {
         loadedWhileRunningRef.current.delete(activeLeafSubagentId);
         void coreLoadSession(client, activeLeafSubagentId, workspaceCwd).catch(() => {});
       }
@@ -1151,9 +1153,16 @@ const Pane = memo(function Pane({
       const isRunning =
         subagentLevels[level]?.items.find((item) => item.sessionId === subSessionId)?.running ??
         false;
-      const alreadyLoaded = (sessionStore.getState().sessions.get(subSessionId)?.messages.length ?? 0) > 0;
+      const subSessionState = sessionStore.getState().sessions.get(subSessionId);
+      const alreadyLoaded = (subSessionState?.messages.length ?? 0) > 0;
+      const isDirectStreaming = subSessionState?.isStreaming ?? false;
       const wasLoadedWhileRunning = loadedWhileRunningRef.current.has(subSessionId);
-      if ((!alreadyLoaded || wasLoadedWhileRunning || isRunning) && agentId && workspaceCwd) {
+      if (
+        !isDirectStreaming &&
+        (!alreadyLoaded || wasLoadedWhileRunning || isRunning) &&
+        agentId &&
+        workspaceCwd
+      ) {
         const client = getClient(agentId);
         if (client) {
           if (isRunning) {
@@ -2025,7 +2034,7 @@ const Pane = memo(function Pane({
               : sessionTitle
           }
           agentIdOverride={agentId}
-          readOnlySubagent={effectiveSubagentPath.length > 0}
+          isSubagent={effectiveSubagentPath.length > 0}
           shareMode={shareSelectMode}
           onExitShareMode={handleExitShareMode}
           editingShareId={editingShareId}

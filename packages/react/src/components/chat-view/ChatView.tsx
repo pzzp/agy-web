@@ -16,6 +16,7 @@ import {
   LoadingOutlined,
   MessageOutlined,
   RightOutlined,
+  RobotOutlined,
   SearchOutlined,
   ShareAltOutlined,
   StopOutlined,
@@ -157,9 +158,11 @@ export interface ChatViewProps {
   workspaceCwdOverride?: string | null;
   /** Optional title override when viewing a subagent transcript not listed in top-level workspaces. */
   sessionTitleOverride?: string | null;
-  /** Optional agentId override when viewing a subagent transcript so historical round loading works identically. */
+  /** Optional agentId override when viewing a subagent transcript so historical round loading and prompts work identically. */
   agentIdOverride?: string | null;
-  /** True when inspecting a subagent transcript rather than a top-level session. */
+  /** True when viewing a subagent session (enables direct messaging while hiding top-level-only actions like fork/new). */
+  isSubagent?: boolean;
+  /** True when explicitly locking a subagent view to read-only (hides composer). */
   readOnlySubagent?: boolean;
   /** When true, activates in-place multi-select share mode inside the conversation. */
   shareMode?: boolean;
@@ -424,6 +427,7 @@ export function ChatView({
   workspaceCwdOverride,
   sessionTitleOverride,
   agentIdOverride,
+  isSubagent = false,
   readOnlySubagent = false,
   shareMode = false,
   onExitShareMode,
@@ -493,8 +497,11 @@ export function ChatView({
   const webRichPromptEnabled = workbenchUiStore((s) => s.webRichPromptEnabled);
   const webCustomPrompt = workbenchUiStore((s) => s.webCustomPrompt);
   const webPromptAppend = useMemo(
-    () => (readOnlySubagent ? undefined : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt)),
-    [readOnlySubagent, webRichPromptEnabled, webCustomPrompt],
+    () =>
+      readOnlySubagent || isSubagent
+        ? undefined
+        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt),
+    [readOnlySubagent, isSubagent, webRichPromptEnabled, webCustomPrompt],
   );
   const hostActivity = sessionActivityStore((s) => (sessionId ? s.bySession[sessionId] : undefined));
   const [interruptingSteer, setInterruptingSteer] = useState(false);
@@ -504,7 +511,10 @@ export function ChatView({
   const foregroundState = useSessionForegroundState(sessionId);
   const foregroundError = useSessionForegroundError(sessionId);
   const unconfirmedSubmissions = submissions.filter(({ state }) => state.status !== 'completed' && !(state.status === 'accepted' && state.echoed));
-  const { send, steer, cancel, resumeQueue, interruptSteers } = usePrompt(sessionId);
+  const { send, steer, cancel, resumeQueue, interruptSteers } = usePrompt(
+    sessionId,
+    agentIdOverride,
+  );
   const { forkSession, branchSessionAtMessage, setActiveSession, createSession } = useSessions();
   const { agentSkills } = useSkills();
   const agent = useAcpStore((s) => {
@@ -539,7 +549,7 @@ export function ChatView({
         }
       }
     }
-    if (supportsFork && !map.has('fork')) {
+    if (!isSubagent && supportsFork && !map.has('fork')) {
       map.set('fork', { name: 'fork', description: `[builtin] ${t('sessionList.forkSession')}` });
     }
     if (!map.has('export')) {
@@ -548,14 +558,14 @@ export function ChatView({
         description: `[builtin] ${isZh ? '导出当前会话为 Markdown 文件' : 'Export current session as Markdown'}`,
       });
     }
-    if (!map.has('new')) {
+    if (!isSubagent && !map.has('new')) {
       map.set('new', {
         name: 'new',
         description: `[builtin] ${isZh ? '在当前工作区新建会话' : 'Start a new session in this workspace'}`,
       });
     }
     return Array.from(map.values());
-  }, [availableCommands, agentSkills, supportsFork, t, isZh]);
+  }, [availableCommands, agentSkills, isSubagent, supportsFork, t, isZh]);
   const { openFile: openFileAction } = useFileViewer();
   // Host override takes precedence; otherwise route to the global file viewer.
   const navigateFile = onNavigateFile ?? openFileAction;
@@ -1786,7 +1796,7 @@ export function ChatView({
         blocks.length === 1 && blocks[0].type === 'text'
           ? blocks[0].text.trim()
           : '';
-      if (supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
+      if (!isSubagent && supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
         setComposerValue('');
         try {
           const newId = await forkSession(sessionId);
@@ -1806,7 +1816,7 @@ export function ChatView({
         showToast({ kind: 'success', message: isZh ? '已导出 Markdown' : 'Exported Markdown' });
         return;
       }
-      if (singleText === '/new' && agent && workspaceCwd) {
+      if (!isSubagent && singleText === '/new' && agent && workspaceCwd) {
         setComposerValue('');
         const newId = createDraftSession(agent.id, workspaceCwd);
         setActiveSession(newId);
@@ -1832,7 +1842,7 @@ export function ChatView({
         handlePromptSendError(capturedSid, blocks, prevLastAgent, err);
       });
     },
-    [sessionId, supportsFork, forkSession, setActiveSession, materializeDraftAndSend, focusComposerEnd, agent, workspaceCwd, sessionTitle, isZh, loadedFromRound, loadRoundRange, send, setComposerValue, syncScrollIntentOnSend, handlePromptSendError],
+    [sessionId, isSubagent, supportsFork, forkSession, setActiveSession, materializeDraftAndSend, focusComposerEnd, agent, workspaceCwd, sessionTitle, isZh, loadedFromRound, loadRoundRange, send, setComposerValue, syncScrollIntentOnSend, handlePromptSendError],
   );
 
   const handleComposerSteer = useCallback(
@@ -2575,7 +2585,7 @@ export function ChatView({
       const actualRoundIdx = totalEarlierRoundsRef.current + localIndex;
       const isLastRound = actualRoundIdx === loadedFromRoundRef.current + roundsLengthRef.current - 1;
       const isSearchHit = activeMatchedRoundIdx === actualRoundIdx;
-      const canBranch = !readOnlySubagent && !!agent;
+      const canBranch = !readOnlySubagent && !isSubagent && !!agent;
       const roundEvents = internalEventsByRound.get(actualRoundIdx) ?? [];
       const segments = interleaveRoundItems(round.agentMessages, roundEvents);
       let lastMessageSegmentIdx = -1;
@@ -2663,6 +2673,7 @@ export function ChatView({
     [
       activeMatchedRoundIdx,
       readOnlySubagent,
+      isSubagent,
       agent,
       internalEventsByRound,
       isZh,
@@ -3644,6 +3655,13 @@ export function ChatView({
               isStreaming={isStreaming || usesReceipts && submissions.some(({ state }) => state.status === 'pending')}
               allowSendWhileStreaming={true}
               disabled={!sessionId || agent?.status === 'disconnected'}
+              placeholder={
+                isSubagent
+                  ? isZh
+                    ? `给子代理${sessionTitle ? `「${sessionTitle}」` : ''}发送消息…`
+                    : `Message subagent${sessionTitle ? ` "${sessionTitle}"` : ''}…`
+                  : undefined
+              }
               promptCapabilities={promptCapabilities}
               availableCommands={mergedCommands}
               history={composerHistory}
@@ -3651,7 +3669,23 @@ export function ChatView({
               workspaceCwd={workspaceCwd}
               toolbarLeft={
                 <>
-                  <SessionConfigPanel sessionId={sessionId} />
+                  {isSubagent && (
+                    <span
+                      className={styles.acpChatSubagentTag}
+                      title={
+                        isZh
+                          ? '当前直接向子代理发送消息，保留其独立上下文且不打断主会话'
+                          : 'Messaging subagent directly without interrupting the parent session'
+                      }
+                    >
+                      <RobotOutlined />
+                      <span>{isZh ? '子代理' : 'Subagent'}</span>
+                    </span>
+                  )}
+                  <SessionConfigPanel
+                    sessionId={sessionId}
+                    agentIdOverride={agent?.id ?? agentIdOverride}
+                  />
                   {workspaceCwd && (
                     <button
                       type="button"
