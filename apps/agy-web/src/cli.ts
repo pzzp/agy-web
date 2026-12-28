@@ -16,6 +16,7 @@ import {
   getAgyWebConfigPath,
   getAgyWebStateDir,
   getEffectiveProxySummary,
+  isLoopbackHost,
   loadAgyWebConfig,
   resolveAgyBinary,
   updateAgyWebConfig,
@@ -108,7 +109,15 @@ function flagBool(flags: Record<string, string | boolean>, ...names: string[]): 
   return names.some((n) => flags[n] === true);
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '0.0.0.0', '::', '[::]']);
+function ensureProbeNoProxy(url: string): void {
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    // Ignore malformed URL
+  }
+  ensureLoopbackNoProxyInProcess(host);
+}
 
 function getSelfSpawn(subArgs: string[]): { cmd: string; args: string[] } {
   const entry = process.argv[1] ?? '';
@@ -202,7 +211,8 @@ async function stopPid(name: string, label: string): Promise<boolean> {
 
   // Try cross-platform graceful shutdown first (works cleanly on Windows & POSIX).
   if (rec.port > 0) {
-    ensureLoopbackNoProxyInProcess();
+    const shutdownUrl = `${probeBaseUrl(rec.host, rec.port)}/internal/shutdown`;
+    ensureProbeNoProxy(shutdownUrl);
     try {
       const headers: Record<string, string> = {};
       const token =
@@ -210,7 +220,7 @@ async function stopPid(name: string, label: string): Promise<boolean> {
         process.env.AGY_WEB_AUTH_TOKEN?.trim() ||
         (await loadAgyWebConfig()).authToken?.trim();
       if (token) headers.Authorization = `Bearer ${token}`;
-      await fetch(`${probeBaseUrl(rec.host, rec.port)}/internal/shutdown`, {
+      await fetch(shutdownUrl, {
         method: 'POST',
         headers,
         signal: AbortSignal.timeout(1500),
@@ -263,15 +273,22 @@ async function waitForHealth(
   url: string,
   timeoutMs = 15_000,
   authToken?: string,
+  child?: ReturnType<typeof spawn>,
 ): Promise<Record<string, unknown> | null> {
-  ensureLoopbackNoProxyInProcess();
+  ensureProbeNoProxy(url);
   const headers: Record<string, string> = {};
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      return null;
+    }
     try {
       const resp = await fetch(url, { headers, signal: AbortSignal.timeout(1500) });
       if (resp.ok) {
+        if (child && (child.exitCode !== null || child.signalCode !== null)) {
+          return null;
+        }
         return (await resp.json()) as Record<string, unknown>;
       }
     } catch {}
@@ -398,7 +415,7 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
       '';
     if (configured) {
       effectiveAuthToken = configured;
-    } else if (!LOOPBACK_HOSTS.has(params.host.trim())) {
+    } else if (!isLoopbackHost(params.host)) {
       effectiveAuthToken = randomBytes(24).toString('hex');
     }
   }
@@ -439,12 +456,14 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     const { cmd: dCmd, args: dArgs } = getSelfSpawn(commonDaemonArgs);
     const { cmd: wCmd, args: wArgs } = getSelfSpawn(commonWebArgs);
     const daemonChild = spawn(dCmd, dArgs, { stdio: 'inherit', env: process.env });
-    const daemonReady = await waitForHealth(`${daemonUrl}/healthz`, 15_000);
+    const daemonReady = await waitForHealth(`${daemonUrl}/healthz`, 15_000, undefined, daemonChild);
     if (!daemonReady) {
-      if (process.platform === 'win32' && daemonChild.pid) {
-        spawnSync('taskkill', ['/PID', String(daemonChild.pid), '/T', '/F'], { windowsHide: true });
-      } else {
-        daemonChild.kill('SIGTERM');
+      if (daemonChild.exitCode === null && daemonChild.signalCode === null) {
+        if (process.platform === 'win32' && daemonChild.pid) {
+          spawnSync('taskkill', ['/PID', String(daemonChild.pid), '/T', '/F'], { windowsHide: true });
+        } else {
+          daemonChild.kill('SIGTERM');
+        }
       }
       throw new Error(`agy-web-daemon failed to become healthy on ${daemonUrl}`);
     }
@@ -474,6 +493,8 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     const cleanup = (): Promise<void> => {
       if (cleanupPromise) return cleanupPromise;
       cleanupPromise = (async () => {
+        ensureProbeNoProxy(`${webProbeUrl}/internal/shutdown`);
+        ensureProbeNoProxy(`${daemonUrl}/internal/shutdown`);
         const webHeaders: Record<string, string> = {};
         if (effectiveAuthToken) webHeaders.Authorization = `Bearer ${effectiveAuthToken}`;
         await Promise.allSettled([

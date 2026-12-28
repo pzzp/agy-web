@@ -14,19 +14,20 @@ export class BunBridgeSocket implements BridgeSocket {
   private readonly messageListeners = new Set<MessageListener>();
   private readonly closeListeners = new Set<CloseListener>();
   private readonly errorListeners = new Set<ErrorListener>();
-  private closed = false;
+  private closing = false;
+  private closeEmitted = false;
 
   constructor(raw: ServerWebSocket<unknown>) {
     this.raw = raw;
   }
 
   get readyState(): number {
-    if (this.closed) return 3;
+    if (this.closing || this.closeEmitted) return 3;
     return this.raw.readyState === 1 ? SOCKET_OPEN : this.raw.readyState;
   }
 
   send(data: string): void {
-    if (this.closed || this.raw.readyState !== 1) return;
+    if (this.closing || this.closeEmitted || this.raw.readyState !== 1) return;
     try {
       this.raw.send(data);
     } catch (err) {
@@ -35,12 +36,12 @@ export class BunBridgeSocket implements BridgeSocket {
   }
 
   close(code?: number, reason?: string): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.closing || this.closeEmitted) return;
+    this.closing = true;
     try {
       this.raw.close(code, reason);
     } catch {
-      // Ignore close race
+      this.emitClose();
     }
   }
 
@@ -61,8 +62,9 @@ export class BunBridgeSocket implements BridgeSocket {
   }
 
   emitClose(): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.closeEmitted) return;
+    this.closing = true;
+    this.closeEmitted = true;
     for (const fn of this.closeListeners) {
       fn();
     }

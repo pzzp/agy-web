@@ -21,6 +21,15 @@ export interface AgyWebConfig {
 
 const VALID_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:']);
 const LOOPBACK_NO_PROXY = ['127.0.0.1', 'localhost', '::1'];
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/**
+ * Single authoritative loopback host check shared across CLI, webServer, and
+ * daemonServer. Never treats wildcard bind addresses (`0.0.0.0`, `::`) as loopback.
+ */
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(host.trim().toLowerCase());
+}
 
 export function getAgyWebConfigDir(): string {
   const override = process.env.AGY_WEB_CONFIG_DIR?.trim();
@@ -133,15 +142,28 @@ function sanitizeConfig(raw: unknown): AgyWebConfig {
   return out;
 }
 
+async function readAgyWebConfigStrict(path: string): Promise<AgyWebConfig> {
+  try {
+    const raw = await readFile(path, 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Invalid JSON object in ${path}`);
+    }
+    return sanitizeConfig(parsed);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return {};
+    }
+    throw err;
+  }
+}
+
 export async function loadAgyWebConfig(): Promise<AgyWebConfig> {
   const path = getAgyWebConfigPath();
   try {
-    const raw = await readFile(path, 'utf-8');
-    return sanitizeConfig(JSON.parse(raw));
+    return await readAgyWebConfigStrict(path);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      console.warn(`[agy-web] failed to read config ${path}:`, err);
-    }
+    console.warn(`[agy-web] failed to read config ${path}:`, err);
     return {};
   }
 }
@@ -154,7 +176,7 @@ export async function updateAgyWebConfig(
     validateProxyUrl(patch.proxy);
   }
   return serializeFileWrite(path, async () => {
-    const current = await loadAgyWebConfig();
+    const current = await readAgyWebConfigStrict(path);
     const next: Record<string, unknown> = { ...current };
     for (const [k, v] of Object.entries(patch)) {
       if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) {
@@ -164,7 +186,7 @@ export async function updateAgyWebConfig(
       }
     }
     const clean = sanitizeConfig(next);
-    await writeJsonAtomic(path, clean);
+    await writeJsonAtomic(path, clean, { mode: 0o600 });
     return clean;
   });
 }
@@ -279,9 +301,13 @@ export function mergeNoProxyList(...lists: Array<string | undefined>): string {
   return out.join(',');
 }
 
-/** Ensure loopback daemon traffic in the current process never routes through a proxy. */
-export function ensureLoopbackNoProxyInProcess(): void {
-  const merged = mergeNoProxyList(process.env.NO_PROXY, process.env.no_proxy);
+/** Ensure loopback (and optional extra probe target) traffic in the current process never routes through a proxy. */
+export function ensureLoopbackNoProxyInProcess(...extraHosts: string[]): void {
+  const merged = mergeNoProxyList(
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+    extraHosts.filter(Boolean).join(','),
+  );
   process.env.NO_PROXY = merged;
   process.env.no_proxy = merged;
 }

@@ -26,6 +26,7 @@ import {
 } from '../agyWebConfig.js';
 import {
   errorRes,
+  HttpError,
   jsonRes,
   readJsonBody,
   type ApiRouteContext,
@@ -306,6 +307,9 @@ export async function handleAntigravityRoutes(
         true,
       );
     } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonRes({ error: err.message }, err.status, true);
+      }
       return jsonRes(
         { error: err instanceof Error ? err.message : 'Invalid agy-web config' },
         400,

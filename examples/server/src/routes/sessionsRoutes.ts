@@ -245,11 +245,12 @@ export async function handleSessionsRoutes(
         preferredAgentPid: state.agentPid,
         trackedTasks: state.trackedTasks,
       });
-      if (result.ok && result.isSchedule && taskId) {
-        await ctx.daemon.notifyDismissSchedule(sid, taskId);
+      const resolvedTaskId = result.taskId || taskId;
+      if (result.ok && result.isSchedule && resolvedTaskId) {
+        await ctx.daemon.notifyDismissSchedule(sid, resolvedTaskId);
       } else {
         ctx.daemon.notifyActivityRefresh(
-          result.ok && taskId ? { sessionId: sid, taskId } : undefined,
+          result.ok && resolvedTaskId ? { sessionId: sid, taskId: resolvedTaskId } : undefined,
         );
       }
       return jsonRes(result, 200, true);

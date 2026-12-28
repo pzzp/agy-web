@@ -256,9 +256,9 @@ export async function createSessionShare(
 
   const indexPath = getIndexPath();
   await serializeFileWrite(indexPath, async () => {
+    const current = await readIndexFile();
     await mkdir(getSharesDir(), { recursive: true });
     await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
-    const current = await readIndexFile();
     const next = [summary, ...current.filter((item) => item.shareId !== shareId)];
     await writeJsonAtomic(indexPath, next);
   });
@@ -330,8 +330,8 @@ export async function updateSessionShare(
       ...(selectedBlockIds ? { selectedBlockIds } : {}),
     };
 
-    await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
     const current = await readIndexFile();
+    await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
     const next = [summary, ...current.filter((item) => item.shareId !== shareId)];
     await writeJsonAtomic(indexPath, next);
     return summary;

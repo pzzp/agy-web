@@ -63,7 +63,11 @@ export function serializeFileWrite<T>(filePath: string, fn: () => Promise<T>): P
  * permission bits (e.g. `0600`), and cleaning up the temp file on any
  * write/rename failure.
  */
-export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+export async function writeJsonAtomic(
+  filePath: string,
+  data: unknown,
+  options?: { mode?: number },
+): Promise<void> {
   const resolved = resolve(filePath);
   return serializeFileWrite(resolved, async () => {
     let targetPath = resolved;
@@ -84,12 +88,14 @@ export async function writeJsonAtomic(filePath: string, data: unknown): Promise<
     const doWrite = async () => {
       await mkdir(dirname(targetPath), { recursive: true });
 
-      let existingMode: number | undefined;
-      try {
-        const info = await stat(targetPath);
-        existingMode = info.mode & 0o777;
-      } catch {
-        // New file — use default mode.
+      let targetMode: number | undefined = options?.mode;
+      if (targetMode === undefined) {
+        try {
+          const info = await stat(targetPath);
+          targetMode = info.mode & 0o777;
+        } catch {
+          // New file — use default mode.
+        }
       }
 
       const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
@@ -99,12 +105,12 @@ export async function writeJsonAtomic(filePath: string, data: unknown): Promise<
         await writeFile(
           tmpPath,
           payload,
-          process.platform !== 'win32' && existingMode !== undefined
-            ? { encoding: 'utf-8', mode: existingMode }
+          process.platform !== 'win32' && targetMode !== undefined
+            ? { encoding: 'utf-8', mode: targetMode }
             : 'utf-8',
         );
-        if (process.platform !== 'win32' && existingMode !== undefined) {
-          await chmod(tmpPath, existingMode);
+        if (process.platform !== 'win32' && targetMode !== undefined) {
+          await chmod(tmpPath, targetMode);
         }
         let lastRenameErr: unknown = null;
         for (let attempt = 0; attempt < 6; attempt++) {

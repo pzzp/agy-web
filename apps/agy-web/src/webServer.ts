@@ -8,6 +8,7 @@ import { cancelAgyOAuthLogin } from '../../../examples/server/src/agyBootstrap.j
 import {
   ensureLoopbackNoProxyInProcess,
   getEffectiveProxySummary,
+  isLoopbackHost,
   loadAgyWebConfig,
   resolveAgyBinary,
 } from '../../../examples/server/src/agyWebConfig.js';
@@ -50,7 +51,6 @@ export interface WebServerOptions {
   noAuth?: boolean;
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const AUTH_COOKIE_NAME = 'agy_web_token';
 
 type WebWsData =
@@ -216,7 +216,7 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
       '';
     if (configuredToken) {
       requiredAuthToken = configuredToken;
-    } else if (!LOOPBACK_HOSTS.has(host)) {
+    } else if (!isLoopbackHost(host)) {
       // Keep auto-generated non-loopback tokens ephemeral in memory so future
       // loopback restarts are not permanently locked into auth mode.
       requiredAuthToken = randomBytes(24).toString('hex');

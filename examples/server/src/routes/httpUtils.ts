@@ -631,11 +631,14 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     proxy?: string;
     noProxy?: string;
   }): Promise<boolean> {
-    if (patch?.agyBin?.trim()) {
-      opts.setAgyBin(patch.agyBin.trim());
+    const explicitBin = opts.agyBinOption?.trim();
+    if (explicitBin) {
+      opts.setAgyBin(resolveAgyBinary(explicitBin));
+    } else if (patch?.agyBin?.trim()) {
+      opts.setAgyBin(resolveAgyBinary(patch.agyBin.trim()));
     } else {
       const latestCfg = await loadAgyWebConfig();
-      opts.setAgyBin(resolveAgyBinary(opts.agyBinOption ?? latestCfg.agyBin));
+      opts.setAgyBin(resolveAgyBinary(latestCfg.agyBin));
     }
     if (daemonHttpUrl) {
       try {

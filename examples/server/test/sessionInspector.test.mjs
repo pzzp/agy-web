@@ -541,6 +541,24 @@ test('authority dismissedSchedules/dismissedSubagents and activePromptIds overri
     assert.equal(subMap.get('sub-hist-0001'), 'running');
     assert.equal(subMap.get('sub-dism-0002'), 'completed');
     assert.equal(rt.tasks.some((t) => t.taskId === 'task-999'), false);
+
+    // When daemon authority is explicitly provided as empty sets (e.g. after agent restart),
+    // authority is sole source of truth and stale local sets do not override it.
+    const rtAfterRestart = await inspectSessionRuntime(parentId, false, {
+      agentPid: 99999,
+      agentStartedAtMs,
+      liveTasks: [],
+      dismissedSubagents: new Set(),
+      dismissedSchedules: new Set(),
+      trackedTasks: [
+        { sessionId: parentId, taskId: 'task-999', summary: 'Timer: ping', isSchedule: true, createdAtMs: now - 1000 },
+      ],
+    });
+    assert.equal(
+      rtAfterRestart.subagents.find((s) => s.sessionId === 'sub-dism-0002')?.status,
+      'running',
+    );
+    assert.equal(rtAfterRestart.tasks.some((t) => t.taskId === 'task-999'), true);
   } finally {
     if (prevBrain === undefined) delete process.env.AGY_BRAIN_DIR;
     else process.env.AGY_BRAIN_DIR = prevBrain;

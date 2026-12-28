@@ -91,6 +91,7 @@ function runOrFail(cmd: string, args: string[], cwd: string, env?: NodeJS.Proces
     cwd,
     env: env ?? process.env,
     stdio: 'inherit',
+    shell: process.platform === 'win32' && cmd === 'pnpm',
   });
   if (res.status !== 0) {
     throw new Error(`Command failed (${res.status ?? res.signal}): ${cmd} ${args.join(' ')}`);

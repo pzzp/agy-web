@@ -95,17 +95,22 @@ async function backupCorruptPrefsFile(
   return serializeFileWrite(storePath, async () => {
     // Re-read under the write lock so a concurrent valid save is never
     // mistakenly renamed to `.corrupt.<ts>` due to a stale lock-free read.
+    let freshRaw: string;
     try {
-      const freshRaw = await readFile(storePath, 'utf-8');
-      const freshParsed = JSON.parse(freshRaw) as unknown;
-      if (freshParsed && typeof freshParsed === 'object' && !Array.isArray(freshParsed)) {
-        return sanitize(freshParsed);
-      }
+      freshRaw = await readFile(storePath, 'utf-8');
     } catch (recheckErr) {
       if ((recheckErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return emptyPrefs;
       }
-      // Confirmed still corrupt under the lock; proceed to backup.
+      throw recheckErr;
+    }
+    try {
+      const freshParsed = JSON.parse(freshRaw) as unknown;
+      if (freshParsed && typeof freshParsed === 'object' && !Array.isArray(freshParsed)) {
+        return sanitize(freshParsed);
+      }
+    } catch {
+      // Confirmed still corrupt JSON under the lock; proceed to backup.
     }
 
     const backupPath = `${storePath}.corrupt.${Date.now()}`;

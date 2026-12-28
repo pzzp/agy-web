@@ -263,6 +263,41 @@ async function downloadFileWithSha512(
       const out = createWriteStream(destPath);
       let downloaded = 0;
       let errText = '';
+      let settled = false;
+      let childClosed = false;
+      let childExitCode: number | null = null;
+      let outFinished = false;
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        out.destroy();
+        if (!childClosed && child.exitCode === null && !child.killed) {
+          try {
+            child.kill();
+          } catch {}
+        }
+        reject(err);
+      };
+
+      const maybeResolve = () => {
+        if (settled || !childClosed || !outFinished) return;
+        settled = true;
+        if (childExitCode === 0) {
+          resolve();
+        } else {
+          reject(new Error(errText.trim() || `curl exited with code ${childExitCode}`));
+        }
+      };
+
+      out.on('error', (err) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
+      out.on('finish', () => {
+        outFinished = true;
+        maybeResolve();
+      });
+
       child.stdout?.on('data', (chunk: Buffer) => {
         downloaded += chunk.length;
         hash.update(chunk);
@@ -273,14 +308,19 @@ async function downloadFileWithSha512(
         errText += chunk.toString('utf-8');
       });
       child.on('error', (err) => {
-        out.destroy();
-        reject(err);
+        fail(err instanceof Error ? err : new Error(String(err)));
       });
       child.on('close', (code) => {
-        out.end(() => {
-          if (code === 0) resolve();
-          else reject(new Error(errText.trim() || `curl exited with code ${code}`));
-        });
+        childClosed = true;
+        childExitCode = code;
+        if (code !== 0) {
+          fail(new Error(errText.trim() || `curl exited with code ${code}`));
+          return;
+        }
+        if (!child.stdout) {
+          out.end();
+        }
+        maybeResolve();
       });
     });
     return hash.digest('hex');
@@ -391,28 +431,32 @@ export async function installAgyBinary(options?: {
       return done;
     }
 
-    const { proxy } = await resolveEffectiveProxy(options?.proxy, options?.noProxy);
-
-    emitInstallProgress({
-      state: 'fetching_manifest',
-      platformKey,
-      downloadedBytes: 0,
-      totalBytes: 0,
-      percent: 0,
-      message: `Fetching release manifest for ${platformKey}...`,
-    });
-
-    const manifestUrl = `${AGY_RELEASE_BASE_URL}/manifests/${platformKey}.json`;
-    const manifest = await fetchJsonWithProxy<AgyManifest>(manifestUrl, proxy);
-    if (!manifest?.url || !manifest?.sha512) {
-      throw new Error(`Invalid release manifest from ${manifestUrl}`);
-    }
-
-    const destDir = dirname(targetPath);
-    await mkdir(destDir, { recursive: true });
-    const tmpPath = `${targetPath}.download.${process.pid}.${Date.now()}`;
+    let tmpPath: string | null = null;
+    let manifestVersion: string | undefined;
 
     try {
+      const { proxy } = await resolveEffectiveProxy(options?.proxy, options?.noProxy);
+
+      emitInstallProgress({
+        state: 'fetching_manifest',
+        platformKey,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+        message: `Fetching release manifest for ${platformKey}...`,
+      });
+
+      const manifestUrl = `${AGY_RELEASE_BASE_URL}/manifests/${platformKey}.json`;
+      const manifest = await fetchJsonWithProxy<AgyManifest>(manifestUrl, proxy);
+      if (!manifest?.url || !manifest?.sha512) {
+        throw new Error(`Invalid release manifest from ${manifestUrl}`);
+      }
+      manifestVersion = manifest.version;
+
+      const destDir = dirname(targetPath);
+      await mkdir(destDir, { recursive: true });
+      tmpPath = `${targetPath}.download.${process.pid}.${Date.now()}`;
+
       emitInstallProgress({
         state: 'downloading',
         platformKey,
@@ -480,12 +524,14 @@ export async function installAgyBinary(options?: {
       emitInstallProgress(done);
       return done;
     } catch (err) {
-      await unlink(tmpPath).catch(() => {});
+      if (tmpPath) {
+        await unlink(tmpPath).catch(() => {});
+      }
       const message = err instanceof Error ? err.message : String(err);
       emitInstallProgress({
         state: 'error',
         platformKey,
-        version: manifest.version,
+        ...(manifestVersion ? { version: manifestVersion } : {}),
         downloadedBytes: currentInstallProgress.downloadedBytes,
         totalBytes: currentInstallProgress.totalBytes,
         percent: currentInstallProgress.percent,

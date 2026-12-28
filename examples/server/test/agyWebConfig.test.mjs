@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import {
   buildAgySubprocessEnv,
   ensureLoopbackNoProxyInProcess,
   getEffectiveProxySummary,
+  isLoopbackHost,
   loadAgyWebConfig,
   mergeNoProxyList,
   resolveDataFilePath,
@@ -177,19 +178,53 @@ test('stripTerminalControlChars and parseUsageOutput preserve Windows CRLF lines
   });
 });
 
-test('ensureLoopbackNoProxyInProcess enforces loopback hosts without injecting arbitrary custom entries', () => {
+test('ensureLoopbackNoProxyInProcess enforces loopback hosts and optional probe targets', () => {
   const prevUpper = process.env.NO_PROXY;
   const prevLower = process.env.no_proxy;
   try {
     delete process.env.NO_PROXY;
     delete process.env.no_proxy;
-    ensureLoopbackNoProxyInProcess();
+    ensureLoopbackNoProxyInProcess('192.168.1.50');
     assert.equal(process.env.NO_PROXY?.includes('127.0.0.1'), true);
     assert.equal(process.env.NO_PROXY?.includes('localhost'), true);
+    assert.equal(process.env.NO_PROXY?.includes('192.168.1.50'), true);
   } finally {
     if (prevUpper === undefined) delete process.env.NO_PROXY;
     else process.env.NO_PROXY = prevUpper;
     if (prevLower === undefined) delete process.env.no_proxy;
     else process.env.no_proxy = prevLower;
+  }
+});
+
+test('isLoopbackHost matches loopback addresses case-insensitively and excludes wildcard bind hosts', () => {
+  assert.equal(isLoopbackHost('127.0.0.1'), true);
+  assert.equal(isLoopbackHost('LOCALHOST'), true);
+  assert.equal(isLoopbackHost('::1'), true);
+  assert.equal(isLoopbackHost('[::1]'), true);
+  assert.equal(isLoopbackHost('0.0.0.0'), false);
+  assert.equal(isLoopbackHost('::'), false);
+  assert.equal(isLoopbackHost('[::]'), false);
+  assert.equal(isLoopbackHost('192.168.1.20'), false);
+});
+
+test('updateAgyWebConfig refuses to overwrite corrupt config.json and restricts permissions to 0600', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-web-cfg-strict-'));
+  const cfgPath = join(dir, 'config.json');
+  const prevFile = process.env.AGY_WEB_CONFIG_FILE;
+  try {
+    process.env.AGY_WEB_CONFIG_FILE = cfgPath;
+    await updateAgyWebConfig({ authToken: 'secret-token', port: 31004 });
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
+    }
+
+    const corrupt = '{ "authToken": "keep-me", broken';
+    writeFileSync(cfgPath, corrupt, 'utf-8');
+    await assert.rejects(() => updateAgyWebConfig({ proxy: 'http://127.0.0.1:7890' }));
+    assert.equal(readFileSync(cfgPath, 'utf-8'), corrupt);
+  } finally {
+    if (prevFile === undefined) delete process.env.AGY_WEB_CONFIG_FILE;
+    else process.env.AGY_WEB_CONFIG_FILE = prevFile;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

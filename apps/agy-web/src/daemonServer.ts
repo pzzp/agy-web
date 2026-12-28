@@ -1,9 +1,14 @@
 import { homedir } from 'node:os';
 import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
-import { dismissSessionSubagent } from '../../../examples/server/src/sessionInspector.js';
+import {
+  dismissSessionSubagent,
+  isSafeSessionId,
+  isSafeSubagentId,
+} from '../../../examples/server/src/sessionInspector.js';
 import {
   ensureLoopbackNoProxyInProcess,
   getEffectiveProxySummary,
+  isLoopbackHost,
   loadAgyWebConfig,
   resolveAgyBinary,
   validateProxyUrl,
@@ -11,8 +16,6 @@ import {
 import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
 import { isLoopbackDirect } from '../../../examples/server/src/routes/httpUtils.js';
 import { BunBridgeSocket } from './bunSocket.js';
-
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 export interface DaemonServerOptions {
   host?: string;
@@ -65,7 +68,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
     cfg.cwd ||
     homedir();
 
-  if (!LOOPBACK_HOSTS.has(host) && process.env.AGY_WEB_ALLOW_REMOTE_DAEMON !== '1') {
+  if (!isLoopbackHost(host) && process.env.AGY_WEB_ALLOW_REMOTE_DAEMON !== '1') {
     throw new Error(
       `Refusing to bind unauthenticated agy-web-daemon to non-loopback host "${host}" (set AGY_WEB_ALLOW_REMOTE_DAEMON=1 to override)`,
     );
@@ -114,7 +117,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
       ) {
         return jsonResponse({ error: 'Forbidden' }, 403);
       }
-      if (LOOPBACK_HOSTS.has(host)) {
+      if (isLoopbackHost(host)) {
         if (!isLoopbackDirect(req, remote)) {
           return jsonResponse({ error: 'Loopback only' }, 403);
         }
@@ -123,7 +126,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
           const hostname = hostHeader.startsWith('[')
             ? hostHeader.slice(1, hostHeader.indexOf(']'))
             : hostHeader.replace(/:\d+$/, '');
-          if (!LOOPBACK_HOSTS.has(hostname)) {
+          if (!isLoopbackHost(hostname)) {
             return jsonResponse({ error: 'Forbidden host' }, 403);
           }
         }
@@ -270,11 +273,12 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
         try {
           const body = (await req.json()) as { sessionId?: unknown; taskId?: unknown };
           const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
-          const taskId = typeof body?.taskId === 'string' ? body.taskId.trim() : '';
-          if (!sid || !taskId) {
-            return jsonResponse({ ok: false, error: 'Missing sessionId or taskId' }, 400);
+          const rawTaskId = typeof body?.taskId === 'string' ? body.taskId.trim() : '';
+          const shortTaskId = rawTaskId.includes('/') ? rawTaskId.split('/').pop()! : rawTaskId;
+          if (!sid || !shortTaskId || !isSafeSessionId(sid) || !isSafeSubagentId(shortTaskId)) {
+            return jsonResponse({ ok: false, error: 'Invalid sessionId or taskId' }, 400);
           }
-          bridge.dismissSchedule(sid, taskId);
+          bridge.dismissSchedule(sid, shortTaskId);
           bridge.triggerActivityRefresh(true);
           return jsonResponse({ ok: true });
         } catch {

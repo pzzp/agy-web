@@ -592,6 +592,7 @@ export class PersistentAcpBridge {
   private activityDebounce: ReturnType<typeof setTimeout> | null = null;
   private activityBroadcastInFlight = false;
   private activityBroadcastPending = false;
+  private readonly pendingForceSendSockets = new Set<BridgeSocket>();
   private lastActivityJson = '{}';
   private lastActivitySnapshot: Record<string, SessionActivitySummary> = {};
   private bridgeEpoch = randomUUID();
@@ -687,6 +688,11 @@ export class PersistentAcpBridge {
     const shortId = normalizeShortTaskId(taskId);
     map.delete(shortId);
     map.delete(taskId);
+    for (const [key, task] of map) {
+      if (task.toolCallId && task.toolCallId === taskId) {
+        map.delete(key);
+      }
+    }
     if (map.size === 0) this.trackedTasksBySession.delete(sessionId);
   }
 
@@ -939,11 +945,16 @@ export class PersistentAcpBridge {
   }
 
   private async refreshAndBroadcastActivity(forceSendTo?: BridgeSocket | false): Promise<void> {
+    if (forceSendTo && forceSendTo.readyState === SOCKET_OPEN) {
+      this.pendingForceSendSockets.add(forceSendTo);
+    }
     if (this.activityBroadcastInFlight) {
       this.activityBroadcastPending = true;
       return;
     }
     this.activityBroadcastInFlight = true;
+    const forceTargets = Array.from(this.pendingForceSendSockets);
+    this.pendingForceSendSockets.clear();
     try {
       const aliveTrackedTaskKeys = new Set<string>();
       const snapshot = await this.getLiveActivitySnapshot(aliveTrackedTaskKeys);
@@ -996,15 +1007,19 @@ export class PersistentAcpBridge {
             client.send(line);
           }
         }
-      } else if (forceSendTo && forceSendTo.readyState === SOCKET_OPEN) {
-        forceSendTo.send(line);
+      } else {
+        for (const target of forceTargets) {
+          if (this.clients.has(target) && target.readyState === SOCKET_OPEN) {
+            target.send(line);
+          }
+        }
       }
       this.ensureActivityMonitor();
     } catch {
       // Non-fatal activity probe error
     } finally {
       this.activityBroadcastInFlight = false;
-      if (this.activityBroadcastPending) {
+      if (this.activityBroadcastPending || this.pendingForceSendSockets.size > 0) {
         this.activityBroadcastPending = false;
         void this.refreshAndBroadcastActivity(false);
       }
@@ -1306,6 +1321,7 @@ export class PersistentAcpBridge {
     for (const req of this.pendingAgentRequests.values()) {
       if (options?.onlyGlobal && req.sessionId) continue;
       if (options?.onlySessionId && req.sessionId !== options.onlySessionId) continue;
+      if (!options?.allowSameSocket && req.deliveredTo.has(ws)) continue;
       const prevOpen = Boolean(req.sentTo && req.sentTo.readyState === SOCKET_OPEN);
       if (prevOpen) {
         if (req.sentTo === ws) {
@@ -1441,14 +1457,33 @@ export class PersistentAcpBridge {
     if (!expectedProc || this.proc === expectedProc) {
       this.proc = null;
     }
-    this.scheduleActivityBroadcast(true);
-    // Close all attached sockets with 1012 (Service Restart) so browsers
-    // reconnect cleanly, re-run `initialize` against the fresh `agy acp`,
-    // receive the new `bridgeEpoch`, and reload visible sessions.
-    for (const client of Array.from(this.clients)) {
+    this.stopActivityTimers();
+    this.pendingForceSendSockets.clear();
+    this.lastActivitySnapshot = {};
+    this.lastActivityJson = '{}';
+
+    // Detach and close all attached sockets with 1012 (Service Restart) and an
+    // RFC 6455 compliant reason (<= 123 UTF-8 bytes) so browsers reconnect
+    // cleanly, re-run `initialize` against the fresh `agy acp`, receive the
+    // new `bridgeEpoch`, and reload visible sessions without leaking old clients.
+    const clientsToClose = Array.from(this.clients);
+    this.clients.clear();
+    this.socketClientId.clear();
+    this.sessionOwners.clear();
+    this.lastActiveWs = null;
+    const closeReason = (() => {
+      const buf = Buffer.from(reason, 'utf-8');
+      if (buf.byteLength <= 123) return reason;
+      let truncated = reason.slice(0, 120);
+      while (Buffer.byteLength(truncated, 'utf-8') > 120 && truncated.length > 0) {
+        truncated = truncated.slice(0, -1);
+      }
+      return `${truncated}...`;
+    })();
+    for (const client of clientsToClose) {
       if (client.readyState === SOCKET_OPEN) {
         try {
-          client.close(1012, reason);
+          client.close(1012, closeReason);
         } catch {
           // Ignore already-closing sockets
         }
@@ -1882,7 +1917,7 @@ export class PersistentAcpBridge {
         ...(Array.isArray(loadRes?.configOptions) ? { configOptions: loadRes.configOptions } : {}),
         ...(Array.isArray(loadRes?.availableCommands) ? { availableCommands: loadRes.availableCommands } : {}),
       });
-      this.flushPendingAgentRequestsTo(ws, { onlySessionId: sid, allowSameSocket: true });
+      this.flushPendingAgentRequestsTo(ws, { onlySessionId: sid });
       return;
     }
 
@@ -2172,6 +2207,8 @@ export class PersistentAcpBridge {
       } else if ((msg.method === 'session/close' || msg.method === 'session/delete') && sid) {
         const closingCache = this.sessionCaches.get(sid);
         if (closingCache) {
+          closingCache.loadingReqId = null;
+          closingCache.loadingWs = null;
           for (const waiter of closingCache.loadingWaiters) {
             if (waiter.ws.readyState === SOCKET_OPEN) {
               waiter.ws.send(
@@ -2217,7 +2254,15 @@ export class PersistentAcpBridge {
   private async restorePersistedSessionConfig(
     sessionId: string,
     baseResult: Record<string, unknown>,
+    expectedEpoch: string,
+    cache: SessionReplayCache,
+    bridgeId: number,
   ): Promise<Record<string, unknown>> {
+    const isStillValid = () =>
+      this.bridgeEpoch === expectedEpoch &&
+      this.sessionCaches.get(sessionId) === cache &&
+      cache.loadingReqId === bridgeId;
+
     let configOptions = Array.isArray(baseResult.configOptions)
       ? (baseResult.configOptions as unknown[])
       : null;
@@ -2226,9 +2271,11 @@ export class PersistentAcpBridge {
     let desiredOptions: Record<string, SessionConfigValue> | undefined = (
       await getSavedSessionConfig(sessionId)
     )?.options;
+    if (!isStillValid()) return baseResult;
     if (!desiredOptions) {
       desiredOptions =
         (await inferSessionConfigFromTranscriptTail(sessionId, configOptions)) ?? undefined;
+      if (!isStillValid()) return baseResult;
     }
 
     if (desiredOptions) {
@@ -2237,6 +2284,7 @@ export class PersistentAcpBridge {
       const keys = Object.keys(desiredOptions);
       keys.sort((a, b) => (a === 'model' ? -1 : b === 'model' ? 1 : 0));
       for (const configId of keys) {
+        if (!isStillValid()) return baseResult;
         const targetVal = desiredOptions[configId];
         const spec = collectOptionSpec(configOptions, configId);
         if (!spec || spec.currentValue === targetVal) continue;
@@ -2251,6 +2299,7 @@ export class PersistentAcpBridge {
             { sessionId, configId, value: targetVal },
             10_000,
           );
+          if (!isStillValid()) return baseResult;
           const respRes = resp.result as Record<string, unknown> | undefined;
           if (Array.isArray(respRes?.configOptions)) {
             configOptions = respRes.configOptions;
@@ -2264,6 +2313,7 @@ export class PersistentAcpBridge {
       }
     }
 
+    if (!isStillValid()) return baseResult;
     const effective = extractPersistedConfigFromOptions(configOptions);
     if (effective) {
       void saveSessionConfig(sessionId, effective);
@@ -2327,8 +2377,24 @@ export class PersistentAcpBridge {
     primaryEntry: PendingClientRequest | undefined,
     rawMsg: Record<string, unknown>,
     finalResult: Record<string, unknown> | undefined,
+    expectedEpoch: string,
   ): void {
-    if (cache.loadingReqId !== bridgeId) return;
+    if (
+      this.bridgeEpoch !== expectedEpoch ||
+      this.sessionCaches.get(loadedSid) !== cache ||
+      cache.loadingReqId !== bridgeId
+    ) {
+      if (primaryEntry && primaryEntry.ws.readyState === SOCKET_OPEN) {
+        primaryEntry.ws.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: primaryEntry.origId,
+            error: { code: -32000, message: 'Session closed' },
+          }),
+        );
+      }
+      return;
+    }
     cache.loadingReqId = null;
     cache.loadingWs = null;
     if (!rawMsg.error && finalResult) {
@@ -2444,17 +2510,48 @@ export class PersistentAcpBridge {
             !msg.error && msg.result && typeof msg.result === 'object'
               ? (msg.result as Record<string, unknown>)
               : undefined;
+          const expectedEpoch = this.bridgeEpoch;
           if (rawResult && Array.isArray(rawResult.configOptions) && rawResult.configOptions.length > 0) {
             const bridgeId = msg.id;
-            void this.restorePersistedSessionConfig(loadedSid, rawResult)
+            void this.restorePersistedSessionConfig(
+              loadedSid,
+              rawResult,
+              expectedEpoch,
+              cache,
+              bridgeId,
+            )
               .then((restoredResult) => {
-                this.finalizeSessionLoad(bridgeId, loadedSid, cache, primaryEntry, msg, restoredResult);
+                this.finalizeSessionLoad(
+                  bridgeId,
+                  loadedSid,
+                  cache,
+                  primaryEntry,
+                  msg,
+                  restoredResult,
+                  expectedEpoch,
+                );
               })
               .catch(() => {
-                this.finalizeSessionLoad(bridgeId, loadedSid, cache, primaryEntry, msg, rawResult);
+                this.finalizeSessionLoad(
+                  bridgeId,
+                  loadedSid,
+                  cache,
+                  primaryEntry,
+                  msg,
+                  rawResult,
+                  expectedEpoch,
+                );
               });
           } else {
-            this.finalizeSessionLoad(msg.id, loadedSid, cache, primaryEntry, msg, rawResult);
+            this.finalizeSessionLoad(
+              msg.id,
+              loadedSid,
+              cache,
+              primaryEntry,
+              msg,
+              rawResult,
+              expectedEpoch,
+            );
           }
           return;
         }

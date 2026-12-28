@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { coalesceDeltaLinesForSync, partitionCachedUpdatesIntoRounds } from '../dist/bridge.js';
+import {
+  coalesceDeltaLinesForSync,
+  partitionCachedUpdatesIntoRounds,
+  PersistentAcpBridge,
+} from '../dist/bridge.js';
 
 function makeLineEntry(sessionId, update) {
   return {
@@ -302,4 +306,39 @@ test('coalesceDeltaLinesForSync preserves chunks carrying extra non-acpSync _met
   const out = coalesceDeltaLinesForSync([l1, l2]);
   assert.equal(out.length, 2);
   assert.equal(JSON.parse(out[0]).params._meta.customTag, 'keep-me');
+});
+
+test('PersistentAcpBridge.reloadAgent closes attached sockets with 1012 and <=123-byte reason without leaking clients', () => {
+  const bridge = new PersistentAcpBridge({
+    command: '/nonexistent/agy-bin-for-test',
+    args: ['acp'],
+    cwd: '/tmp',
+  });
+  const closedEvents = [];
+  const closeListeners = [];
+  const fakeSocket = {
+    readyState: 1,
+    send() {},
+    close(code, reason) {
+      closedEvents.push({ code, reason });
+      this.readyState = 3;
+      for (const fn of closeListeners) fn();
+    },
+    on(event, fn) {
+      if (event === 'close') closeListeners.push(fn);
+      return this;
+    },
+  };
+
+  bridge.attach(fakeSocket);
+  bridge.reloadAgent({ proxy: 'http://127.0.0.1:7890' });
+
+  assert.equal(closedEvents.length, 1);
+  assert.equal(closedEvents[0].code, 1012);
+  assert.ok(Buffer.byteLength(closedEvents[0].reason, 'utf-8') <= 123);
+
+  // Calling reloadAgent again must not re-close already-detached sockets
+  bridge.reloadAgent({ proxy: '' });
+  assert.equal(closedEvents.length, 1);
+  bridge.shutdown();
 });

@@ -73,6 +73,7 @@ export interface RuntimeAuthorityContext {
 
 export interface KillTaskResult {
   ok: boolean;
+  taskId?: string;
   killedPids: number[];
   status?: 'completed' | 'cancelled';
   alreadyExited?: boolean;
@@ -264,18 +265,26 @@ let cachedBootTimeSec: number | null = null;
 const procStartTimeCache = new Map<number, number>();
 
 function syncDismissScope(agentPid?: number | null): void {
-  if (agentPid && agentPid > 1 && dismissedScopePid !== agentPid) {
+  if (!agentPid || agentPid <= 1) {
+    if (dismissedScopePid !== null || dismissedSchedules.size > 0 || dismissedSubagents.size > 0) {
+      dismissedScopePid = null;
+      dismissedSchedules.clear();
+      dismissedSubagents.clear();
+    }
+    return;
+  }
+  if (dismissedScopePid !== agentPid) {
     dismissedScopePid = agentPid;
     dismissedSchedules.clear();
     dismissedSubagents.clear();
   }
 }
 
-function isSafeSessionId(id: string): boolean {
+export function isSafeSessionId(id: string): boolean {
   return /^[A-Za-z0-9_-]{8,128}$/.test(id) && !UNSAFE_OBJECT_KEYS.has(id);
 }
 
-function isSafeSubagentId(id: string): boolean {
+export function isSafeSubagentId(id: string): boolean {
   return /^[A-Za-z0-9_-]{1,128}$/.test(id) && !UNSAFE_OBJECT_KEYS.has(id);
 }
 
@@ -953,12 +962,13 @@ async function inspectSessionSubagents(
       }
 
       const dismissKey = `${sessionId}:${desc.childId}`;
+      const isDismissedSubagent =
+        authorityDismissedSubagents !== undefined
+          ? authorityDismissedSubagents.has(dismissKey)
+          : dismissedSubagents.has(dismissKey);
       if (desc.state === 'SUBAGENT_STATE_KILLED') {
         status = 'completed';
-      } else if (
-        dismissedSubagents.has(dismissKey) ||
-        authorityDismissedSubagents?.has(dismissKey)
-      ) {
+      } else if (isDismissedSubagent) {
         status = 'completed';
       } else if (liveTaskSessions.has(desc.childId) || activePromptIds?.has(desc.childId)) {
         status = 'running';
@@ -1520,6 +1530,9 @@ async function parseTranscriptCachedSerial(
         }
       }
     } catch {
+      if (canTail) {
+        transcriptParseCache.delete(sessionId);
+      }
       return null;
     } finally {
       await handle.close();
@@ -1564,7 +1577,9 @@ function isScheduleDismissed(
   authorityDismissed?: ReadonlySet<string>,
 ): boolean {
   const key = `${sessionId}:${taskId}`;
-  return dismissedSchedules.has(key) || Boolean(authorityDismissed?.has(key));
+  return authorityDismissed !== undefined
+    ? authorityDismissed.has(key)
+    : dismissedSchedules.has(key);
 }
 
 function isTrackedScheduleActive(
@@ -2047,7 +2062,7 @@ export async function killSessionTask(
   }
 
   const shortId = normalizeTaskId(taskId);
-  const [{ agyPids, children }, parsed] = await Promise.all([
+  const [{ agyPids, children, procAvailable }, parsed] = await Promise.all([
     scanAgyDirectChildren(options?.preferredAgentPid),
     parseTranscriptCached(sessionId),
   ]);
@@ -2065,11 +2080,20 @@ export async function killSessionTask(
     dismissedSchedules.add(`${sessionId}:${resolvedScheduleId}`);
     return {
       ok: true,
+      taskId: resolvedScheduleId,
       killedPids: [],
       status: 'cancelled',
       alreadyExited: true,
       isSchedule: true,
       message: 'Dismissed schedule task from active list (in-process schedule has no OS child PID)',
+    };
+  }
+
+  if (!procAvailable) {
+    return {
+      ok: false,
+      killedPids: [],
+      message: 'Unable to inspect active child processes',
     };
   }
 
@@ -2090,7 +2114,14 @@ export async function killSessionTask(
   // On Linux, require verified OS-level session ownership (`c.liveTask?.sessionId === sessionId`).
   // On Windows, allow termination only when `targetCommand` uniquely matches one direct child
   // of `agy acp` with no conflicting sibling session task.
-  const targetCommand = (options?.commandLine || taskInfo?.commandLine || taskInfo?.summary || '').trim();
+  const targetCommand = (
+    options?.commandLine ||
+    taskInfo?.commandLine ||
+    taskInfo?.summary ||
+    trackedTaskInfo?.commandLine ||
+    trackedTaskInfo?.summary ||
+    ''
+  ).trim();
   let windowsAmbiguous = false;
   if (!target && process.platform === 'win32') {
     const winSel = selectWindowsKillTarget(sessionId, targetCommand, eligible, options?.trackedTasks);
@@ -2108,16 +2139,21 @@ export async function killSessionTask(
     target = scored[0]?.child;
   }
 
+  const resolvedTaskId =
+    target?.liveTask?.taskId ?? trackedTaskInfo?.taskId ?? taskInfo?.taskId ?? (shortId !== 'inline-command' ? shortId : undefined);
+
   if (!target) {
     if (process.platform === 'win32' && windowsAmbiguous) {
       return {
         ok: false,
+        ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
         killedPids: [],
         message: 'Ambiguous Windows child process match; refusing to kill',
       };
     }
     return {
       ok: true,
+      ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
       killedPids: [],
       status: 'completed',
       alreadyExited: true,
@@ -2131,11 +2167,19 @@ export async function killSessionTask(
     const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
       windowsHide: true,
     });
-    if (res.status === 0 || !isProcessAlive(pid)) {
+    if (res.status === 0) {
       killedPids.push(pid);
+    } else if (isProcessAlive(pid)) {
+      return {
+        ok: false,
+        ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+        killedPids: [],
+        message: `Failed to terminate task process ${pid}`,
+      };
     }
     return {
       ok: true,
+      ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
       killedPids,
       status: killedPids.length > 0 ? 'cancelled' : 'completed',
       alreadyExited: killedPids.length === 0,
@@ -2156,6 +2200,7 @@ export async function killSessionTask(
   if (killedPids.length === 0) {
     return {
       ok: true,
+      ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
       killedPids: [],
       status: 'completed',
       alreadyExited: true,
@@ -2177,6 +2222,7 @@ export async function killSessionTask(
 
   return {
     ok: true,
+    ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
     killedPids,
     status: 'cancelled',
     alreadyExited: false,
