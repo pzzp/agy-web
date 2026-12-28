@@ -1,16 +1,23 @@
 import React, { useRef, useMemo, useState, useCallback, useContext, useEffect, useLayoutEffect } from 'react';
 import { Virtuoso, type Components as VirtuosoComponents, type VirtuosoHandle } from 'react-virtuoso';
 import {
+  CheckOutlined,
   CloseOutlined,
   CodeOutlined,
+  CopyOutlined,
+  DeleteOutlined,
   DownOutlined,
   EditOutlined,
+  ExportOutlined,
   FileTextOutlined,
   FolderOutlined,
+  HistoryOutlined,
+  LinkOutlined,
   LoadingOutlined,
   MessageOutlined,
   RightOutlined,
   SearchOutlined,
+  ShareAltOutlined,
   StopOutlined,
   SyncOutlined,
   ThunderboltOutlined,
@@ -60,6 +67,7 @@ import type {
   HostActiveRuleFile,
   HostSessionBackgroundTask,
   HostSessionInternalEvent,
+  HostSessionShareSummary,
 } from '../../context/PlatformContext';
 import {
   acpStore,
@@ -87,6 +95,15 @@ import {
 import type { SessionId, ContentBlock, PromptCapabilities } from '@acp-components/core';
 import type { Message } from '@acp-components/core';
 import { buildWebSystemPromptAppend } from '../../utils/webSystemPrompt';
+import {
+  buildPublicShareUrl,
+  buildSharedMessagesFromBlocks,
+  collectDefaultSelectedBlockIds,
+  extractShareableBlocks,
+  getUserShareBlockId,
+  type ShareConversationChunk,
+  type ShareSelectionController,
+} from '../../utils/shareSession';
 import { FileNavigationProvider } from '../../context/FileNavigationContext';
 import {
   InternalEventBlock,
@@ -94,7 +111,7 @@ import {
   groupInternalEventsByRound,
   interleaveRoundItems,
 } from './InternalEventBlock';
-import { MessageBubble } from './MessageBubble';
+import { MessageBubble, ShareSelectRow } from './MessageBubble';
 import { UserMessage } from './UserMessage';
 import { ChatComposer } from './ChatComposer';
 import { PlanView } from './PlanView';
@@ -140,6 +157,10 @@ export interface ChatViewProps {
   workspaceCwdOverride?: string | null;
   /** True when inspecting a subagent transcript rather than a top-level session. */
   readOnlySubagent?: boolean;
+  /** When true, activates in-place multi-select share mode inside the conversation. */
+  shareMode?: boolean;
+  /** Called when the user exits in-place share selection mode. */
+  onExitShareMode?: () => void;
 }
 
 const INITIAL_VISIBLE_ROUNDS = 4;
@@ -392,6 +413,8 @@ export function ChatView({
   showRuntimeBars = showHeader,
   workspaceCwdOverride,
   readOnlySubagent = false,
+  shareMode = false,
+  onExitShareMode,
 }: ChatViewProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n.language?.startsWith('zh');
@@ -1107,7 +1130,7 @@ export function ChatView({
 
   // Selection-to-Quote: capture selected text inside the chat message list.
   const handleListMouseUp = useCallback(() => {
-    if (readOnlySubagent || !sessionId) {
+    if (readOnlySubagent || shareMode || !sessionId) {
       setQuoteSelection(null);
       return;
     }
@@ -1137,7 +1160,7 @@ export function ChatView({
     const top = Math.max(8, rect.top - wrapRect.top - 34);
     const left = Math.max(12, Math.min(wrapRect.width - 96, rect.left - wrapRect.left + rect.width / 2 - 40));
     setQuoteSelection({ text: text.slice(0, 1600), top, left });
-  }, [readOnlySubagent, sessionId]);
+  }, [readOnlySubagent, shareMode, sessionId]);
 
   const handleApplyQuote = useCallback(() => {
     if (!quoteSelection || !sessionId) return;
@@ -2088,6 +2111,298 @@ export function ChatView({
     [],
   );
 
+  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
+  const [shareSelectedIds, setShareSelectedIds] = useState<Set<string>>(() => new Set());
+  const [shareTitle, setShareTitle] = useState('');
+  const [creatingShare, setCreatingShare] = useState(false);
+  const [createdShare, setCreatedShare] = useState<HostSessionShareSummary | null>(null);
+  const [copiedShareId, setCopiedShareId] = useState<string | null>(null);
+  const [existingShares, setExistingShares] = useState<HostSessionShareSummary[]>([]);
+  const [loadingExistingShares, setLoadingExistingShares] = useState(false);
+  const [existingSharesOpen, setExistingSharesOpen] = useState(false);
+  const [deletingShareId, setDeletingShareId] = useState<string | null>(null);
+  const lastShareClickedIdRef = useRef<string | null>(null);
+  const pendingSelectAllAfterLoadRef = useRef(false);
+  const sharePopoverRef = useRef<HTMLDivElement>(null);
+
+  const shareBlocks = useMemo(() => {
+    if (!shareMode) return [];
+    const chunks: ShareConversationChunk[] = [];
+    for (let i = 0; i < rounds.length; i++) {
+      const round = rounds[i];
+      if (round.userMessage) {
+        chunks.push({ type: 'user', message: round.userMessage });
+      }
+      const roundEvents = internalEventsByRound.get(loadedFromRound + i) ?? [];
+      const segs = interleaveRoundItems(round.agentMessages, roundEvents);
+      for (const seg of segs) {
+        if (seg.type === 'messages' && seg.messages.length > 0) {
+          chunks.push({ type: 'agent_chunk', messages: seg.messages });
+        }
+      }
+    }
+    return extractShareableBlocks(chunks, {
+      splitToolCalls: workDetailsMode === 'verbose',
+    });
+  }, [shareMode, rounds, internalEventsByRound, loadedFromRound, workDetailsMode]);
+
+  const shareBlocksRef = useRef(shareBlocks);
+  shareBlocksRef.current = shareBlocks;
+
+  const shareSelectableIds = useMemo(
+    () => new Set(shareBlocks.map((b) => b.id)),
+    [shareBlocks],
+  );
+  const shareBlockOrder = useMemo(() => shareBlocks.map((b) => b.id), [shareBlocks]);
+  const defaultShareBlockIds = useMemo(
+    () => collectDefaultSelectedBlockIds(shareBlocks),
+    [shareBlocks],
+  );
+  const selectedShareCount = useMemo(() => {
+    if (!shareMode) return 0;
+    let count = 0;
+    for (const block of shareBlocks) {
+      if (shareSelectedIds.has(block.id)) count++;
+    }
+    return count;
+  }, [shareMode, shareBlocks, shareSelectedIds]);
+
+  const allDefaultShareSelected = useMemo(() => {
+    if (!shareMode || loadedFromRound > 0 || defaultShareBlockIds.size === 0) return false;
+    for (const id of defaultShareBlockIds) {
+      if (!shareSelectedIds.has(id)) return false;
+    }
+    return true;
+  }, [shareMode, loadedFromRound, defaultShareBlockIds, shareSelectedIds]);
+
+  const selectedSharePayload = useMemo(
+    () => (shareMode ? buildSharedMessagesFromBlocks(shareBlocks, shareSelectedIds) : []),
+    [shareMode, shareBlocks, shareSelectedIds],
+  );
+
+  const sessionTitleRef = useRef(sessionTitle);
+  sessionTitleRef.current = sessionTitle;
+
+  // Initialize selection and load existing 1-to-many shares when entering share mode.
+  useEffect(() => {
+    if (!shareMode || !sessionId) {
+      pendingSelectAllAfterLoadRef.current = false;
+      setExistingSharesOpen(false);
+      return;
+    }
+    let cancelled = false;
+    setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocksRef.current));
+    setShareTitle(
+      (sessionTitleRef.current || '').trim() || (isZh ? '共享会话' : 'Shared Conversation'),
+    );
+    setCreatedShare(null);
+    setCopiedShareId(null);
+    setExistingSharesOpen(false);
+    setQuoteSelection(null);
+    lastShareClickedIdRef.current = null;
+    pendingSelectAllAfterLoadRef.current = false;
+
+    if (platform?.shares) {
+      setLoadingExistingShares(true);
+      void platform.shares
+        .list(sessionId)
+        .then((list) => {
+          if (!cancelled) setExistingShares(list);
+        })
+        .catch(() => {
+          if (!cancelled) setExistingShares([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingExistingShares(false);
+        });
+    } else {
+      setExistingShares([]);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [shareMode, sessionId, isZh, platform]);
+
+  // Complete Select All once earlier rounds finish loading.
+  useEffect(() => {
+    if (!shareMode || !pendingSelectAllAfterLoadRef.current) return;
+    if (loadedFromRound === 0 && !loadingEarlierRounds) {
+      pendingSelectAllAfterLoadRef.current = false;
+      setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocks));
+    }
+  }, [shareMode, loadedFromRound, loadingEarlierRounds, shareBlocks]);
+
+  // Close popover or exit share mode on Escape.
+  useEffect(() => {
+    if (!shareMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (existingSharesOpen) {
+        setExistingSharesOpen(false);
+      } else {
+        onExitShareMode?.();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [shareMode, existingSharesOpen, onExitShareMode]);
+
+  // Close existing shares popover on outside click.
+  useEffect(() => {
+    if (!existingSharesOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (sharePopoverRef.current && !sharePopoverRef.current.contains(e.target as Node)) {
+        setExistingSharesOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [existingSharesOpen]);
+
+  const handleToggleShareBlock = useCallback(
+    (blockId: string, shiftKey: boolean) => {
+      setCreatedShare(null);
+      setShareSelectedIds((prev) => {
+        const next = new Set(prev);
+        const shouldSelect = !next.has(blockId);
+        if (shiftKey && lastShareClickedIdRef.current) {
+          const from = shareBlockOrder.indexOf(lastShareClickedIdRef.current);
+          const to = shareBlockOrder.indexOf(blockId);
+          if (from !== -1 && to !== -1) {
+            const [lo, hi] = from < to ? [from, to] : [to, from];
+            for (let i = lo; i <= hi; i++) {
+              if (shouldSelect) next.add(shareBlockOrder[i]);
+              else next.delete(shareBlockOrder[i]);
+            }
+            lastShareClickedIdRef.current = blockId;
+            return next;
+          }
+        }
+        if (shouldSelect) next.add(blockId);
+        else next.delete(blockId);
+        lastShareClickedIdRef.current = blockId;
+        return next;
+      });
+    },
+    [shareBlockOrder],
+  );
+
+  const handleShareSelectAll = useCallback(() => {
+    setCreatedShare(null);
+    if (loadedFromRound > 0) {
+      pendingSelectAllAfterLoadRef.current = true;
+      void loadRoundRange(0);
+      return;
+    }
+    if (allDefaultShareSelected && selectedShareCount === defaultShareBlockIds.size) {
+      setShareSelectedIds(new Set());
+      return;
+    }
+    setShareSelectedIds(new Set(defaultShareBlockIds));
+  }, [
+    loadedFromRound,
+    loadRoundRange,
+    allDefaultShareSelected,
+    selectedShareCount,
+    defaultShareBlockIds,
+  ]);
+
+  const handleShareOutputsOnly = useCallback(() => {
+    setCreatedShare(null);
+    setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocks, { assistantOnly: true }));
+  }, [shareBlocks]);
+
+  const handleShareClear = useCallback(() => {
+    setCreatedShare(null);
+    setShareSelectedIds(new Set());
+  }, []);
+
+  const copyShareUrl = useCallback(
+    async (shareId: string) => {
+      const url = buildPublicShareUrl(shareId);
+      try {
+        if (platform?.clipboard?.writeText) {
+          await platform.clipboard.writeText(url);
+        } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          throw new Error('Clipboard unavailable');
+        }
+        setCopiedShareId(shareId);
+        showToast({ kind: 'success', message: isZh ? '分享链接已复制' : 'Share link copied' });
+        window.setTimeout(() => {
+          setCopiedShareId((cur) => (cur === shareId ? null : cur));
+        }, 2000);
+      } catch {
+        showToast({ kind: 'error', message: isZh ? '复制失败，请手动复制' : 'Copy failed' });
+      }
+    },
+    [platform, isZh],
+  );
+
+  const handleCreateShare = useCallback(async () => {
+    if (!sessionId || !platform?.shares || creatingShare || selectedSharePayload.length === 0) return;
+    setCreatingShare(true);
+    try {
+      const summary = await platform.shares.create({
+        sessionId,
+        title: shareTitle.trim() || (isZh ? '共享会话' : 'Shared Conversation'),
+        messages: selectedSharePayload,
+      });
+      setCreatedShare(summary);
+      setExistingShares((prev) => [summary, ...prev.filter((s) => s.shareId !== summary.shareId)]);
+      showToast({
+        kind: 'success',
+        message: isZh ? '已生成只读分享链接' : 'Read-only share link created',
+      });
+    } catch (err) {
+      showToast({
+        kind: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : isZh
+              ? '创建分享失败'
+              : 'Failed to create share',
+      });
+    } finally {
+      setCreatingShare(false);
+    }
+  }, [sessionId, platform, creatingShare, selectedSharePayload, shareTitle, isZh]);
+
+  const handleDeleteShare = useCallback(
+    async (shareId: string) => {
+      if (!platform?.shares || deletingShareId) return;
+      setDeletingShareId(shareId);
+      try {
+        await platform.shares.remove(shareId);
+        setExistingShares((prev) => prev.filter((s) => s.shareId !== shareId));
+        setCreatedShare((cur) => (cur?.shareId === shareId ? null : cur));
+        showToast({ kind: 'info', message: isZh ? '已撤销分享链接' : 'Share link revoked' });
+      } catch (err) {
+        showToast({
+          kind: 'error',
+          message:
+            err instanceof Error ? err.message : isZh ? '撤销分享失败' : 'Failed to delete share',
+        });
+      } finally {
+        setDeletingShareId(null);
+      }
+    },
+    [platform, deletingShareId, isZh],
+  );
+
+  const shareSelectionController = useMemo<ShareSelectionController | undefined>(() => {
+    if (!shareMode) return undefined;
+    return {
+      selectableIds: shareSelectableIds,
+      selectedIds: shareSelectedIds,
+      onToggle: handleToggleShareBlock,
+    };
+  }, [shareMode, shareSelectableIds, shareSelectedIds, handleToggleShareBlock]);
+
   const itemContent = useCallback(
     (virtuosoIndex: number, round: Round) => {
       const localIndex = virtuosoIndex - firstItemIndexRef.current;
@@ -2104,30 +2419,48 @@ export function ChatView({
           break;
         }
       }
+      const userBlockId = round.userMessage ? getUserShareBlockId(round.userMessage.id) : null;
+      const userNode = round.userMessage ? (
+        <UserMessage
+          message={round.userMessage}
+          onNavigateFile={navigateFile}
+          cwd={workspaceCwd}
+          hideActions={shareMode}
+          onEdit={readOnlySubagent ? undefined : handleUserMessageEdit}
+          onForkHere={
+            canBranch && actualRoundIdx > 0
+              ? () => void handleForkAtRound(round, actualRoundIdx)
+              : undefined
+          }
+          onUnwindHere={
+            canBranch
+              ? (text) => void handleUnwindAtRound(round, actualRoundIdx, text)
+              : undefined
+          }
+        />
+      ) : null;
+
       return (
         <div className={styles.acpVirtuosoItem}>
           <div
             data-acp-round-index={actualRoundIdx}
             className={`${styles.acpRound}${isSearchHit ? ` ${styles.acpRoundSearchMatch}` : ''}`}
           >
-            {round.userMessage && (
-              <UserMessage
-                message={round.userMessage}
-                onNavigateFile={navigateFile}
-                cwd={workspaceCwd}
-                onEdit={readOnlySubagent ? undefined : handleUserMessageEdit}
-                onForkHere={
-                  canBranch && actualRoundIdx > 0
-                    ? () => void handleForkAtRound(round, actualRoundIdx)
-                    : undefined
-                }
-                onUnwindHere={
-                  canBranch
-                    ? (text) => void handleUnwindAtRound(round, actualRoundIdx, text)
-                    : undefined
-                }
-              />
-            )}
+            {userNode &&
+              (shareSelectionController &&
+              userBlockId &&
+              shareSelectionController.selectableIds.has(userBlockId) ? (
+                <ShareSelectRow
+                  blockId={userBlockId}
+                  selected={shareSelectionController.selectedIds.has(userBlockId)}
+                  onToggle={shareSelectionController.onToggle}
+                  label={isZh ? '选择用户输入' : 'Select user message'}
+                >
+                  {userNode}
+                </ShareSelectRow>
+              ) : (
+                userNode
+              ))}
             {segments.map((seg, segIdx) =>
               seg.type === 'event' ? (
                 <InternalEventBlock
@@ -2145,6 +2478,7 @@ export function ChatView({
                   messages={seg.messages}
                   isStreaming={isLastRound && isStreaming && segIdx === lastMessageSegmentIdx}
                   onNavigateFile={navigateFile}
+                  shareSelection={shareSelectionController}
                   onRetry={
                     isLastRound &&
                     segIdx === lastMessageSegmentIdx &&
@@ -2175,6 +2509,8 @@ export function ChatView({
       handleRetryRound,
       navigateFile,
       workspaceCwd,
+      shareMode,
+      shareSelectionController,
     ],
   );
 
@@ -2374,6 +2710,201 @@ export function ChatView({
             >
               <CloseOutlined />
             </button>
+          </div>
+        )}
+        {shareMode && (
+          <div
+            className={styles.acpShareTopBar}
+            role="toolbar"
+            aria-label={isZh ? '分享消息选择' : 'Select messages to share'}
+          >
+            <div className={styles.acpShareTopBarLeft}>
+              <button
+                type="button"
+                className={`${styles.acpShareSelectAllBtn}${
+                  allDefaultShareSelected ? ` ${styles.acpShareSelectAllBtnActive}` : ''
+                }`}
+                onClick={handleShareSelectAll}
+                disabled={loadingEarlierRounds}
+                title={
+                  isZh
+                    ? '全选用户输入与模型输出（默认忽略思考过程和工具调用，可在下方单独勾选）'
+                    : 'Select all user inputs and model outputs (thinking and tool calls stay unchecked by default)'
+                }
+              >
+                <span
+                  className={`${styles.acpShareMiniCheck}${
+                    allDefaultShareSelected
+                      ? ` ${styles.acpShareMiniCheckChecked}`
+                      : selectedShareCount > 0
+                        ? ` ${styles.acpShareMiniCheckPartial}`
+                        : ''
+                  }`}
+                  aria-hidden="true"
+                >
+                  {loadingEarlierRounds && pendingSelectAllAfterLoadRef.current ? (
+                    <LoadingOutlined spin />
+                  ) : allDefaultShareSelected ? (
+                    <CheckOutlined />
+                  ) : null}
+                </span>
+                <span>{isZh ? '全选' : 'Select All'}</span>
+              </button>
+              <button
+                type="button"
+                className={styles.acpShareTopChip}
+                onClick={handleShareOutputsOnly}
+              >
+                {isZh ? '仅模型输出' : 'Outputs Only'}
+              </button>
+              <button
+                type="button"
+                className={styles.acpShareTopChip}
+                onClick={handleShareClear}
+                disabled={selectedShareCount === 0}
+              >
+                {isZh ? '清空' : 'Clear'}
+              </button>
+              {loadedFromRound > 0 && (
+                <button
+                  type="button"
+                  className={styles.acpShareTopChip}
+                  disabled={loadingEarlierRounds}
+                  onClick={() => void loadRoundRange(0)}
+                >
+                  {loadingEarlierRounds && <LoadingOutlined spin />}
+                  <span>
+                    {isZh
+                      ? `加载更早 ${loadedFromRound} 轮`
+                      : `Load ${loadedFromRound} earlier`}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className={styles.acpShareTopBarRight}>
+              <span className={styles.acpShareTopCount}>
+                {isZh ? `已选 ${selectedShareCount} 项` : `${selectedShareCount} selected`}
+              </span>
+              {platform?.shares && (
+                <div ref={sharePopoverRef} className={styles.acpShareHistoryWrap}>
+                  <button
+                    type="button"
+                    className={`${styles.acpShareTopChip}${
+                      existingSharesOpen ? ` ${styles.acpShareTopChipActive}` : ''
+                    }`}
+                    aria-expanded={existingSharesOpen}
+                    onClick={() => setExistingSharesOpen((v) => !v)}
+                  >
+                    <HistoryOutlined />
+                    <span>
+                      {isZh
+                        ? `已分享 (${existingShares.length})`
+                        : `Shared (${existingShares.length})`}
+                    </span>
+                  </button>
+                  {existingSharesOpen && (
+                    <div
+                      className={styles.acpShareHistoryPopover}
+                      role="dialog"
+                      aria-label={isZh ? '该会话已生成的分享链接' : 'Existing share links'}
+                    >
+                      <div className={styles.acpShareHistoryHeader}>
+                        <span>{isZh ? '已生成的只读分享' : 'Existing Read-only Shares'}</span>
+                        <span className={styles.acpShareHistoryCount}>{existingShares.length}</span>
+                      </div>
+                      {loadingExistingShares ? (
+                        <div className={styles.acpShareHistoryEmpty}>
+                          {isZh ? '正在加载…' : 'Loading…'}
+                        </div>
+                      ) : existingShares.length === 0 ? (
+                        <div className={styles.acpShareHistoryEmpty}>
+                          {isZh ? '该会话暂无分享记录' : 'No shares created yet'}
+                        </div>
+                      ) : (
+                        <div className={styles.acpShareHistoryList}>
+                          {existingShares.map((item) => {
+                            const url = buildPublicShareUrl(item.shareId);
+                            const createdDate = new Date(item.createdAt);
+                            const timeLabel = Number.isNaN(createdDate.getTime())
+                              ? item.createdAt
+                              : createdDate.toLocaleString();
+                            return (
+                              <div key={item.shareId} className={styles.acpShareHistoryItem}>
+                                <div className={styles.acpShareHistoryMeta}>
+                                  <div className={styles.acpShareHistoryTitle} title={item.title}>
+                                    {item.title}
+                                  </div>
+                                  <div className={styles.acpShareHistorySub}>
+                                    <span>{timeLabel}</span>
+                                    <span>·</span>
+                                    <span>
+                                      {isZh
+                                        ? `${item.messageCount} 条`
+                                        : `${item.messageCount} msg`}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className={styles.acpShareHistoryActions}>
+                                  <button
+                                    type="button"
+                                    className={styles.acpShareTopChip}
+                                    onClick={() => void copyShareUrl(item.shareId)}
+                                    title={url}
+                                  >
+                                    {copiedShareId === item.shareId ? (
+                                      <CheckOutlined />
+                                    ) : (
+                                      <CopyOutlined />
+                                    )}
+                                    <span>
+                                      {copiedShareId === item.shareId
+                                        ? isZh
+                                          ? '已复制'
+                                          : 'Copied'
+                                        : isZh
+                                          ? '复制'
+                                          : 'Copy'}
+                                    </span>
+                                  </button>
+                                  <a
+                                    href={url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={styles.acpShareTopChip}
+                                    title={isZh ? '在新窗口查看' : 'Open in new tab'}
+                                  >
+                                    <ExportOutlined />
+                                  </a>
+                                  <button
+                                    type="button"
+                                    className={`${styles.acpShareTopChip} ${styles.acpShareDangerChip}`}
+                                    disabled={deletingShareId === item.shareId}
+                                    onClick={() => void handleDeleteShare(item.shareId)}
+                                    aria-label={isZh ? '撤销分享' : 'Revoke share'}
+                                    title={isZh ? '撤销分享链接' : 'Revoke share link'}
+                                  >
+                                    <DeleteOutlined />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                className={styles.acpShareTopCancelBtn}
+                onClick={() => onExitShareMode?.()}
+              >
+                <CloseOutlined />
+                <span>{isZh ? '取消' : 'Cancel'}</span>
+              </button>
+            </div>
           </div>
         )}
         <div
@@ -2581,7 +3112,113 @@ export function ChatView({
         {showRuntimeBars && !isLoadingHistory && plan.length > 0 && (
           <PlanView entries={plan} isStreaming={isStreaming} />
         )}
-        {readOnlySubagent ? (
+        {shareMode ? (
+          <div className={styles.acpShareBottomBar}>
+            {createdShare ? (
+              <div className={styles.acpShareResultBar}>
+                <div className={styles.acpShareResultHead}>
+                  <span className={styles.acpShareResultBadge}>
+                    <CheckOutlined />
+                    <span>{isZh ? '只读分享链接已生成' : 'Read-only link ready'}</span>
+                  </span>
+                  <input
+                    type="text"
+                    readOnly
+                    className={styles.acpShareResultUrl}
+                    value={buildPublicShareUrl(createdShare.shareId)}
+                    onFocus={(e) => e.currentTarget.select()}
+                    aria-label={isZh ? '分享链接' : 'Share URL'}
+                  />
+                </div>
+                <div className={styles.acpShareResultActions}>
+                  <button
+                    type="button"
+                    className={styles.acpSharePrimaryBtn}
+                    onClick={() => void copyShareUrl(createdShare.shareId)}
+                  >
+                    {copiedShareId === createdShare.shareId ? <CheckOutlined /> : <CopyOutlined />}
+                    <span>
+                      {copiedShareId === createdShare.shareId
+                        ? isZh
+                          ? '已复制链接'
+                          : 'Copied'
+                        : isZh
+                          ? '复制链接'
+                          : 'Copy Link'}
+                    </span>
+                  </button>
+                  <a
+                    href={buildPublicShareUrl(createdShare.shareId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={styles.acpShareSecondaryBtn}
+                  >
+                    <ExportOutlined />
+                    <span>{isZh ? '预览' : 'Preview'}</span>
+                  </a>
+                  <button
+                    type="button"
+                    className={styles.acpShareSecondaryBtn}
+                    onClick={() => setCreatedShare(null)}
+                  >
+                    {isZh ? '继续选择' : 'Select More'}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.acpShareSecondaryBtn}
+                    onClick={() => onExitShareMode?.()}
+                  >
+                    {isZh ? '完成' : 'Done'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className={styles.acpShareActionBar}>
+                <div className={styles.acpShareActionLeft}>
+                  <ShareAltOutlined className={styles.acpShareActionIcon} />
+                  <input
+                    type="text"
+                    className={styles.acpShareTitleInput}
+                    value={shareTitle}
+                    onChange={(e) => setShareTitle(e.target.value)}
+                    placeholder={isZh ? '输入分享标题…' : 'Share title…'}
+                    maxLength={240}
+                    aria-label={isZh ? '分享标题' : 'Share title'}
+                  />
+                  <span className={styles.acpShareActionHint}>
+                    {isZh ? '静态快照 · 路径自动脱敏' : 'Static snapshot · paths sanitized'}
+                  </span>
+                </div>
+                <div className={styles.acpShareActionBtns}>
+                  <button
+                    type="button"
+                    className={styles.acpShareSecondaryBtn}
+                    onClick={() => onExitShareMode?.()}
+                  >
+                    {isZh ? '取消' : 'Cancel'}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.acpSharePrimaryBtn}
+                    disabled={creatingShare || selectedSharePayload.length === 0 || !platform?.shares}
+                    onClick={() => void handleCreateShare()}
+                  >
+                    <LinkOutlined />
+                    <span>
+                      {creatingShare
+                        ? isZh
+                          ? '生成中…'
+                          : 'Creating…'
+                        : isZh
+                          ? `生成分享链接 (${selectedShareCount})`
+                          : `Create Share Link (${selectedShareCount})`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : readOnlySubagent ? (
           <div className={styles.acpReadOnlyBanner} role="status">
             <div className={styles.acpChatFooterLeft}>
               <span>

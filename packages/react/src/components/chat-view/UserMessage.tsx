@@ -25,6 +25,7 @@ export interface UserMessageProps {
   onUnwindHere?: (text: string) => void;
   onNavigateFile?: (path: string, line?: number | null) => void;
   cwd?: string | null;
+  hideActions?: boolean;
 }
 
 interface ParsedContent {
@@ -242,6 +243,7 @@ export const UserMessage = React.memo(function UserMessage({
   onUnwindHere,
   onNavigateFile,
   cwd,
+  hideActions = false,
 }: UserMessageProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
@@ -304,7 +306,7 @@ export const UserMessage = React.memo(function UserMessage({
           </div>
         )}
       </div>
-      {textContent && (onEdit || onForkHere || onUnwindHere) && (
+      {!hideActions && textContent && (onEdit || onForkHere || onUnwindHere) && (
         <UserMessageActions
           textContent={textContent}
           onEdit={onEdit}

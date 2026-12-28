@@ -70,7 +70,6 @@ import {
 import { useSessions } from '../../hooks/useSessions';
 import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
-import { ShareSessionModal } from '../share/ShareSessionModal';
 import { exportSessionToMarkdown } from '../../utils/exportSession';
 import styles from './session-panes.module.scss';
 import { SESSION_DRAG_MIME } from '../../constants';
@@ -410,7 +409,7 @@ const Pane = memo(function Pane({
   const [isForking, setIsForking] = useState(false);
   const [subagentPath, setSubagentPath] = useState<string[]>([]);
   const [openPopover, setOpenPopover] = useState<HeaderPopoverState | null>(null);
-  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [shareSelectMode, setShareSelectMode] = useState(false);
   const [expandedTaskTailId, setExpandedTaskTailId] = useState<string | null>(null);
   const [confirmKillTaskId, setConfirmKillTaskId] = useState<string | null>(null);
   const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
@@ -439,6 +438,7 @@ const Pane = memo(function Pane({
     setPrevSessionId(sessionId);
     setSubagentPath([]);
     setOpenPopover(null);
+    setShareSelectMode(false);
     setExpandedTaskTailId(null);
     setConfirmKillTaskId(null);
     setKillingTaskIds(new Set());
@@ -457,6 +457,10 @@ const Pane = memo(function Pane({
     [sessionId, effectiveSubagentPath],
   );
   const viewedSessionId = effectiveSubagentPath[effectiveSubagentPath.length - 1] ?? sessionId;
+  const handleExitShareMode = useCallback(() => setShareSelectMode(false), []);
+  useEffect(() => {
+    setShareSelectMode(false);
+  }, [viewedSessionId]);
   const cachedViewedTasks = getCachedSessionRuntime(viewedSessionId)?.tasks;
   const effectiveHostTasks = sessionSwitched
     ? (cachedViewedTasks ?? EMPTY_HOST_TASKS)
@@ -1348,13 +1352,24 @@ const Pane = memo(function Pane({
             {platform?.shares && (
               <button
                 type="button"
-                className={styles.acpSplitPaneBtn}
+                className={`${styles.acpSplitPaneBtn}${
+                  shareSelectMode ? ` ${styles.acpSplitPaneBtnActive}` : ''
+                }`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setShareModalOpen(true);
+                  setShareSelectMode((v) => !v);
                 }}
+                aria-pressed={shareSelectMode}
                 aria-label={isZh ? '分享会话' : 'Share conversation'}
-                title={isZh ? '分享当前会话（生成只读链接）' : 'Share conversation (read-only link)'}
+                title={
+                  shareSelectMode
+                    ? isZh
+                      ? '退出分享选择模式'
+                      : 'Exit share selection mode'
+                    : isZh
+                      ? '分享当前会话（在对话内勾选内容生成只读链接）'
+                      : 'Share conversation (select items in chat)'
+                }
               >
                 <ShareAltOutlined />
               </button>
@@ -1738,16 +1753,10 @@ const Pane = memo(function Pane({
           showRuntimeBars={false}
           workspaceCwdOverride={workspaceCwd}
           readOnlySubagent={effectiveSubagentPath.length > 0}
+          shareMode={shareSelectMode}
+          onExitShareMode={handleExitShareMode}
         />
       </div>
-      {platform?.shares && (
-        <ShareSessionModal
-          open={shareModalOpen}
-          sessionId={viewedSessionId}
-          sessionTitle={sessionTitle}
-          onClose={() => setShareModalOpen(false)}
-        />
-      )}
       {dropZoneClass && (
         <div
           className={`${styles.acpSplitPaneDropZone} ${dropZoneClass}`}

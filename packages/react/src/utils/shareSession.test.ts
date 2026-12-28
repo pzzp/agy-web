@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@acp-components/core';
 import {
-  buildSharedMessages,
-  collectDefaultSelectedIds,
-  extractShareRounds,
+  buildSharedMessagesFromBlocks,
+  collectDefaultSelectedBlockIds,
+  extractShareableBlocksFromMessages,
   sanitizeSharedMarkdown,
 } from './shareSession';
 
@@ -31,7 +31,7 @@ describe('sanitizeSharedMarkdown', () => {
   });
 });
 
-describe('extractShareRounds & buildSharedMessages', () => {
+describe('extractShareableBlocksFromMessages & buildSharedMessagesFromBlocks', () => {
   const messages: Message[] = [
     {
       id: 'u1',
@@ -53,11 +53,22 @@ describe('extractShareRounds & buildSharedMessages', () => {
         { type: 'thought', thought: [{ type: 'text', text: 'internal thinking' }] },
         {
           type: 'tool_calls',
-          toolCalls: [{ toolCallId: 'tc1', title: 'Read /root/app/router.ts', status: 'completed' }],
+          toolCalls: [
+            { toolCallId: 'tc1', title: 'Read /root/app/router.ts', status: 'completed' },
+            { toolCallId: 'tc2', title: 'Run tests', status: 'completed' },
+          ],
         },
         {
           type: 'content',
-          content: [{ type: 'text', text: 'Fixed [router.ts](file:///root/app/router.ts#L12-L20).' }],
+          content: [{ type: 'text', text: 'Step 1 done in [router.ts](file:///root/app/router.ts#L12-L20).' }],
+        },
+        {
+          type: 'tool_calls',
+          toolCalls: [{ toolCallId: 'tc3', title: 'Verify build', status: 'completed' }],
+        },
+        {
+          type: 'content',
+          content: [{ type: 'text', text: 'All green.' }],
         },
       ],
     },
@@ -73,44 +84,78 @@ describe('extractShareRounds & buildSharedMessages', () => {
         { type: 'thought', thought: [{ type: 'text', text: 'tool-only turn' }] },
         {
           type: 'tool_calls',
-          toolCalls: [{ toolCallId: 'tc2', title: 'pnpm test', status: 'completed' }],
+          toolCalls: [{ toolCallId: 'tc4', title: 'pnpm test', status: 'completed' }],
         },
       ],
     },
   ];
 
-  it('defaults Select All to user input + assistant output while excluding thought and tool calls', () => {
-    const rounds = extractShareRounds(messages);
-    expect(rounds).toHaveLength(2);
+  it('defaults Select All to user inputs and model outputs while skipping thinking and tool calls', () => {
+    const blocks = extractShareableBlocksFromMessages(messages);
+    // u1, a1.thought, a1.tg1, a1.out1, a1.tg2, a1.out2, u2, a2.thought, a2.tg
+    expect(blocks.map((b) => b.kind)).toEqual([
+      'user',
+      'thought',
+      'tools',
+      'output',
+      'tools',
+      'output',
+      'user',
+      'thought',
+      'tools',
+    ]);
 
-    const selected = collectDefaultSelectedIds(rounds);
-    // Round 0 user + assistant are selected; Round 1 user is selected, Round 1 tool-only assistant is skipped
-    expect(selected.has('r0-user')).toBe(true);
-    expect(selected.has('r0-assistant')).toBe(true);
-    expect(selected.has('r1-user')).toBe(true);
-    expect(selected.has('r1-assistant')).toBe(false);
+    const selected = collectDefaultSelectedBlockIds(blocks);
+    expect(selected.size).toBe(4); // u1, a1.out1, a1.out2, u2
+    for (const block of blocks) {
+      expect(selected.has(block.id)).toBe(block.kind === 'user' || block.kind === 'output');
+    }
 
-    const locked = buildSharedMessages(rounds, selected);
+    const locked = buildSharedMessagesFromBlocks(blocks, selected);
     expect(locked).toHaveLength(3);
+    expect(locked[0].role).toBe('user');
     expect(locked[0].text).toBe('Inspect `router.ts:12`');
     expect(locked[0].images?.[0].dataUrl).toBe('data:image/png;base64,aW1n');
     expect(locked[0].images?.[0].name).toBe('shot.png');
 
     expect(locked[1].role).toBe('assistant');
-    expect(locked[1].text).toBe('Fixed `router.ts:12-20`.');
+    expect(locked[1].text).toBe('Step 1 done in `router.ts:12-20`.\n\nAll green.');
     expect(locked[1].thought).toBeUndefined();
     expect(locked[1].toolSummaries).toBeUndefined();
+
+    expect(locked[2].role).toBe('user');
+    expect(locked[2].text).toBe('Run checks');
   });
 
-  it('supports selective message picking and optional thought/tool inclusion', () => {
-    const rounds = extractShareRounds(messages);
-    const onlyAssistant0 = new Set(['r0-assistant']);
-    const locked = buildSharedMessages(rounds, onlyAssistant0, {
-      includeThought: true,
-      includeTools: true,
-    });
-    expect(locked).toHaveLength(1);
+  it('preserves exact order when individual thinking and tool call blocks are selected', () => {
+    const blocks = extractShareableBlocksFromMessages(messages);
+    const thought1 = blocks.find((b) => b.kind === 'thought')!;
+    const toolGroups = blocks.filter((b) => b.kind === 'tools');
+    const outputs = blocks.filter((b) => b.kind === 'output');
+
+    // Select: thought1 -> output1 -> toolGroup2 -> output2 (interleaved!)
+    const selected = new Set([thought1.id, outputs[0].id, toolGroups[1].id, outputs[1].id]);
+    const locked = buildSharedMessagesFromBlocks(blocks, selected);
+
+    // thought1 + output1 merge cleanly; toolGroup2 after output1 starts a second assistant card with output2
+    expect(locked).toHaveLength(2);
     expect(locked[0].thought).toBe('internal thinking');
-    expect(locked[0].toolSummaries).toEqual([{ title: 'Read /root/app/router.ts', status: 'completed' }]);
+    expect(locked[0].text).toBe('Step 1 done in `router.ts:12-20`.');
+    expect(locked[0].toolSummaries).toBeUndefined();
+
+    expect(locked[1].toolSummaries).toEqual([{ title: 'Verify build', status: 'completed' }]);
+    expect(locked[1].text).toBe('All green.');
+  });
+
+  it('splits consecutive tool calls into individual selectable blocks in verbose mode', () => {
+    const blocks = extractShareableBlocksFromMessages(messages, { splitToolCalls: true });
+    const toolBlocks = blocks.filter((b) => b.kind === 'tools');
+    expect(toolBlocks).toHaveLength(4);
+    expect(toolBlocks.map((b) => b.toolSummaries?.[0]?.title)).toEqual([
+      'Read /root/app/router.ts',
+      'Run tests',
+      'Verify build',
+      'pnpm test',
+    ]);
   });
 });

@@ -21,6 +21,11 @@ import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import type { WorkDetailsMode } from '../../hooks/useWorkbenchUi';
 import { useI18n } from '../../i18n';
 import { parseFileLink } from '../../utils/fileLink';
+import {
+  buildAgentBubbleSegments,
+  getToolCallShareBlockId,
+  type ShareSelectionController,
+} from '../../utils/shareSession';
 import { isViewableInFileViewer } from '../../utils/viewableFile';
 import { Markdown } from '../markdown';
 import { ToolCallCard } from './ToolCallCard';
@@ -73,6 +78,56 @@ export interface MessageBubbleProps {
   isStreaming?: boolean;
   onNavigateFile?: (path: string, line?: number | null) => void;
   onRetry?: () => void;
+  shareSelection?: ShareSelectionController;
+}
+
+export interface ShareSelectRowProps {
+  blockId: string;
+  selected: boolean;
+  onToggle: (blockId: string, shiftKey: boolean) => void;
+  label: string;
+  align?: 'top' | 'center';
+  children: React.ReactNode;
+}
+
+/** In-chat selection wrapper placing a circular checkbox gutter beside a selectable block. */
+export function ShareSelectRow({
+  blockId,
+  selected,
+  onToggle,
+  label,
+  align = 'top',
+  children,
+}: ShareSelectRowProps) {
+  return (
+    <div
+      className={`${styles.acpShareSelectRow}${selected ? ` ${styles.acpShareSelectRowSelected}` : ''}`}
+      data-share-block-id={blockId}
+      data-share-selected={selected ? 'true' : 'false'}
+      onClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, a, input, textarea, select, summary, [role="button"]')) return;
+        const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+        onToggle(blockId, e.shiftKey);
+      }}
+    >
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={selected}
+        aria-label={label}
+        className={`${styles.acpShareSelectCheck}${selected ? ` ${styles.acpShareSelectCheckChecked}` : ''}${align === 'center' ? ` ${styles.acpShareSelectCheckCenter}` : ''}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggle(blockId, e.shiftKey);
+        }}
+      >
+        {selected && <CheckOutlined />}
+      </button>
+      <div className={styles.acpShareSelectBody}>{children}</div>
+    </div>
+  );
 }
 
 function renderContent(
@@ -378,119 +433,115 @@ function ToolCallGroup({
   );
 }
 
-type RenderSegment =
-  | { kind: 'tool_group'; key: string; toolCalls: ToolCallState[] }
-  | { kind: 'part'; key: string; messageId: string; partIndex: number; part: MessagePart; isStreamingThought: boolean }
-  | { kind: 'stop_reason'; key: string; stopReason: string };
-
-export const MessageBubble = React.memo(function MessageBubble({ sessionId, messages, isStreaming = false, onNavigateFile, onRetry }: MessageBubbleProps) {
+export const MessageBubble = React.memo(function MessageBubble({ sessionId, messages, isStreaming = false, onNavigateFile, onRetry, shareSelection }: MessageBubbleProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const navCtx = useOptionalFileNavigation();
   const resolvedNavigateFile = onNavigateFile ?? navCtx?.onNavigateFile;
   const resolvedCwd = navCtx?.cwd;
-  const lastMsgIdx = messages.length - 1;
 
   const editedFiles = useMemo(() => collectEditedFiles(messages), [messages]);
 
-  // Coalesce consecutive tool_calls across a turn into collapsible groups (when >= 2)
-  // while keeping thoughts, text content, plans, and notices in exact chronological order.
-  const segments = useMemo<RenderSegment[]>(() => {
-    const out: RenderSegment[] = [];
-    for (let mi = 0; mi < messages.length; mi++) {
-      const msg = messages[mi];
-      const isLastMsg = mi === lastMsgIdx;
-      const lastPartIdx = msg.parts.length - 1;
-      const thoughtStillStreaming = isStreaming && isLastMsg && msg.parts[lastPartIdx]?.type === 'thought';
+  const segments = useMemo(
+    () => buildAgentBubbleSegments(messages, isStreaming),
+    [messages, isStreaming],
+  );
 
-      for (let pi = 0; pi < msg.parts.length; pi++) {
-        const part = msg.parts[pi];
-        if (part.type === 'tool_calls') {
-          const prev = out[out.length - 1];
-          if (prev && prev.kind === 'tool_group') {
-            prev.toolCalls.push(...part.toolCalls);
-          } else {
-            out.push({
-              kind: 'tool_group',
-              key: `tg-${msg.id}-${pi}`,
-              toolCalls: [...part.toolCalls],
-            });
-          }
-        } else {
-          out.push({
-            kind: 'part',
-            key: `${msg.id}-${pi}`,
-            messageId: msg.id,
-            partIndex: pi,
-            part,
-            isStreamingThought: pi === lastPartIdx && thoughtStillStreaming,
-          });
-        }
-      }
-
-      if (msg.stopReason) {
-        out.push({
-          kind: 'stop_reason',
-          key: `stop-${msg.id}`,
-          stopReason: msg.stopReason,
-        });
-      }
+  const wrapSelectable = (
+    blockId: string,
+    label: string,
+    node: React.ReactNode,
+    align: 'top' | 'center' = 'top',
+  ) => {
+    if (!shareSelection || !shareSelection.selectableIds.has(blockId)) {
+      return node;
     }
-    return out;
-  }, [messages, isStreaming, lastMsgIdx]);
+    return (
+      <ShareSelectRow
+        key={blockId}
+        blockId={blockId}
+        selected={shareSelection.selectedIds.has(blockId)}
+        onToggle={shareSelection.onToggle}
+        label={label}
+        align={align}
+      >
+        {node}
+      </ShareSelectRow>
+    );
+  };
 
   return (
-    <div className={`${styles.acpMessageBubble} ${styles.acpMessageBubbleAgent}`}>
+    <div
+      className={`${styles.acpMessageBubble} ${styles.acpMessageBubbleAgent}${
+        shareSelection ? ` ${styles.acpMessageBubbleSelecting}` : ''
+      }`}
+    >
       <div className={styles.acpMessageBubbleContent}>
         {segments.map((seg) => {
           if (seg.kind === 'tool_group') {
             if (workDetailsMode === 'verbose') {
               return (
                 <React.Fragment key={seg.key}>
-                  {seg.toolCalls.map((tc) => (
-                    <ToolCallCard
-                      key={tc.toolCallId}
-                      sessionId={sessionId}
-                      toolCall={tc}
-                      onNavigate={resolvedNavigateFile}
-                      expanded={tc.expanded ?? true}
-                      onExpandedChange={(value) => {
-                        if (!sessionId) return;
-                        sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
-                      }}
-                    />
-                  ))}
+                  {seg.toolCalls.map((tc, idx) => {
+                    const blockId = getToolCallShareBlockId(seg.shareBlockId, tc.toolCallId, idx);
+                    const card = (
+                      <ToolCallCard
+                        key={tc.toolCallId}
+                        sessionId={sessionId}
+                        toolCall={tc}
+                        onNavigate={resolvedNavigateFile}
+                        expanded={tc.expanded ?? true}
+                        onExpandedChange={(value) => {
+                          if (!sessionId) return;
+                          sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+                        }}
+                      />
+                    );
+                    const label = isZh
+                      ? `选择工具调用：${tc.title || tc.name || '工具'}`
+                      : `Select tool call: ${tc.title || tc.name || 'tool'}`;
+                    return wrapSelectable(blockId, label, card, 'center');
+                  })}
                 </React.Fragment>
               );
             }
-            if (seg.toolCalls.length === 1 && workDetailsMode !== 'compact') {
-              const tc = seg.toolCalls[0];
-              const defaultExpanded =
-                workDetailsMode === 'detailed' &&
-                (tc.status === 'in_progress' || tc.status === 'failed');
-              return (
+            const toolNode =
+              seg.toolCalls.length === 1 && workDetailsMode !== 'compact' ? (
                 <ToolCallCard
-                  key={tc.toolCallId}
+                  key={seg.toolCalls[0].toolCallId}
                   sessionId={sessionId}
-                  toolCall={tc}
+                  toolCall={seg.toolCalls[0]}
                   onNavigate={resolvedNavigateFile}
-                  expanded={tc.expanded ?? defaultExpanded}
+                  expanded={
+                    seg.toolCalls[0].expanded ??
+                    (workDetailsMode === 'detailed' &&
+                      (seg.toolCalls[0].status === 'in_progress' ||
+                        seg.toolCalls[0].status === 'failed'))
+                  }
                   onExpandedChange={(value) => {
                     if (!sessionId) return;
-                    sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+                    sessionStore
+                      .getState()
+                      .setToolCallExpanded(sessionId, seg.toolCalls[0].toolCallId, value);
                   }}
                 />
+              ) : (
+                <ToolCallGroup
+                  key={seg.key}
+                  sessionId={sessionId}
+                  toolCalls={seg.toolCalls}
+                  workDetailsMode={workDetailsMode}
+                  onNavigateFile={resolvedNavigateFile}
+                />
               );
-            }
+            const toolLabel = isZh
+              ? `选择工具调用（${seg.toolCalls.length} 项）`
+              : `Select tool calls (${seg.toolCalls.length})`;
             return (
-              <ToolCallGroup
-                key={seg.key}
-                sessionId={sessionId}
-                toolCalls={seg.toolCalls}
-                workDetailsMode={workDetailsMode}
-                onNavigateFile={resolvedNavigateFile}
-              />
+              <React.Fragment key={seg.key}>
+                {wrapSelectable(seg.shareBlockId, toolLabel, toolNode, 'center')}
+              </React.Fragment>
             );
           }
           if (seg.kind === 'stop_reason') {
@@ -511,16 +562,30 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
               </div>
             );
           }
+          const partNode = renderPart(
+            seg.part,
+            seg.partIndex,
+            sessionId,
+            seg.messageId,
+            seg.isStreamingThought,
+            resolvedNavigateFile,
+            resolvedCwd,
+          );
+          const partLabel =
+            seg.part.type === 'thought'
+              ? isZh
+                ? '选择思考过程'
+                : 'Select thinking block'
+              : isZh
+                ? '选择模型输出'
+                : 'Select model output';
           return (
             <React.Fragment key={seg.key}>
-              {renderPart(
-                seg.part,
-                seg.partIndex,
-                sessionId,
-                seg.messageId,
-                seg.isStreamingThought,
-                resolvedNavigateFile,
-                resolvedCwd,
+              {wrapSelectable(
+                seg.shareBlockId,
+                partLabel,
+                partNode,
+                seg.part.type === 'thought' ? 'center' : 'top',
               )}
             </React.Fragment>
           );
@@ -558,7 +623,7 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
             </div>
           </div>
         )}
-        {!isStreaming && <AgentCopyButton messages={messages} />}
+        {!isStreaming && !shareSelection && <AgentCopyButton messages={messages} />}
       </div>
     </div>
   );
@@ -568,6 +633,7 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
     prevProps.isStreaming === nextProps.isStreaming &&
     prevProps.onNavigateFile === nextProps.onNavigateFile &&
     prevProps.onRetry === nextProps.onRetry &&
+    prevProps.shareSelection === nextProps.shareSelection &&
     areMessagesEqual(prevProps.messages, nextProps.messages)
   );
 });

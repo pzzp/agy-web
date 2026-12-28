@@ -107,13 +107,19 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
     };
   }, [shareId, initialSnapshot]);
 
-  const navEntries = useMemo<TurnNavigatorEntry[]>(() => {
+  const navGroups = useMemo(() => {
     if (!snapshot || snapshot.messages.length < 2) return [];
-    // Group user + following assistant pairs into logical turns for navigation.
     const groups: Array<{ msgIdx: number; userPreview: string; agentPreview: string }> = [];
     for (let i = 0; i < snapshot.messages.length; i++) {
       const m = snapshot.messages[i];
-      const snippet = m.text.replace(/\s+/g, ' ').trim().slice(0, 120);
+      const snippet = (
+        m.text ||
+        (m.toolSummaries?.length ? `[${m.toolSummaries.length} tools]` : '') ||
+        (m.thought ? m.thought : '')
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
       if (m.role === 'user') {
         groups.push({
           msgIdx: i,
@@ -122,49 +128,37 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
         });
       } else {
         const last = groups[groups.length - 1];
-        if (last && !last.agentPreview) {
-          last.agentPreview = snippet;
+        if (last && last.userPreview) {
+          if (!last.agentPreview && snippet) {
+            last.agentPreview = snippet;
+          }
         } else {
           groups.push({ msgIdx: i, userPreview: '', agentPreview: snippet });
         }
       }
     }
-    if (groups.length < 2) return [];
-    return groups.map((g, idx) => ({
+    return groups;
+  }, [snapshot]);
+
+  const navEntries = useMemo<TurnNavigatorEntry[]>(() => {
+    if (navGroups.length < 2) return [];
+    return navGroups.map((g, idx) => ({
       index: idx,
       userPreview: g.userPreview,
       agentPreview: g.agentPreview,
     }));
-  }, [snapshot]);
-
-  const navMsgIndexMap = useMemo(() => {
-    if (!snapshot) return [] as number[];
-    const indices: number[] = [];
-    let expectingAssistant = false;
-    for (let i = 0; i < snapshot.messages.length; i++) {
-      const m = snapshot.messages[i];
-      if (m.role === 'user') {
-        indices.push(i);
-        expectingAssistant = true;
-      } else if (expectingAssistant) {
-        expectingAssistant = false;
-      } else {
-        indices.push(i);
-      }
-    }
-    return indices;
-  }, [snapshot]);
+  }, [navGroups]);
 
   const handleJump = useCallback(
     (navIdx: number) => {
-      const msgIdx = navMsgIndexMap[navIdx] ?? navIdx;
+      const msgIdx = navGroups[navIdx]?.msgIdx ?? navIdx;
       const el = msgRefs.current.get(msgIdx);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         setActiveNavIdx(navIdx);
       }
     },
-    [navMsgIndexMap],
+    [navGroups],
   );
 
   const handleCopyMarkdown = useCallback(async () => {

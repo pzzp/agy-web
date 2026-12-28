@@ -644,6 +644,16 @@
     color: var(--acp-color-text-primary);
   }
 
+  &--active {
+    background: var(--acp-color-accent-muted);
+    color: var(--acp-color-accent);
+
+    &:hover {
+      background: var(--acp-color-accent-muted);
+      color: var(--acp-color-accent);
+    }
+  }
+
   &:focus-visible {
     outline: 2px solid var(--acp-color-accent);
     outline-offset: -1px;

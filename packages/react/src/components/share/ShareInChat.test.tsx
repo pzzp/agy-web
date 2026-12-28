@@ -1,0 +1,203 @@
+import React from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { acpStore, sessionStore } from '@acp-components/core';
+import { AcpContext } from '../../context/AcpContext';
+import {
+  PlatformContext,
+  type HostSessionShareSnapshot,
+  type HostSessionShareSummary,
+  type Platform,
+} from '../../context/PlatformContext';
+import { I18nProvider } from '../../i18n';
+import { ChatView } from '../chat-view/ChatView';
+import { ShareViewer } from './ShareViewer';
+
+vi.mock('react-virtuoso', () => ({
+  Virtuoso: ({
+    data,
+    itemContent,
+    firstItemIndex = 0,
+  }: {
+    data: unknown[];
+    itemContent: (index: number, item: unknown) => React.ReactNode;
+    firstItemIndex?: number;
+  }) => (
+    <div data-testid="mock-virtuoso">
+      {data.map((item, idx) => (
+        <div key={idx}>{itemContent(firstItemIndex + idx, item)}</div>
+      ))}
+    </div>
+  ),
+}));
+
+function makePlatform(overrides?: Partial<Platform>): Platform {
+  return {
+    platform: 'web',
+    storage: () => ({
+      getItem: async () => null,
+      getItemSync: () => null,
+      setItem: async () => {},
+      removeItem: async () => {},
+    }),
+    clipboard: { writeText: vi.fn(async () => {}) },
+    system: { getLocale: () => 'zh-CN' },
+    ...overrides,
+  };
+}
+
+describe('In-chat share selection & ShareViewer', () => {
+  beforeEach(() => {
+    sessionStore.setState({ sessions: new Map(), activeSessionId: null });
+    acpStore.setState({
+      agents: new Map(),
+      workspaces: new Map(),
+      activeAgentId: null,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('shows per-block checkboxes in ChatView, defaults Select All to user+output only, and lets users opt into specific tool calls', async () => {
+    const sid = 'sess-inchat-1';
+    sessionStore.getState().ensureSession(sid);
+    sessionStore.getState().addMessage(sid, {
+      id: 'u1',
+      role: 'user',
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Summarize the fix' }] }],
+    });
+    sessionStore.getState().addMessage(sid, {
+      id: 'a1',
+      role: 'agent',
+      parts: [
+        { type: 'thought', thought: [{ type: 'text', text: 'Private chain of thought' }] },
+        {
+          type: 'tool_calls',
+          toolCalls: [{ toolCallId: 'tc1', title: 'Read src/app.ts', status: 'completed' }],
+        },
+        {
+          type: 'content',
+          content: [{ type: 'text', text: 'Fixed [app.ts](file:///root/work/src/app.ts#L9).' }],
+        },
+      ],
+    });
+
+    const createdSummary: HostSessionShareSummary = {
+      shareId: 'ShareInChat1234567890',
+      sessionId: sid,
+      title: 'Fix summary',
+      createdAt: '2026-12-28T03:00:00.000Z',
+      messageCount: 2,
+    };
+    const createMock = vi.fn(async () => createdSummary);
+    const listMock = vi.fn(async () => []);
+    const removeMock = vi.fn(async () => true);
+    const onExit = vi.fn();
+
+    const platform = makePlatform({
+      shares: {
+        create: createMock,
+        list: listMock,
+        remove: removeMock,
+      },
+    });
+
+    render(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={{ getClient: () => null, connectAgent: vi.fn(), disconnectAgent: vi.fn() }}>
+            <ChatView
+              sessionId={sid}
+              showHeader={false}
+              showRuntimeBars={false}
+              shareMode={true}
+              onExitShareMode={onExit}
+            />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    await waitFor(() => expect(listMock).toHaveBeenCalledWith(sid));
+
+    // Every rendered block (user input, thinking, tool call group, model output) gets its own checkbox
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(4);
+
+    // Default Select All: user input (checked), thinking (unchecked), tools (unchecked), output (checked)
+    expect(checkboxes[0].getAttribute('aria-checked')).toBe('true');
+    expect(checkboxes[1].getAttribute('aria-checked')).toBe('false');
+    expect(checkboxes[2].getAttribute('aria-checked')).toBe('false');
+    expect(checkboxes[3].getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('已选 2 项')).toBeTruthy();
+
+    // User manually ticks the tool call block right in the conversation
+    fireEvent.click(checkboxes[2]);
+    expect(checkboxes[2].getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('已选 3 项')).toBeTruthy();
+
+    // Clicking "全选" restores default selection (user + model outputs, skipping thinking & tools)
+    fireEvent.click(screen.getByRole('button', { name: '全选' }));
+    expect(checkboxes[0].getAttribute('aria-checked')).toBe('true');
+    expect(checkboxes[1].getAttribute('aria-checked')).toBe('false');
+    expect(checkboxes[2].getAttribute('aria-checked')).toBe('false');
+    expect(checkboxes[3].getAttribute('aria-checked')).toBe('true');
+
+    // Tick the tool call block again before generating the snapshot
+    fireEvent.click(checkboxes[2]);
+    expect(screen.getByText('已选 3 项')).toBeTruthy();
+
+    // Generate read-only share link from the bottom bar
+    const titleInput = screen.getByLabelText('分享标题');
+    fireEvent.change(titleInput, { target: { value: 'Fix summary' } });
+    fireEvent.click(screen.getByRole('button', { name: /生成分享链接/ }));
+
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+    expect(createMock).toHaveBeenCalledWith({
+      sessionId: sid,
+      title: 'Fix summary',
+      messages: [
+        { id: 'user:u1', role: 'user', text: 'Summarize the fix' },
+        {
+          id: 'tg-a1-1',
+          role: 'assistant',
+          text: 'Fixed `app.ts:9`.',
+          toolSummaries: [{ title: 'Read src/app.ts', status: 'completed' }],
+        },
+      ],
+    });
+
+    // Public read-only URL appears inline in the bottom bar
+    const urlInput = await screen.findByLabelText('分享链接');
+    expect((urlInput as HTMLInputElement).value).toContain('/share/ShareInChat1234567890');
+
+    // Existing shares popover lists the newly created share and supports revoking it
+    fireEvent.click(screen.getByRole('button', { name: /已分享 \(1\)/ }));
+    expect(screen.getByText('已生成的只读分享')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '撤销分享' }));
+    await waitFor(() => expect(removeMock).toHaveBeenCalledWith('ShareInChat1234567890'));
+  });
+
+  it('renders a standalone read-only snapshot in ShareViewer without requiring auth', () => {
+    const snapshot: HostSessionShareSnapshot = {
+      version: 1,
+      shareId: 'ShareViewerTest123456',
+      title: 'Architecture Review',
+      createdAt: '2026-12-28T03:10:00.000Z',
+      messageCount: 2,
+      messages: [
+        { id: 'user:u1', role: 'user', text: 'Explain the routing layer.' },
+        { id: 'part:a1-0', role: 'assistant', text: 'Routes live in `index.ts:10`.' },
+      ],
+    };
+
+    render(<ShareViewer shareId={snapshot.shareId} initialSnapshot={snapshot} />);
+
+    expect(screen.getByText('Architecture Review')).toBeTruthy();
+    expect(screen.getByText('Explain the routing layer.')).toBeTruthy();
+    expect(screen.getByText(/index\.ts:10/)).toBeTruthy();
+  });
+});
