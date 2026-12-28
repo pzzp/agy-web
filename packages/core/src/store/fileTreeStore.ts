@@ -3,6 +3,7 @@ import type { FileTreeNode, DirectoryReadHandler } from '../types';
 
 export interface WorkspaceFileTreeState {
   rootNodes: FileTreeNode[];
+  loaded: boolean;
   loading: boolean;
   error: string | null;
   directoryReader: DirectoryReadHandler | null;
@@ -28,7 +29,13 @@ function getOrInit(
 ): WorkspaceFileTreeState {
   let ws = workspaces.get(cwd);
   if (!ws) {
-    ws = { rootNodes: [], loading: false, error: null, directoryReader: directoryReader ?? null };
+    ws = {
+      rootNodes: [],
+      loaded: false,
+      loading: false,
+      error: null,
+      directoryReader: directoryReader ?? null,
+    };
     workspaces.set(cwd, ws);
   } else if (directoryReader && !ws.directoryReader) {
     ws = { ...ws, directoryReader };
@@ -37,21 +44,27 @@ function getOrInit(
   return ws;
 }
 
+function stripTrailingSeparators(p: string): string {
+  if (/^[/\\]+$/.test(p)) return p[0];
+  if (/^[a-zA-Z]:[/\\]+$/.test(p)) return p.slice(0, 3);
+  return p.replace(/[/\\]+$/, '');
+}
+
 function isPathPrefix(parentPath: string, childPath: string): boolean {
-  if (!childPath.startsWith(parentPath)) return false;
-  if (childPath.length === parentPath.length) return true;
-  const sep = childPath[parentPath.length];
+  const normParent = stripTrailingSeparators(parentPath);
+  if (!childPath.startsWith(normParent)) return false;
+  if (childPath.length === normParent.length) return true;
+  if (normParent.endsWith('/') || normParent.endsWith('\\')) return true;
+  const sep = childPath[normParent.length];
   return sep === '/' || sep === '\\';
 }
 
 /**
- * Compare two absolute paths for equality, ignoring trailing path separators.
- * The workspace `cwd` (the store key) may carry a trailing separator while a
- * directory reader / watcher typically returns one without (e.g. Node's
- * `path.dirname` strips it), so a naive `===` would miss the root case.
+ * Compare two absolute paths for equality, ignoring trailing path separators
+ * while preserving filesystem roots (`/` and `C:\`).
  */
 function isSamePath(a: string, b: string): boolean {
-  return a.replace(/[/\\]+$/, '') === b.replace(/[/\\]+$/, '');
+  return stripTrailingSeparators(a) === stripTrailingSeparators(b);
 }
 
 function findAndReplace(
@@ -147,6 +160,7 @@ export const fileTreeStore = createStore<FileTreeStoreState>((set) => ({
       workspaces.set(cwd, {
         ...ws,
         rootNodes: nodes,
+        loaded: true,
         loading: false,
         error: null,
       });

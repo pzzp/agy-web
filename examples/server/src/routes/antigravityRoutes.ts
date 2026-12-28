@@ -353,7 +353,15 @@ export async function handleAntigravityRoutes(
     try {
       const force =
         url.searchParams.get('refresh') === '1' || url.searchParams.get('force') === '1';
-      return jsonRes(await readAgyQuota(ctx.getAgyBin(), { force }), 200, true);
+      return jsonRes(
+        await readAgyQuota(ctx.getAgyBin(), {
+          force,
+          proxy: ctx.proxyOption,
+          noProxy: ctx.noProxyOption,
+        }),
+        200,
+        true,
+      );
     } catch (err) {
       return errorRes(err, 'Failed to load agy quota');
     }
@@ -361,7 +369,14 @@ export async function handleAntigravityRoutes(
 
   if (url.pathname === '/api/agy/status' && req.method === 'GET') {
     try {
-      return jsonRes(await readAgyStatus(ctx.getAgyBin()), 200, true);
+      return jsonRes(
+        await readAgyStatus(ctx.getAgyBin(), {
+          proxy: ctx.proxyOption,
+          noProxy: ctx.noProxyOption,
+        }),
+        200,
+        true,
+      );
     } catch (err) {
       return errorRes(err, 'Failed to load agy status');
     }

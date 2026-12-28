@@ -539,7 +539,15 @@ export function WebTerminalPanel({
   const sessionKey = resolveTerminalSessionKey(sessionId);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
-  const effectiveCwd = cwd || '/root';
+  const effectiveCwd = cwd || '';
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   const [availableShells, setAvailableShells] = useState<HostTerminalShell[]>([]);
   const [defaultShell, setDefaultShell] = useState<string>('');
@@ -769,6 +777,7 @@ export function WebTerminalPanel({
     (e: React.PointerEvent) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      resizeCleanupRef.current?.();
       const startY = e.clientY;
       const startHeight = height;
 
@@ -777,12 +786,16 @@ export function WebTerminalPanel({
         const clamped = Math.max(140, Math.min(560, startHeight + delta));
         onHeightChange(clamped);
       };
-      const onUp = () => {
+      const cleanup = () => {
+        resizeCleanupRef.current = null;
         document.removeEventListener('pointermove', onMove);
-        document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointerup', cleanup);
+        document.removeEventListener('pointercancel', cleanup);
       };
+      resizeCleanupRef.current = cleanup;
       document.addEventListener('pointermove', onMove);
-      document.addEventListener('pointerup', onUp);
+      document.addEventListener('pointerup', cleanup);
+      document.addEventListener('pointercancel', cleanup);
     },
     [height, onHeightChange],
   );
@@ -821,7 +834,9 @@ export function WebTerminalPanel({
           tab: {
             id: t.id,
             title: t.title,
-            cwd: t.cwd || effectiveCwd,
+            // Never rewrite an inactive session's tab `cwd` with the active session's
+            // `effectiveCwd`, which would force background PTYs to reconnect on switch.
+            cwd: t.cwd || (key === sessionKey ? effectiveCwd : ''),
             ...(t.shell ? { shell: t.shell } : {}),
             resetSeq: seqs?.resetSeq ?? 0,
             reconnectSeq: seqs?.reconnectSeq ?? 0,

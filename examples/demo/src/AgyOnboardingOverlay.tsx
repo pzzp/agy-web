@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useAcpContext, useI18n, usePlatform } from '@acp-components/react';
+import { useI18n, usePlatform } from '@acp-components/react';
 import type { HostAgyBootstrapStatus, HostAgyInstallProgress } from '@acp-components/react';
 
 function formatBytes(bytes: number): string {
@@ -25,10 +25,8 @@ export function AgyOnboardingOverlay({
   const { i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const { hostSettings, dialogs, clipboard } = usePlatform();
-  const { reconnectAgent } = useAcpContext();
 
   const [proxyInput, setProxyInput] = useState('');
-  const [noProxyInput, setNoProxyInput] = useState('');
   const [proxySaved, setProxySaved] = useState<string | null>(null);
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
@@ -55,7 +53,6 @@ export function AgyOnboardingOverlay({
       .then((cfg) => {
         if (!cfg) return;
         setProxyInput(cfg.config.proxy ?? '');
-        setNoProxyInput(cfg.config.noProxy ?? '');
       })
       .catch(() => {});
   }, [hostSettings]);
@@ -73,12 +70,11 @@ export function AgyOnboardingOverlay({
     if (next) {
       onStatusChange(next);
       if (next.installed && next.authenticated) {
-        await reconnectAgent?.('agy').catch(() => {});
         onComplete();
       }
     }
     return next;
-  }, [hostSettings, onStatusChange, reconnectAgent, onComplete]);
+  }, [hostSettings, onStatusChange, onComplete]);
 
   const handleSaveProxy = useCallback(async () => {
     if (!hostSettings?.saveAgyWebConfig) return;
@@ -88,11 +84,9 @@ export function AgyOnboardingOverlay({
     try {
       const saved = await hostSettings.saveAgyWebConfig({
         proxy: proxyInput.trim(),
-        noProxy: noProxyInput.trim(),
         reloadDaemon: true,
       });
       setProxyInput(saved.config.proxy ?? '');
-      setNoProxyInput(saved.config.noProxy ?? '');
       setProxySaved(
         saved.effectiveProxy
           ? isZh
@@ -107,7 +101,7 @@ export function AgyOnboardingOverlay({
     } finally {
       setProxySaving(false);
     }
-  }, [hostSettings, proxyInput, noProxyInput, isZh]);
+  }, [hostSettings, proxyInput, isZh]);
 
   const handleInstall = useCallback(async () => {
     if (!hostSettings?.installAgy) return;

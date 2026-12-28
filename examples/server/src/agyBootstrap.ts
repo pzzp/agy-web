@@ -165,12 +165,11 @@ export async function getAgyAuthStatus(options?: {
       windowsHide: true,
     });
     const parsed = parseAgyLoginStatusOutput(stdout, stderr);
-    const explicitlySignedOut = /not signed in|not logged in/i.test(parsed.raw);
     return {
       installed: true,
       agyBin: installedPath,
       ...(version ? { version } : {}),
-      authenticated: parsed.authenticated || !explicitlySignedOut,
+      authenticated: parsed.authenticated,
       ...(parsed.account ? { account: parsed.account } : {}),
       ...(parsed.method ? { method: parsed.method } : {}),
       raw: parsed.raw,

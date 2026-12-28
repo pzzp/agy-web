@@ -172,9 +172,12 @@ export interface HotkeyBinding extends UseHotkeyOptions {
 export function useHotkeys(bindings: HotkeyBinding[]): void {
   const platform = useContext(PlatformContext);
   const os = platform?.os;
+  const bindingsRef = useRef(bindings);
+  bindingsRef.current = bindings;
 
-  // Serialize bindings into a dependency key so the effect only re-runs when
-  // the actual binding content changes, not when the array identity changes.
+  // Serialize binding metadata into a dependency key so the effect only re-runs
+  // when specs/options change, while dispatching through `bindingsRef` so
+  // updated handler closures never go stale.
   const depsKey = bindings
     .map((b) => {
       const o = resolveOptions(b);
@@ -184,13 +187,20 @@ export function useHotkeys(bindings: HotkeyBinding[]): void {
 
   useEffect(() => {
     const unregisters: Array<() => void> = [];
-    for (const b of bindings) {
+    for (let idx = 0; idx < bindingsRef.current.length; idx++) {
+      const b = bindingsRef.current[idx];
       const o = resolveOptions(b);
       if (!o.enabled) continue;
-      // Store handler in a closure-captured ref-like pattern: we pass the
-      // handler directly; callers should memoize bindings to keep handlers
-      // stable, matching the rest of the codebase's hook conventions.
-      unregisters.push(register(b.spec, b.handler, os, o));
+      unregisters.push(
+        register(
+          b.spec,
+          (e) => {
+            bindingsRef.current[idx]?.handler(e);
+          },
+          os,
+          o,
+        ),
+      );
     }
     return () => {
       for (const fn of unregisters) fn();

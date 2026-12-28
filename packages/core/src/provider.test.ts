@@ -1460,19 +1460,19 @@ describe('createAcpProvider — reconnect sync cursor & idempotent user echo', (
       emit(client, { sessionUpdate: '_acp_prompt_finished', stopReason: 'end_turn' });
       await vi.advanceTimersByTimeAsync(50);
 
-      // Completion notifications still observe isStreaming=false while hidden,
-      // and syncCursor must NOT have jumped to 103 ahead of buffered seq 101..102.
+      // Non-buffered lifecycle/config updates drain the hidden buffer FIRST so
+      // protocol order and syncCursor stay strictly monotonic (101 -> 102 -> 103).
       expect(sessionStore.getState().sessions.get(SID)?.isStreaming).toBe(false);
-      expect(sessionStore.getState().sessions.get(SID)?.syncCursor?.seq).toBe(100);
+      expect(sessionStore.getState().sessions.get(SID)?.syncCursor?.seq).toBe(103);
 
-      // User returns to the tab: buffered events must apply cleanly without being dropped
+      // User returns to the tab: all buffered events are already present in order
       visState = 'visible';
       for (const fn of listeners.get('visibilitychange') ?? []) fn();
 
       expect(getMessages().length).toBeGreaterThanOrEqual(1);
       expect(contentText(getMessages().length - 1)).toBe('Background reply after config update');
       expect(sessionStore.getState().sessions.get(SID)?.pendingToolCalls.has('tc-hidden-seq')).toBe(true);
-      expect(sessionStore.getState().sessions.get(SID)?.syncCursor?.seq).toBe(102);
+      expect(sessionStore.getState().sessions.get(SID)?.syncCursor?.seq).toBe(103);
 
       provider.destroy();
     } finally {

@@ -234,11 +234,20 @@ function SplitResizeHandle({
   ariaLabel,
 }: SplitHandleProps) {
   const [isResizing, setIsResizing] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      dragCleanupRef.current?.();
 
       const startX = e.clientX;
       const containerEl = containerRef.current;
@@ -256,17 +265,21 @@ function SplitResizeHandle({
         onResize(computeWidths(startWidths, index, deltaPct, minPct));
       };
 
-      const handleUp = () => {
+      const cleanup = () => {
+        dragCleanupRef.current = null;
         setIsResizing(false);
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
         document.body.classList.remove('acp-resizing');
         document.removeEventListener('pointermove', handleMove);
-        document.removeEventListener('pointerup', handleUp);
+        document.removeEventListener('pointerup', cleanup);
+        document.removeEventListener('pointercancel', cleanup);
       };
 
+      dragCleanupRef.current = cleanup;
       document.addEventListener('pointermove', handleMove);
-      document.addEventListener('pointerup', handleUp);
+      document.addEventListener('pointerup', cleanup);
+      document.addEventListener('pointercancel', cleanup);
     },
     [index, containerRef, widthsRef, onResize],
   );
@@ -2437,25 +2450,37 @@ export function SessionPanes({
     setActivePane(i + 1);
   }, [createPaneEntry]);
 
-  const handleClosePane = useCallback((idx: number) => {
-    const current = panesRef.current;
-    if (current.length <= 1) return;
-    const nextPanes = [...current];
-    nextPanes.splice(idx, 1);
+  const handleClosePane = useCallback(
+    (idx: number) => {
+      const current = panesRef.current;
+      if (current.length <= 1) return;
+      const nextPanes = [...current];
+      nextPanes.splice(idx, 1);
 
-    const curWidths = widthsRef.current;
-    const nextWidths = [...curWidths];
-    const freed = nextWidths.splice(idx, 1)[0] ?? 0;
-    const neighbor = Math.min(idx, nextWidths.length - 1);
-    if (neighbor >= 0) nextWidths[neighbor] += freed;
+      const curWidths = widthsRef.current;
+      const nextWidths = [...curWidths];
+      const freed = nextWidths.splice(idx, 1)[0] ?? 0;
+      const neighbor = Math.min(idx, nextWidths.length - 1);
+      if (neighbor >= 0) nextWidths[neighbor] += freed;
 
-    const prevActive = activePaneRef.current;
-    const nextActive = prevActive >= nextPanes.length ? Math.max(0, nextPanes.length - 1) : prevActive;
+      const prevActive = activePaneRef.current;
+      const nextActive =
+        idx < prevActive
+          ? prevActive - 1
+          : Math.min(prevActive, Math.max(0, nextPanes.length - 1));
 
-    setPanes(nextPanes);
-    setWidths(nextWidths);
-    setActivePane(nextActive);
-  }, []);
+      setPanes(nextPanes);
+      setWidths(nextWidths);
+      setActivePane(nextActive);
+
+      const nextActiveSessionId = nextPanes[nextActive]?.sessionId;
+      if (nextActiveSessionId && nextActiveSessionId !== prevSessionIdRef.current) {
+        prevSessionIdRef.current = nextActiveSessionId;
+        setActiveSession(nextActiveSessionId);
+      }
+    },
+    [setActiveSession],
+  );
 
   const focusPane = useCallback(
     (idx: number) => {

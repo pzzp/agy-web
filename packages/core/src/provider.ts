@@ -823,10 +823,11 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
       return;
     }
 
-    if (
-      hiddenTabBuffers.has(event.sessionId) &&
-      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-    ) {
+    // Drain any hidden-tab transcript buffer BEFORE applying any non-buffered
+    // lifecycle/metadata event (such as `_acp_prompt_finished` or `config`),
+    // so transcript chunks, `stopReason`, queued follow-ups, and `syncCursor`
+    // stay strictly in protocol order.
+    if (hiddenTabBuffers.has(event.sessionId)) {
       drainHiddenTabBuffer(event.sessionId);
     }
 

@@ -423,20 +423,27 @@ export function HotkeysProvider({ children }: HotkeysProviderProps) {
  */
 export function useActions(bindings: ActionBinding[]): void {
   const { overrides } = useHotkeysContext();
+  const bindingsRef = useRef(bindings);
+  bindingsRef.current = bindings;
 
-  // Register into the shared action registry (for menu + discovery).
-  // The registry stores the DEFAULT spec; overrides are applied at the two
-  // consumption points (the webview listener below + the native menu in the
-  // provider) so defaults stay pristine for the shortcuts panel's reset.
-  // Depend on a serialized content key (not array identity): `useActions`
-  // now subscribes to context for overrides, so it re-renders when the
-  // provider's action snapshot updates; an inline `bindings` array would
-  // otherwise change identity every render and re-register forever.
+  // Register into the shared action registry (for discovery + dispatch).
+  // Include `enabled` and `separatorBefore` so dynamic state changes update the
+  // registry immediately, and forward handlers through `bindingsRef` so closures
+  // never go stale.
   const registryKey = bindings
-    .map((b) => `${b.id}::${b.shortcut}::${b.label ?? ''}::${b.submenu ?? ''}`)
+    .map(
+      (b) =>
+        `${b.id}::${b.shortcut}::${b.label ?? ''}::${b.submenu ?? ''}::${b.enabled ?? true}::${b.separatorBefore ?? false}`,
+    )
     .join('||');
   useEffect(() => {
-    return registerActions(bindings);
+    const wrapped = bindingsRef.current.map((b, idx) => ({
+      ...b,
+      handler: () => {
+        bindingsRef.current[idx]?.handler();
+      },
+    }));
+    return registerActions(wrapped);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registryKey]);
 

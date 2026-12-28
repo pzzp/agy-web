@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { chmod, copyFile, lstat, mkdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 interface LockToken {
@@ -77,10 +77,8 @@ export async function writeJsonAtomic(filePath: string, data: unknown): Promise<
           targetPath = resolved;
         }
       }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        // Proceed with write; any fatal directory/permission error will surface below.
-      }
+    } catch {
+      // Target may not exist yet; directory/permission errors surface during write.
     }
 
     const doWrite = async () => {
@@ -90,10 +88,8 @@ export async function writeJsonAtomic(filePath: string, data: unknown): Promise<
       try {
         const info = await stat(targetPath);
         existingMode = info.mode & 0o777;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-          // Proceed with write; any fatal directory/permission error will surface below.
-        }
+      } catch {
+        // New file — use default mode.
       }
 
       const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
@@ -110,24 +106,24 @@ export async function writeJsonAtomic(filePath: string, data: unknown): Promise<
         if (process.platform !== 'win32' && existingMode !== undefined) {
           await chmod(tmpPath, existingMode);
         }
-        let renamed = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
+        let lastRenameErr: unknown = null;
+        for (let attempt = 0; attempt < 6; attempt++) {
           try {
             await rename(tmpPath, targetPath);
-            renamed = true;
+            lastRenameErr = null;
             break;
           } catch (renameErr) {
+            lastRenameErr = renameErr;
             const code = (renameErr as NodeJS.ErrnoException)?.code;
             if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')) {
-              await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+              await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
               continue;
             }
             throw renameErr;
           }
         }
-        if (!renamed) {
-          await copyFile(tmpPath, targetPath);
-          await unlink(tmpPath).catch(() => {});
+        if (lastRenameErr) {
+          throw lastRenameErr;
         }
       } catch (err) {
         await unlink(tmpPath).catch(() => {});

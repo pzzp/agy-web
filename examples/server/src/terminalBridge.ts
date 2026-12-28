@@ -107,6 +107,8 @@ public static class AgyConPty {
                 if (n == 'n') sb.Append('\n');
                 else if (n == 'r') sb.Append('\r');
                 else if (n == 't') sb.Append('\t');
+                else if (n == 'b') sb.Append('\b');
+                else if (n == 'f') sb.Append('\f');
                 else if (n == '"' || n == '\\' || n == '/') sb.Append(n);
                 else if (n == 'u' && i + 4 < line.Length) {
                     sb.Append((char)Convert.ToInt32(line.Substring(i + 1, 4), 16));
@@ -580,7 +582,11 @@ function destroyTerminalSession(id: string): void {
   if (!sess.proc.killed && sess.proc.exitCode === null) {
     sess.proc.stdin?.end();
     if (process.platform === 'win32' && sess.proc.pid) {
-      spawnSync('taskkill', ['/PID', String(sess.proc.pid), '/T', '/F'], { windowsHide: true });
+      const killer = spawn('taskkill', ['/PID', String(sess.proc.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.unref();
     } else {
       sess.proc.kill('SIGTERM');
     }

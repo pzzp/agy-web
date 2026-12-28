@@ -1,4 +1,4 @@
-import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -171,6 +171,7 @@ export async function updateAgyWebConfig(
 
 function isExecutableFile(p: string): boolean {
   try {
+    if (!statSync(p).isFile()) return false;
     accessSync(p, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {

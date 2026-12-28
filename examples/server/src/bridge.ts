@@ -307,12 +307,14 @@ export function partitionCachedUpdatesIntoRounds(
       r.hasAgentActivity = true;
       r.entries.push(entry);
       if (entry.coalesce.sessionUpdate === 'agent_message_chunk' && !r.agentPreview) {
+        let previewBuf = '';
         for (const part of entry.coalesce.parts) {
-          const snippet = formatPreviewSnippet(part);
-          if (snippet) {
-            r.agentPreview = snippet;
-            break;
-          }
+          previewBuf += part;
+          if (previewBuf.trim().length >= PREVIEW_MAX_CHARS) break;
+        }
+        const snippet = formatPreviewSnippet(previewBuf);
+        if (snippet) {
+          r.agentPreview = snippet;
         }
       }
       continue;
@@ -374,7 +376,6 @@ export function partitionCachedUpdatesIntoRounds(
     }
 
     const r = current ?? startRound();
-    r.hasAgentActivity = true;
 
     // Fold cross-round `tool_call` / `tool_call_update` mutations back onto the
     // round that created the tool call so every historical round returned by
@@ -393,6 +394,9 @@ export function partitionCachedUpdatesIntoRounds(
           toolCallOwnerRound.set(toolCallId, r);
         }
       }
+    }
+    if (targetRound === r) {
+      r.hasAgentActivity = true;
     }
     targetRound.entries.push(entry);
 
@@ -932,6 +936,38 @@ export class PersistentAcpBridge {
     this.activityBroadcastInFlight = true;
     try {
       const snapshot = await this.getLiveActivitySnapshot();
+      // Reconcile & evict finished tracked non-schedule tasks and idle session
+      // metadata so completed background jobs never lock the 2s monitor on forever.
+      const nowMs = Date.now();
+      for (const [sid, taskMap] of this.trackedTasksBySession) {
+        const act = snapshot[sid];
+        const sessionHasRunningTasks = Boolean(act && act.runningTasks > 0);
+        for (const [tid, task] of taskMap) {
+          if (task.expiresAtMs !== undefined && task.expiresAtMs <= nowMs) {
+            taskMap.delete(tid);
+          } else if (!task.isSchedule && !sessionHasRunningTasks && nowMs - task.createdAtMs >= 5000) {
+            taskMap.delete(tid);
+          }
+        }
+        if (taskMap.size === 0) {
+          this.trackedTasksBySession.delete(sid);
+        }
+      }
+      for (const sid of Array.from(this.touchedSessionIds)) {
+        const act = snapshot[sid];
+        const hasTracked = (this.trackedTasksBySession.get(sid)?.size ?? 0) > 0;
+        if (
+          !hasTracked &&
+          (!act ||
+            (act.runningTasks === 0 &&
+              act.runningSubagents === 0 &&
+              !act.activePrompt &&
+              !act.pendingPermission))
+        ) {
+          this.touchedSessionIds.delete(sid);
+          this.toolCallMetaBySession.delete(sid);
+        }
+      }
       const nextJson = JSON.stringify(snapshot);
       const changed = nextJson !== this.lastActivityJson;
       this.lastActivitySnapshot = snapshot;
@@ -2408,6 +2444,13 @@ export class PersistentAcpBridge {
               for (const u of cache.liveUpdates) {
                 this.pushCachedEntry(cache.historyUpdates, u);
               }
+            } else if (msg.error && cache.liveUpdates.length > 0) {
+              // Partial output was streamed before the prompt failed/cancelled;
+              // invalidate full history so subsequent loads re-fetch cleanly
+              // from `agy acp` instead of serving a truncated replay cache.
+              cache.hasFullHistory = false;
+              cache.roundIndexCacheKey = null;
+              cache.roundIndexCache = null;
             }
             cache.liveUpdates = [];
           }

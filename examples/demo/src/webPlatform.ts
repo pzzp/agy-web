@@ -1039,7 +1039,7 @@ export function createWebPlatform({ enableFs = false }: WebPlatformOptions = {})
       },
       openFilePicker: async (opts?: { directory?: boolean; title?: string }) => {
         void opts;
-        const path = window.prompt('Enter project directory path:', '/root');
+        const path = window.prompt('Enter project directory path:', '');
         return path?.trim() || null;
       },
       notify: async (title: string, description?: string) => {

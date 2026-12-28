@@ -106,7 +106,7 @@ test('partitionCachedUpdatesIntoRounds splits rounds, preserves image+text group
   assert.deepEqual(turnIndex[0], {
     index: 0,
     userPreview: 'First question with image',
-    agentPreview: 'First',
+    agentPreview: 'First answer',
   });
   // Failed tool call alone must NOT mark the round as hasError
   assert.deepEqual(turnIndex[1], {

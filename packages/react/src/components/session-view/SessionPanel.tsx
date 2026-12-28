@@ -122,7 +122,7 @@ function FilesTabBody({ cwd, sessionId, onNavigate }: FilesTabBodyProps) {
   const addSessionExpandedDirs = workbenchUiStore((s) => s.addSessionExpandedDirs);
   const expandedPaths = useMemo(() => new Set(expandedDirs), [expandedDirs]);
 
-  const { files, loading, error, load, onExpand } = useFileTree({
+  const { files, loaded, loading, error, load, onExpand } = useFileTree({
     cwd: cwd ?? '',
   });
   const { activeFile } = useFileViewer();
@@ -151,10 +151,10 @@ function FilesTabBody({ cwd, sessionId, onNavigate }: FilesTabBodyProps) {
   );
 
   useEffect(() => {
-    if (cwd && files.length === 0 && !loading && !error) {
+    if (cwd && !loaded && !loading && !error) {
       load();
     }
-  }, [cwd, files.length, loading, error, load]);
+  }, [cwd, loaded, loading, error, load]);
 
   // Hydrate directory children for this session's persisted expanded folders (parents before children).
   useEffect(() => {

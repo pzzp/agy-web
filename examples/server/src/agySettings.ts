@@ -5,7 +5,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { serializeFileWrite, writeJsonAtomic } from './atomicFile.js';
-import { buildAgySubprocessEnv, loadAgyWebConfig } from './agyWebConfig.js';
+import {
+  buildAgySubprocessEnv,
+  getEffectiveProxySummary,
+  loadAgyWebConfig,
+} from './agyWebConfig.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -129,13 +133,22 @@ export async function writeAgySettings(
   });
 }
 
-async function runAgySubcommand(command: string, args: string[]): Promise<string> {
+async function runAgySubcommand(
+  command: string,
+  args: string[],
+  proxyOpts?: { proxy?: string; noProxy?: string },
+): Promise<string> {
   try {
     const cfg = await loadAgyWebConfig();
+    const summary = getEffectiveProxySummary(cfg, proxyOpts?.proxy);
     const { stdout, stderr } = await execFileAsync(command, args, {
       timeout: 8000,
       maxBuffer: 256 * 1024,
-      env: buildAgySubprocessEnv({ proxy: cfg.proxy, noProxy: cfg.noProxy }),
+      windowsHide: true,
+      env: buildAgySubprocessEnv({
+        proxy: summary.effectiveProxy || undefined,
+        noProxy: proxyOpts?.noProxy ?? summary.noProxy,
+      }),
     });
     return (stdout || stderr || '').trim();
   } catch (err) {
@@ -192,12 +205,15 @@ function parseModelsOutput(raw: string): AgyModelEntry[] {
   return models;
 }
 
-export async function readAgyStatus(agentCommand: string): Promise<AgyStatusResponse> {
+export async function readAgyStatus(
+  agentCommand: string,
+  proxyOpts?: { proxy?: string; noProxy?: string },
+): Promise<AgyStatusResponse> {
   const [usageRaw, plugins, mcp, modelsRaw] = await Promise.all([
-    runAgySubcommand(agentCommand, ['usage']),
-    runAgySubcommand(agentCommand, ['plugin', 'list']),
-    runAgySubcommand(agentCommand, ['mcp', 'list']),
-    runAgySubcommand(agentCommand, ['models']),
+    runAgySubcommand(agentCommand, ['usage'], proxyOpts),
+    runAgySubcommand(agentCommand, ['plugin', 'list'], proxyOpts),
+    runAgySubcommand(agentCommand, ['mcp', 'list'], proxyOpts),
+    runAgySubcommand(agentCommand, ['models'], proxyOpts),
   ]);
   return {
     usage: parseUsageOutput(usageRaw),
@@ -317,7 +333,7 @@ function fallbackQuotaFromTextRows(rows: AgyUsageRow[]): Omit<AgyQuotaResponse, 
 
 export async function readAgyQuota(
   agentCommand: string,
-  options?: { force?: boolean },
+  options?: { force?: boolean; proxy?: string; noProxy?: string },
 ): Promise<AgyQuotaResponse> {
   const now = Date.now();
   const ttl = options?.force ? QUOTA_FORCE_COOLDOWN_MS : QUOTA_CACHE_TTL_MS;
@@ -329,7 +345,7 @@ export async function readAgyQuota(
   }
 
   const run = (async (): Promise<AgyQuotaResponse> => {
-    const raw = await runAgySubcommand(agentCommand, ['usage', '--json']);
+    const raw = await runAgySubcommand(agentCommand, ['usage', '--json'], options);
     let parsed = parseQuotaJson(raw);
     if (!parsed || parsed.groups.length === 0) {
       const textRows = parseUsageOutput(raw);

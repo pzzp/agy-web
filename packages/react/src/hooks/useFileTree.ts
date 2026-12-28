@@ -36,6 +36,7 @@ export function useFileTree({ cwd }: UseFileTreeOptions) {
 
   return {
     files: ws?.rootNodes ?? ([] as FileTreeNode[]),
+    loaded: ws?.loaded ?? false,
     loading: ws?.loading ?? false,
     error: ws?.error ?? null,
     load,

@@ -101,7 +101,7 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const { getClient } = useAcpContext();
-  const { dialogs, fs } = usePlatform();
+  const { dialogs, fs, os } = usePlatform();
   const openFilePicker = dialogs?.openFilePicker;
   const readDirectory = fs?.readDirectory;
   const createDirectory = fs?.createDirectory;
@@ -460,7 +460,7 @@ export function NewSessionView({ className, onSubmitted, onAddAgent }: NewSessio
       {readDirectory && (
         <DirectoryPickerModal
           open={dirPickerOpen}
-          initialPath={cwd ?? defaultCwd ?? '/root'}
+          initialPath={cwd ?? defaultCwd ?? (os === 'windows' ? '' : '/')}
           readDirectory={readDirectory}
           createDirectory={createDirectory}
           onSelect={(dir) => {

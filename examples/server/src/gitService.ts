@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { readFile, unlink } from 'node:fs/promises';
-import { join, normalize, resolve } from 'node:path';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -54,6 +54,7 @@ async function runGit(cwd: string, args: string[], allowNonZero = false): Promis
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       timeout: 8000,
+      windowsHide: true,
     });
     return stdout;
   } catch (err) {
@@ -72,6 +73,7 @@ async function runGitBuffer(cwd: string, args: string[], allowNonZero = false): 
       maxBuffer: 10 * 1024 * 1024,
       timeout: 8000,
       encoding: 'buffer',
+      windowsHide: true,
     });
     return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
   } catch (err) {
@@ -222,9 +224,11 @@ export async function getGitStatus(cwd: string): Promise<GitStatusResult> {
   return { isGitRepo: true, root, branch, files };
 }
 
-function assertSafeRepoPath(root: string, relPath: string): string {
-  const full = resolve(root, normalize(relPath));
-  if (full !== root && !full.startsWith(root + '/')) {
+export function assertSafeRepoPath(root: string, relPath: string): string {
+  const normRoot = resolve(root);
+  const full = resolve(normRoot, normalize(relPath));
+  const rel = relative(normRoot, full);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error('Path escapes git repository root');
   }
   return full;

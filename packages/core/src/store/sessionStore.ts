@@ -129,8 +129,8 @@ export interface SessionStoreState {
   setQueuePaused: (sessionId: SessionId, paused: boolean) => void;
   addPendingSteer: (sessionId: SessionId, msg: PendingSteerMessage) => void;
   removePendingSteer: (sessionId: SessionId, steerId: string) => void;
-  /** Commit all pending steer messages into `messages` (as user bubbles) and clear `pendingSteers`. */
-  commitPendingSteers: (sessionId: SessionId) => PendingSteerMessage[];
+  /** Commit pending steer message(s) into `messages` (as user bubbles) and remove them from `pendingSteers`. */
+  commitPendingSteers: (sessionId: SessionId, onlySteerId?: string) => PendingSteerMessage[];
   updateTerminal: (sessionId: SessionId, update: AgentTerminalState) => void;
   appendTerminalOutput: (sessionId: SessionId, terminalId: string, data: string) => void;
 }
@@ -575,13 +575,18 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       if (!existing) {
         // Legacy compatibility for bridges without `acpBridge.selfContainedRounds`:
         // buffer out-of-order updates while earlier historical rounds are still
-        // unloaded (or tail history is actively replaying).
+        // unloaded (or tail history is actively replaying). Clone immutably so
+        // Zustand state snapshots remain referentially pure.
         if (data.isLoadingHistory || data.loadedFromRound > 0) {
           const prevOrphan = data.orphanedToolCallUpdates.get(id);
-          data.orphanedToolCallUpdates.set(
+          const orphanedToolCallUpdates = new Map(data.orphanedToolCallUpdates);
+          orphanedToolCallUpdates.set(
             id,
             prevOrphan ? mergeToolCallPatch(prevOrphan, update) : { ...update },
           );
+          const next = new Map(s.sessions);
+          next.set(sessionId, { ...data, orphanedToolCallUpdates });
+          return { sessions: next };
         }
         return s;
       }
@@ -1080,14 +1085,24 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
-  commitPendingSteers: (sessionId): PendingSteerMessage[] => {
+  commitPendingSteers: (sessionId, onlySteerId): PendingSteerMessage[] => {
     const data: SessionData | undefined = sessionStore.getState().sessions.get(sessionId);
     if (!data || data.pendingSteers.length === 0) return [];
-    const committed = [...data.pendingSteers];
+    const targetSteers = onlySteerId
+      ? data.pendingSteers.filter((st) => st.id === onlySteerId)
+      : [...data.pendingSteers];
+    if (targetSteers.length === 0) return [];
     set((s) => {
       const current = s.sessions.get(sessionId);
       if (!current || current.pendingSteers.length === 0) return s;
-      const userMsgs: Message[] = current.pendingSteers.map((st) => ({
+      const toCommit = onlySteerId
+        ? current.pendingSteers.filter((st) => st.id === onlySteerId)
+        : current.pendingSteers;
+      if (toCommit.length === 0) return s;
+      const remaining = onlySteerId
+        ? current.pendingSteers.filter((st) => st.id !== onlySteerId)
+        : [];
+      const userMsgs: Message[] = toCommit.map((st) => ({
         id: st.id,
         role: 'user',
         parts: [{ type: 'content', content: st.content }],
@@ -1097,11 +1112,11 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       next.set(sessionId, {
         ...current,
         messages: [...current.messages, ...userMsgs],
-        pendingSteers: [],
+        pendingSteers: remaining,
       });
       return { sessions: next };
     });
-    return committed;
+    return targetSteers;
   },
 
   updateTerminal: (sessionId, update) =>

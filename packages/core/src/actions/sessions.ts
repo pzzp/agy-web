@@ -30,7 +30,7 @@ interface SessionSyncBufferController {
 const sessionBatcherFlushers = new Map<SessionId, Set<() => void>>();
 const sessionUpdateResetHooks = new Set<(sessionId: SessionId) => void>();
 const sessionSyncBufferControllers = new Set<SessionSyncBufferController>();
-const inFlightLoads = new Map<SessionId, { client: AcpClient; seq: number; promise: Promise<void> }>();
+const inFlightLoads = new Map<SessionId, { client: AcpClient; seq: number; promise: Promise<boolean> }>();
 const inFlightSyncs = new Map<SessionId, { client: AcpClient; seq: number; promise: Promise<boolean> }>();
 const sessionLoadSeq = new Map<SessionId, number>();
 const sessionSyncSeq = new Map<SessionId, number>();
@@ -463,7 +463,8 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
   // first call prematurely clears `isLoadingHistory`.
   const existing = inFlightLoads.get(sessionId);
   if (existing && existing.client === client) {
-    return existing.promise;
+    await existing.promise;
+    return;
   }
 
   const seq = (sessionLoadSeq.get(sessionId) ?? 0) + 1;
@@ -477,13 +478,13 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
   sessionStore.getState().resetSessionForReload(sessionId, { isLoadingHistory: true });
   if (client.protocolVersion === 2) sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
 
-  const promise = (async () => {
+  const promise = (async (): Promise<boolean> => {
     let succeeded = false;
     try {
       const res = await client.loadSession(sessionId, cwd);
       // If a newer loadSession call superseded this one (e.g. reconnect), do
       // not clobber the newer load's state or clear its `isLoadingHistory`.
-      if (sessionLoadSeq.get(sessionId) !== seq) return;
+      if (sessionLoadSeq.get(sessionId) !== seq) return false;
       applySessionSetup(client, sessionId, res);
       const meta = (res as { _meta?: Record<string, unknown> } | undefined)?._meta;
       applySyncCursorFromMeta(sessionId, meta);
@@ -503,6 +504,7 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
       sessionStore.getState().setIsLoadingHistory(sessionId, false);
       succeeded = true;
       flushQueuedPromptIfIdle(client, sessionId);
+      return true;
     } finally {
       const current = inFlightLoads.get(sessionId);
       if (current?.seq === seq) {
@@ -516,7 +518,7 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
   })();
 
   inFlightLoads.set(sessionId, { client, seq, promise });
-  return promise;
+  await promise;
 }
 
 /**
@@ -530,8 +532,11 @@ export async function syncSession(client: AcpClient, sessionId: SessionId): Prom
 
   const existingLoad = inFlightLoads.get(sessionId);
   if (existingLoad && existingLoad.client === client) {
-    await existingLoad.promise;
-    return true;
+    try {
+      return await existingLoad.promise;
+    } catch {
+      return false;
+    }
   }
 
   const existingSync = inFlightSyncs.get(sessionId);
@@ -563,6 +568,9 @@ export async function syncSession(client: AcpClient, sessionId: SessionId): Prom
         afterSeq: cursor.seq,
         clientId: getClientTabId(),
       });
+      if (sessionSyncSeq.get(sessionId) !== syncSeq) {
+        return false;
+      }
       if (!res || res.ok !== true) {
         return false;
       }
@@ -601,14 +609,15 @@ export async function syncSession(client: AcpClient, sessionId: SessionId): Prom
     } catch {
       return false;
     } finally {
-      if (!bufferCommitted) {
+      const isCurrentSync = sessionSyncSeq.get(sessionId) === syncSeq;
+      if (!bufferCommitted && isCurrentSync) {
         discardSessionSyncBuffer(sessionId);
       }
       const current = inFlightSyncs.get(sessionId);
       if (current?.seq === syncSeq) {
         inFlightSyncs.delete(sessionId);
       }
-      if (sessionStore.getState().sessions.get(sessionId)?.isSyncing) {
+      if (isCurrentSync && sessionStore.getState().sessions.get(sessionId)?.isSyncing) {
         sessionStore.getState().setIsSyncing(sessionId, false);
       }
     }
@@ -634,8 +643,11 @@ export async function loadTailSession(
 
   const existing = inFlightLoads.get(sessionId);
   if (existing && existing.client === client) {
-    await existing.promise;
-    return true;
+    try {
+      return await existing.promise;
+    } catch {
+      return false;
+    }
   }
 
   const seq = (sessionLoadSeq.get(sessionId) ?? 0) + 1;
@@ -650,8 +662,7 @@ export async function loadTailSession(
     sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
   }
 
-  let tailOk = false;
-  const promise = (async () => {
+  const promise = (async (): Promise<boolean> => {
     let succeeded = false;
     try {
       const res = await client.extMethod('_acp/session/load_tail', {
@@ -659,9 +670,9 @@ export async function loadTailSession(
         cwd,
         tailRounds,
       });
-      if (sessionLoadSeq.get(sessionId) !== seq) return;
+      if (sessionLoadSeq.get(sessionId) !== seq) return false;
       if (!res || res.ok !== true) {
-        return;
+        return false;
       }
 
       const configOptions = Array.isArray(res.configOptions)
@@ -712,10 +723,10 @@ export async function loadTailSession(
       flushSessionChunkBatcher(sessionId);
       sessionStore.getState().setIsLoadingHistory(sessionId, false);
       succeeded = true;
-      tailOk = true;
       flushQueuedPromptIfIdle(client, sessionId);
+      return true;
     } catch {
-      tailOk = false;
+      return false;
     } finally {
       const current = inFlightLoads.get(sessionId);
       if (current?.seq === seq) {
@@ -729,8 +740,7 @@ export async function loadTailSession(
   })();
 
   inFlightLoads.set(sessionId, { client, seq, promise });
-  await promise;
-  return tailOk;
+  return await promise;
 }
 
 export interface FetchHistoricalRoundsOptions {
@@ -905,7 +915,8 @@ export async function probeAgentConfigOptions(
   modelOption?: { id: string; value: string },
 ): Promise<SessionConfigOption[] | undefined> {
   if (!client.hasSession || !client.capabilities?.sessionCapabilities?.close) return undefined;
-  const probeCwd = cwd || acpStore.getState().workspaces.keys().next().value || '/tmp';
+  const probeCwd = cwd || acpStore.getState().workspaces.keys().next().value;
+  if (!probeCwd) return undefined;
   let sessionId: string | undefined;
   try {
     const res = await client.newSession(probeCwd);

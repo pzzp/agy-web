@@ -148,33 +148,18 @@ export function matchShortcut(
   os: PlatformOS,
 ): boolean {
   if (!parsed.key) return false;
-
   if (e.key.toLowerCase() !== parsed.key) return false;
 
   const isMeta = usesMeta(os);
+  const wantMeta = parsed.meta || (parsed.mod && isMeta);
+  const wantCtrl = parsed.ctrl || (parsed.mod && !isMeta);
 
-  // --- Modifier checks ---
-  // "Mod" placeholder: accept the OS primary modifier.
-  if (parsed.mod) {
-    if (isMeta ? !e.metaKey : !e.ctrlKey) return false;
-  }
-
-  // Literal ctrl/meta/alt/shift: event must have the corresponding key.
-  // On macOS, "Mod" already covers Ctrl-as-primary, so a spec like
-  // "Mod+Ctrl+K" requires BOTH Meta and Ctrl - unusual but valid.
-  if (parsed.ctrl && !e.ctrlKey) return false;
-  if (parsed.meta && !e.metaKey) return false;
-  if (parsed.alt && !e.altKey) return false;
-  if (parsed.shift && !e.shiftKey) return false;
-
-  // When no modifiers are in the spec (bare key), reject if any modifier
-  // is actively held - otherwise bare "Enter" would fire on Cmd+Enter.
-  const hasNoModifiers = !parsed.mod && !parsed.ctrl && !parsed.meta && !parsed.alt && !parsed.shift;
-  if (hasNoModifiers) {
-    if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return false;
-  }
-
-  return true;
+  return (
+    Boolean(e.metaKey) === wantMeta &&
+    Boolean(e.ctrlKey) === wantCtrl &&
+    Boolean(e.altKey) === parsed.alt &&
+    Boolean(e.shiftKey) === parsed.shift
+  );
 }
 
 /** Convenience: parse + match in one call. */
@@ -200,17 +185,15 @@ export function formatShortcut(spec: string, os: PlatformOS): string {
   const parsed = parseShortcut(spec);
   if (!parsed.key) return '';
 
- const syms = os === 'macos' ? MOD_SYMBOLS.macos : MOD_SYMBOLS.default;
- const sep = os === 'macos' ? '' : '+';
- const parts: string[] = [];
+  const isMeta = usesMeta(os);
+  const syms = os === 'macos' ? MOD_SYMBOLS.macos : MOD_SYMBOLS.default;
+  const sep = os === 'macos' ? '' : '+';
+  const parts: string[] = [];
 
-  // "Mod" resolves to the OS primary modifier: Meta symbol on macOS,
-  // Ctrl symbol on Windows/Linux/undefined. This is the *display* symbol,
-  // distinct from literal meta/ctrl flags in the parsed shortcut.
-  if (parsed.mod) {
-    parts.push(usesMeta(os) ? syms.meta : syms.ctrl);
-  }
-  if (parsed.ctrl) parts.push(syms.ctrl);
+  const wantMeta = parsed.meta || (parsed.mod && isMeta);
+  const wantCtrl = parsed.ctrl || (parsed.mod && !isMeta);
+  if (wantMeta) parts.push(syms.meta);
+  if (wantCtrl) parts.push(syms.ctrl);
   if (parsed.alt) parts.push(syms.alt);
   if (parsed.shift) parts.push(syms.shift);
   parts.push(displayKey(parsed.key, os));

@@ -13,6 +13,7 @@ import {
   serveNodeDiskFile,
 } from '../dist/routes/index.js';
 import { addServerWorkspace, loadServerWorkspaces } from '../dist/workspaces.js';
+import { assertSafeRepoPath } from '../dist/gitService.js';
 
 function makeTestHandler(overrides = {}) {
   const browserBridge = new BrowserBridge();
@@ -304,4 +305,11 @@ test('workspaces mutators preserve legacy migrated workspaces and dismissed path
     else process.env.ACP_WORKSPACES_FILE = prevFile;
     rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('assertSafeRepoPath allows nested files and rejects parent directory traversal', () => {
+  const root = join(tmpdir(), 'agy-repo-root');
+  assert.equal(assertSafeRepoPath(root, 'src/app.ts'), join(root, 'src', 'app.ts'));
+  assert.throws(() => assertSafeRepoPath(root, '../outside.txt'), /escapes git repository root/i);
+  assert.throws(() => assertSafeRepoPath(root, '../../etc/passwd'), /escapes git repository root/i);
 });

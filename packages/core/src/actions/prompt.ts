@@ -18,11 +18,11 @@ export function getQueueFlushMode(): QueueFlushMode {
 interface PendingSteerFlight {
   steerId: string;
   content: ContentBlock[];
+  interrupted: boolean;
   promise: Promise<{ cancelled: boolean }>;
 }
 
 const pendingSteerFlights = new Map<SessionId, PendingSteerFlight[]>();
-const interruptingSteerIds = new Set<string>();
 const activeInterruptSessions = new Set<SessionId>();
 
 function trackSteerFlight(sessionId: SessionId, flight: PendingSteerFlight): void {
@@ -107,6 +107,7 @@ export async function sendPrompt(
   // prompts (`deferUserMessage: true`), hold it in `pendingSteers` until the
   // next model step commits it cleanly into `messages`.
   let pendingSteerId: string | null = null;
+  let steerFlight: PendingSteerFlight | null = null;
   let clientMessageId: string | null = null;
   const steerFlightBox: { resolve?: (outcome: { cancelled: boolean }) => void } = {};
   if (!v2) {
@@ -131,11 +132,13 @@ export async function sendPrompt(
       const flightPromise = new Promise<{ cancelled: boolean }>((resolve) => {
         steerFlightBox.resolve = resolve;
       });
-      trackSteerFlight(sessionId, {
+      steerFlight = {
         steerId: pendingSteerId,
         content: contentBlocks,
+        interrupted: false,
         promise: flightPromise,
-      });
+      };
+      trackSteerFlight(sessionId, steerFlight);
     } else {
       clientMessageId = generateId('user');
       const userMsg: Message = {
@@ -193,20 +196,14 @@ export async function sendPrompt(
   } finally {
     if (pendingSteerId) {
       untrackSteerFlight(sessionId, pendingSteerId);
-      const beingInterrupted = interruptingSteerIds.has(pendingSteerId);
-      if (beingInterrupted && promptCancelled) {
+      if (steerFlight?.interrupted && promptCancelled) {
         // Explicit interrupt cancelled the in-flight steer; drop the stale buffer
         // entry cleanly so `interruptPendingSteers` can re-send it fresh.
         store.removePendingSteer(sessionId, pendingSteerId);
       } else {
-        // Guarantee any uncommitted steer enters `messages` once its prompt settles.
-        const stillPending = sessionStore
-          .getState()
-          .sessions.get(sessionId)
-          ?.pendingSteers.some((st) => st.id === pendingSteerId);
-        if (stillPending) {
-          store.commitPendingSteers(sessionId);
-        }
+        // Commit ONLY this settled steer so sibling in-flight/interrupted steers
+        // are never prematurely promoted.
+        store.commitPendingSteers(sessionId, pendingSteerId);
       }
       steerFlightBox.resolve?.({ cancelled: promptCancelled });
     }
@@ -296,9 +293,11 @@ function ensureFlushSubscription(client: AcpClient, sessionId: SessionId): void 
 
   const unsub = sessionStore.subscribe((state) => {
     const data = state.sessions.get(sessionId);
-    if (!data) {
-      // Session removed — stop watching.
-      flushSubscriptions.delete(sessionId);
+    if (!data || data.queuedMessages.length === 0) {
+      // Session removed or queue fully drained — stop watching immediately.
+      if (flushSubscriptions.get(sessionId) === entry) {
+        flushSubscriptions.delete(sessionId);
+      }
       unsub();
       return;
     }
@@ -540,10 +539,11 @@ export async function interruptPendingSteers(
   const flights = (pendingSteerFlights.get(sessionId) ?? []).filter((f) =>
     steerIds.includes(f.steerId),
   );
-  const trackedSteerIds = new Set(flights.map((f) => f.steerId));
 
   activeInterruptSessions.add(sessionId);
-  for (const id of steerIds) interruptingSteerIds.add(id);
+  // Mark each flight object permanently interrupted so even a late cancellation
+  // (>1500ms) is still dropped cleanly instead of committing as a phantom turn.
+  for (const flight of flights) flight.interrupted = true;
 
   try {
     await cancelPrompt(client, sessionId, { pauseQueue: false });
@@ -564,11 +564,7 @@ export async function interruptPendingSteers(
     }
 
     if (!shouldResend) {
-      // If the flight settled without cancellation or timed out still running,
-      // leave the agent executing cleanly without double-sending.
-      if (trackedSteerIds.size > 0) {
-        return undefined;
-      }
+      return undefined;
     }
 
     await waitUntilSessionIdle(sessionId, 1500);
@@ -581,7 +577,6 @@ export async function interruptPendingSteers(
 
     return await sendPrompt(client, sessionId, mergedBlocks);
   } finally {
-    for (const id of steerIds) interruptingSteerIds.delete(id);
     activeInterruptSessions.delete(sessionId);
   }
 }

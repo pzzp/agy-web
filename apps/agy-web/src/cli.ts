@@ -47,6 +47,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     'no-auth',
     'follow',
     'f',
+    'force',
     'embedded',
   ]);
 
@@ -160,6 +161,17 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function probeBaseUrl(host: string, port: number): string {
+  const trimmed = host.trim();
+  const target =
+    !trimmed || trimmed === '0.0.0.0' || trimmed === '::' || trimmed === '[::]'
+      ? '127.0.0.1'
+      : trimmed;
+  const formatted =
+    target.includes(':') && !target.startsWith('[') ? `[${target}]` : target;
+  return `http://${formatted}:${port}`;
+}
+
 async function stopPid(name: string, label: string): Promise<boolean> {
   const rec = await readPidRecord(name);
   if (!rec) return false;
@@ -171,10 +183,8 @@ async function stopPid(name: string, label: string): Promise<boolean> {
   // Try cross-platform graceful loopback shutdown first (works cleanly on Windows & POSIX).
   if (rec.port > 0) {
     ensureLoopbackNoProxyInProcess();
-    const targetHost =
-      rec.host === '0.0.0.0' || rec.host === '::' || !rec.host ? '127.0.0.1' : rec.host;
     try {
-      await fetch(`http://${targetHost}:${rec.port}/internal/shutdown`, {
+      await fetch(`${probeBaseUrl(rec.host, rec.port)}/internal/shutdown`, {
         method: 'POST',
         signal: AbortSignal.timeout(1500),
       });
@@ -322,7 +332,8 @@ async function resolveRuntimeParams(flags: Record<string, string | boolean>) {
 async function handleStart(flags: Record<string, string | boolean>): Promise<void> {
   const params = await resolveRuntimeParams(flags);
   const foreground = flagBool(flags, 'fg', 'foreground');
-  const daemonUrl = `http://${params.daemonHost}:${params.daemonPort}`;
+  const daemonUrl = probeBaseUrl(params.daemonHost, params.daemonPort);
+  const webProbeUrl = probeBaseUrl(params.host, params.port);
 
   const commonDaemonArgs = [
     'serve-daemon',
@@ -362,13 +373,39 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     const daemonChild = spawn(dCmd, dArgs, { stdio: 'inherit', env: process.env });
     const daemonReady = await waitForHealth(`${daemonUrl}/healthz`, 15_000);
     if (!daemonReady) {
-      daemonChild.kill('SIGTERM');
+      if (process.platform === 'win32' && daemonChild.pid) {
+        spawnSync('taskkill', ['/PID', String(daemonChild.pid), '/T', '/F'], { windowsHide: true });
+      } else {
+        daemonChild.kill('SIGTERM');
+      }
       throw new Error(`agy-web-daemon failed to become healthy on ${daemonUrl}`);
     }
     const webChild = spawn(wCmd, wArgs, { stdio: 'inherit', env: process.env });
+    let cleanedUp = false;
     const cleanup = () => {
-      try { webChild.kill('SIGTERM'); } catch {}
-      try { daemonChild.kill('SIGTERM'); } catch {}
+      if (cleanedUp) return;
+      cleanedUp = true;
+      void fetch(`${webProbeUrl}/internal/shutdown`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => {});
+      void fetch(`${daemonUrl}/internal/shutdown`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => {});
+      if (process.platform === 'win32') {
+        setTimeout(() => {
+          if (webChild.pid && webChild.exitCode === null) {
+            spawnSync('taskkill', ['/PID', String(webChild.pid), '/T', '/F'], { windowsHide: true });
+          }
+          if (daemonChild.pid && daemonChild.exitCode === null) {
+            spawnSync('taskkill', ['/PID', String(daemonChild.pid), '/T', '/F'], { windowsHide: true });
+          }
+        }, 800).unref();
+      } else {
+        try { webChild.kill('SIGTERM'); } catch {}
+        try { daemonChild.kill('SIGTERM'); } catch {}
+      }
     };
     process.on('SIGINT', cleanup);
     process.on('SIGTERM', cleanup);
@@ -398,6 +435,7 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
       await writePidRecord('daemon.pid', daemonRec);
       const ok = await waitForHealth(`${daemonUrl}/healthz`, 15_000);
       if (!ok) {
+        await stopPid('daemon.pid', 'agy-web-daemon');
         throw new Error(`agy-web-daemon failed to start (check ${logPath})`);
       }
       daemonAlive = true;
@@ -410,7 +448,7 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
   // Ensure web server is running
   const webRec = await readPidRecord('web.pid');
   if (webRec && isPidAlive(webRec.pid)) {
-    console.log(`[agy-web] web server already running (pid ${webRec.pid}, http://${webRec.host}:${webRec.port})`);
+    console.log(`[agy-web] web server already running (pid ${webRec.pid}, ${probeBaseUrl(webRec.host, webRec.port)})`);
     return;
   }
 
@@ -422,13 +460,13 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     port: params.port,
     startedAt: new Date().toISOString(),
   });
-  const webUrl = `http://${params.host}:${params.port}`;
-  const health = await waitForHealth(`${webUrl}/api/health`, 15_000);
+  const health = await waitForHealth(`${webProbeUrl}/api/health`, 15_000);
   if (!health) {
+    await stopPid('web.pid', 'agy-web');
     throw new Error(`agy-web failed to start (check ${webLog})`);
   }
   console.log(`[agy-web] started agy-web (pid ${webPid})`);
-  console.log(`[agy-web] open: ${webUrl}`);
+  console.log(`[agy-web] open: ${webProbeUrl}`);
 }
 
 async function handleStatus(flags: Record<string, string | boolean>): Promise<void> {
@@ -442,8 +480,8 @@ async function handleStatus(flags: Record<string, string | boolean>): Promise<vo
   const daemonPort = daemonRec?.port || params.daemonPort;
   const daemonHost = daemonRec?.host || params.daemonHost;
 
-  const webHealth = await waitForHealth(`http://${webHost}:${webPort}/api/health`, 1000);
-  const daemonHealth = await waitForHealth(`http://${daemonHost}:${daemonPort}/healthz`, 1000);
+  const webHealth = await waitForHealth(`${probeBaseUrl(webHost, webPort)}/api/health`, 1000);
+  const daemonHealth = await waitForHealth(`${probeBaseUrl(daemonHost, daemonPort)}/healthz`, 1000);
 
   console.log(`AGY Web v${formatBuildVersion()}`);
   console.log(`  config:       ${getAgyWebConfigPath()}`);

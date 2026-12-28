@@ -53,11 +53,20 @@ export function useResizable({
   const widthRef = useRef(width);
   const startXRef = useRef(0);
   const startWidthRef = useRef(0);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   // Keep ref in sync
   useEffect(() => {
     widthRef.current = width;
   }, [width]);
+
+  // Always release global drag listeners and body styles if unmounted mid-drag.
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const commitWidth = useCallback(
     (newWidth: number) => {
@@ -73,6 +82,7 @@ export function useResizable({
       // Only primary button
       if (e.button !== 0) return;
       e.preventDefault();
+      dragCleanupRef.current?.();
 
       startXRef.current = e.clientX;
       startWidthRef.current = widthRef.current;
@@ -89,17 +99,21 @@ export function useResizable({
         commitWidth(startWidthRef.current + delta);
       };
 
-      const handlePointerUp = () => {
+      const cleanup = () => {
+        dragCleanupRef.current = null;
         setIsResizing(false);
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
         document.body.classList.remove('acp-resizing');
         document.removeEventListener('pointermove', handlePointerMove);
-        document.removeEventListener('pointerup', handlePointerUp);
+        document.removeEventListener('pointerup', cleanup);
+        document.removeEventListener('pointercancel', cleanup);
       };
 
+      dragCleanupRef.current = cleanup;
       document.addEventListener('pointermove', handlePointerMove);
-      document.addEventListener('pointerup', handlePointerUp);
+      document.addEventListener('pointerup', cleanup);
+      document.addEventListener('pointercancel', cleanup);
     },
     [direction, commitWidth],
   );

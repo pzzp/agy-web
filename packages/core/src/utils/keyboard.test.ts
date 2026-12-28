@@ -146,6 +146,14 @@ describe('matchShortcut', () => {
     expect(matchShortcut(keyEvent('p', { metaKey: true, shiftKey: true }), parsed, 'windows')).toBe(false);
   });
 
+  it('rejects extraneous modifiers so Mod+K does not hijack Mod+Shift+K or Ctrl+Alt+K', () => {
+    const parsed = parseShortcut('Mod+K');
+    expect(matchShortcut(keyEvent('k', { ctrlKey: true }), parsed, 'windows')).toBe(true);
+    expect(matchShortcut(keyEvent('k', { ctrlKey: true, shiftKey: true }), parsed, 'windows')).toBe(false);
+    expect(matchShortcut(keyEvent('k', { ctrlKey: true, altKey: true }), parsed, 'windows')).toBe(false);
+    expect(matchShortcut(keyEvent('k', { metaKey: true, shiftKey: true }), parsed, 'macos')).toBe(false);
+  });
+
   it('does not match when key differs', () => {
     const parsed = parseShortcut('Mod+K');
     expect(matchShortcut(keyEvent('j', { metaKey: true }), parsed, 'macos')).toBe(false);
@@ -199,5 +207,11 @@ describe('formatShortcut', () => {
 
   it('uses Ctrl when OS is undetermined', () => {
     expect(formatShortcut('Mod+K', undefined)).toBe('Ctrl+K');
+  });
+
+  it('formats explicit Meta shortcuts and deduplicates Mod+Ctrl on non-macOS', () => {
+    expect(formatShortcut('Meta+K', 'windows')).toBe('Meta+K');
+    expect(formatShortcut('Meta+K', 'macos')).toBe('\u2318K');
+    expect(formatShortcut('Mod+Ctrl+K', 'windows')).toBe('Ctrl+K');
   });
 });

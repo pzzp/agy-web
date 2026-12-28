@@ -1874,7 +1874,7 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
       {readDirectory && (
         <DirectoryPickerModal
           open={dirPickerOpen}
-          initialPath={activeWorkspaceCwd ?? '/root'}
+          initialPath={activeWorkspaceCwd ?? (platform.os === 'windows' ? '' : '/')}
           readDirectory={readDirectory}
           createDirectory={platform.fs?.createDirectory}
           onSelect={(dir) => addWorkspace(dir)}

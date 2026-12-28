@@ -1970,13 +1970,15 @@ export async function killSessionTask(
         (c.liveTask.toolCallId !== undefined && c.liveTask.toolCallId === taskId)),
   );
 
-  // 2. Session-scoped commandLine fallback when taskId was synthesized (e.g. inline-command)
+  // 2. Session-scoped commandLine fallback when taskId was synthesized (e.g. inline-command).
+  // Strictly require verified OS-level session ownership (`c.liveTask?.sessionId === sessionId`)
+  // so fuzzy command matching can never kill another session's child process.
   const targetCommand = (options?.commandLine || taskInfo?.commandLine || taskInfo?.summary || '').trim();
   if (!target && targetCommand) {
     const scored: Array<{ child: RawChildProc; score: number }> = [];
     for (const c of eligible) {
-      if (c.liveTask && c.liveTask.sessionId !== sessionId) continue;
-      const candidateCmd = c.liveTask?.commandLine || c.cmdText;
+      if (!c.liveTask || c.liveTask.sessionId !== sessionId) continue;
+      const candidateCmd = c.liveTask.commandLine || c.cmdText;
       const score = matchesTaskCommand(candidateCmd, targetCommand);
       if (score > 0) scored.push({ child: c, score });
     }
@@ -1985,6 +1987,13 @@ export async function killSessionTask(
   }
 
   if (!target) {
+    if (process.platform === 'win32' && eligible.length > 0) {
+      return {
+        ok: false,
+        killedPids: [],
+        message: 'Cannot verify per-session process ownership on Windows; refusing ambiguous kill',
+      };
+    }
     return {
       ok: true,
       killedPids: [],

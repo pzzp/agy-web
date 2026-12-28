@@ -73,8 +73,8 @@ function sanitizeEntry(raw: unknown): PersistedSessionConfig | null {
 }
 
 function sanitizeMap(raw: unknown): PersistedSessionConfigMap {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: PersistedSessionConfigMap = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return Object.create(null);
+  const out: PersistedSessionConfigMap = Object.create(null);
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (!k || FORBIDDEN_KEYS.has(k)) continue;
     const clean = sanitizeEntry(v);
@@ -99,8 +99,8 @@ async function ensureLoaded(): Promise<PersistedSessionConfigMap> {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
         console.warn(`[agy-web] failed to load session config store ${readPath}:`, err);
       }
-      cachedMap = {};
-      return cachedMap;
+      cachedMap = Object.create(null);
+      return cachedMap!;
     } finally {
       loadPromise = null;
     }
@@ -112,9 +112,9 @@ async function ensureLoaded(): Promise<PersistedSessionConfigMap> {
 export async function getSavedSessionConfig(
   sessionId: string,
 ): Promise<PersistedSessionConfig | undefined> {
-  if (!sessionId) return undefined;
+  if (!sessionId || FORBIDDEN_KEYS.has(sessionId)) return undefined;
   const map = await ensureLoaded();
-  return map[sessionId];
+  return Object.prototype.hasOwnProperty.call(map, sessionId) ? map[sessionId] : undefined;
 }
 
 function optionsMapsEqual(
@@ -136,47 +136,51 @@ export async function saveSessionConfig(
   optionsPatch: Record<string, SessionConfigValue>,
 ): Promise<void> {
   const sid = sessionId.trim();
-  if (!sid) return;
+  if (!sid || FORBIDDEN_KEYS.has(sid)) return;
   const cleanPatch = sanitizeOptionsMap(optionsPatch);
   if (Object.keys(cleanPatch).length === 0) return;
 
   const storePath = getStorePaths().writePath;
   await serializeFileWrite(storePath, async () => {
     const map = await ensureLoaded();
-    const prev = map[sid];
+    const prev = Object.prototype.hasOwnProperty.call(map, sid) ? map[sid] : undefined;
     const mergedOptions: Record<string, SessionConfigValue> = {
       ...(prev?.options ?? {}),
       ...cleanPatch,
     };
     if (optionsMapsEqual(prev?.options, mergedOptions)) return;
 
-    map[sid] = {
+    const nextMap: PersistedSessionConfigMap = Object.assign(Object.create(null), map);
+    nextMap[sid] = {
       options: mergedOptions,
       updatedAt: Date.now(),
     };
 
-    const keys = Object.keys(map);
+    const keys = Object.keys(nextMap);
     if (keys.length > MAX_SAVED_SESSIONS) {
-      keys.sort((a, b) => (map[a].updatedAt ?? 0) - (map[b].updatedAt ?? 0));
+      keys.sort((a, b) => (nextMap[a].updatedAt ?? 0) - (nextMap[b].updatedAt ?? 0));
       const excess = keys.length - MAX_SAVED_SESSIONS;
       for (let i = 0; i < excess; i++) {
-        if (keys[i] !== sid) delete map[keys[i]];
+        if (keys[i] !== sid) delete nextMap[keys[i]];
       }
     }
 
-    await writeJsonAtomic(storePath, map);
+    await writeJsonAtomic(storePath, nextMap);
+    cachedMap = nextMap;
   });
 }
 
 export async function deleteSavedSessionConfig(sessionId: string): Promise<void> {
   const sid = sessionId.trim();
-  if (!sid) return;
+  if (!sid || FORBIDDEN_KEYS.has(sid)) return;
   const storePath = getStorePaths().writePath;
   await serializeFileWrite(storePath, async () => {
     const map = await ensureLoaded();
-    if (!(sid in map)) return;
-    delete map[sid];
-    await writeJsonAtomic(storePath, map);
+    if (!Object.prototype.hasOwnProperty.call(map, sid)) return;
+    const nextMap: PersistedSessionConfigMap = Object.assign(Object.create(null), map);
+    delete nextMap[sid];
+    await writeJsonAtomic(storePath, nextMap);
+    cachedMap = nextMap;
   });
 }
 
@@ -295,7 +299,9 @@ export async function inferSessionConfigFromTranscriptTail(
 ): Promise<Record<string, SessionConfigValue> | null> {
   if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
   const root =
-    brainRoot ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain');
+    brainRoot ??
+    (process.env.AGY_BRAIN_DIR?.trim() ||
+      join(homedir(), '.gemini', 'antigravity-cli', 'brain'));
   const transcriptPath = join(root, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 
   let tailText = '';

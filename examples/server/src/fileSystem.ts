@@ -412,6 +412,7 @@ export async function searchContent(
       cwd,
       timeout: 8000,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
     });
     stdout = res.stdout;
   } catch (err) {
@@ -446,7 +447,7 @@ export async function searchContent(
       continue;
     }
     if (ev.type !== 'match' || !ev.data?.path?.text) continue;
-    const rawRel = ev.data.path.text.replace(/^\.\//, '');
+    const rawRel = ev.data.path.text.replace(/^\.[/\\]/, '');
     const fullPath = join(cwd, rawRel);
     const lineNum = ev.data.line_number ?? 1;
     const col = (ev.data.submatches?.[0]?.start ?? 0) + 1;

@@ -85,7 +85,8 @@ export function enqueueElicitationForm(
           existing.toolCallId === request.toolCallId &&
           existing.message === request.message
         ) {
-          elicitationStore.getState().remove(existing.id);
+          // Resolve superseded request cleanly so its promise and abort listener do not leak.
+          existing.resolve({ action: 'cancel' });
         }
       }
     }
@@ -126,7 +127,7 @@ export function enqueueElicitationUrl(
     const sid = context.sessionId ?? null;
     for (const existing of elicitationStore.getState().pending) {
       if (existing.mode === 'url' && existing.elicitationId === request.elicitationId) {
-        elicitationStore.getState().remove(existing.id);
+        existing.resolve({ action: 'cancel' });
       }
     }
 
