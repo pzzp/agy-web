@@ -260,6 +260,12 @@ describe('ElicitationPrompt', () => {
       <PlatformContext.Provider
         value={{
           platform: 'web',
+          os: 'linux',
+          storage: () => ({
+            getItem: async () => null,
+            setItem: async () => {},
+            removeItem: async () => {},
+          }),
           dialogs: {
             openLink,
             openFilePicker: async () => null,
@@ -281,5 +287,46 @@ describe('ElicitationPrompt', () => {
 
     await expect(promise).resolves.toEqual({ action: 'accept' });
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('blocks non-http/https URL schemes in URL elicitation mode', async () => {
+    const openLink = vi.fn();
+    const promise = enqueueElicitationUrl(
+      {
+        message: 'Untrusted scheme test',
+        url: 'javascript:alert(1)',
+        elicitationId: 'bad-url-1',
+      },
+      makeContext('sess-1'),
+    );
+
+    render(
+      <PlatformContext.Provider
+        value={{
+          platform: 'web',
+          os: 'linux',
+          storage: () => ({
+            getItem: async () => null,
+            setItem: async () => {},
+            removeItem: async () => {},
+          }),
+          dialogs: {
+            openLink,
+            openFilePicker: async () => null,
+            notify: async () => {},
+          },
+        }}
+      >
+        <ElicitationPrompt sessionId="sess-1" />
+      </PlatformContext.Provider>,
+    );
+
+    const btn = screen.getByRole('button', { name: /Open link/i }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    fireEvent.click(btn);
+    expect(openLink).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    await expect(promise).resolves.toEqual({ action: 'decline' });
   });
 });

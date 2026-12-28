@@ -253,3 +253,33 @@ test('shares HTTP routes serve CRUD under /api/shares and public snapshot under 
     }
   });
 });
+
+test('renderShareShellHtml escapes $ replacement sequences and serializes concurrent update/delete', async () => {
+  await withTempSharesDir(async () => {
+    const rawHtml =
+      '<!doctype html><html><head><title>AGY Web</title><meta name="description" content="desc"></head><body></body></html>';
+    const rendered = renderShareShellHtml(rawHtml, 'Cost $& $` $\' <script>');
+    assert.equal(
+      rendered.includes('<title>Cost $&amp; $` $\' &lt;script&gt;</title>'),
+      true,
+    );
+    assert.equal(rendered.includes('<meta name="description"'), false);
+
+    // Concurrent update + delete must leave index and snapshot consistent (never resurrect deleted share)
+    const created = await createSessionShare({
+      sessionId: 'sess-race',
+      title: 'Initial',
+      messages: [{ id: 'm1', role: 'assistant', text: 'v1' }],
+    });
+    const [delOk, updated] = await Promise.all([
+      deleteSessionShare(created.shareId),
+      updateSessionShare(created.shareId, {
+        title: 'After Delete',
+        messages: [{ id: 'm1', role: 'assistant', text: 'v2' }],
+      }),
+    ]);
+    assert.equal(delOk, true);
+    assert.equal(updated, null);
+    assert.equal(await getPublicSessionShare(created.shareId), null);
+  });
+});

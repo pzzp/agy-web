@@ -83,21 +83,10 @@ function markdownUrlTransform(url: string, key?: string): string {
   }
   if (
     key === 'src' &&
-    /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)[;,]/i.test(
+    /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)[;,]/i.test(
       trimmed,
     )
   ) {
-    if (/^data:image\/svg\+xml/i.test(trimmed)) {
-      let decoded = trimmed;
-      try {
-        decoded = decodeURIComponent(trimmed);
-      } catch {
-        // Inspect raw string if URI decoding fails
-      }
-      if (/<script\b|javascript:|on[a-z]+\s*=/i.test(decoded)) {
-        return '';
-      }
-    }
     return trimmed;
   }
   return defaultUrlTransform(url);

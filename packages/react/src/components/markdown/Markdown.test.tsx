@@ -145,11 +145,13 @@ describe('Markdown code-block copy', () => {
     expect(container.querySelector('script')).toBeNull();
   });
 
-  it('renders GitHub Alerts, definition lists, safe SVG data URIs, and in-page heading anchors', () => {
-    const svgUri =
-      'data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2210%22%20height%3D%2210%22%3E%3C%2Fsvg%3E';
-    const xssSvgUri =
+  it('renders GitHub Alerts, definition lists, safe raster data URIs (blocking SVG data URIs), and in-page heading anchors', () => {
+    const pngUri =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const utf8SvgUri =
       'data:image/svg+xml;utf8,%3Csvg%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E%3C%2Fsvg%3E';
+    const base64SvgUri =
+      'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+';
     const { container } = render(
       <Markdown>
         {[
@@ -163,8 +165,9 @@ describe('Markdown code-block copy', () => {
           'Markdown',
           ': A lightweight markup language.',
           '',
-          `![ok](${svgUri})`,
-          `![bad](${xssSvgUri})`,
+          `![ok](${pngUri})`,
+          `![bad-utf8](${utf8SvgUri})`,
+          `![bad-b64](${base64SvgUri})`,
           '',
           '```',
           'plain text block without language',
@@ -195,7 +198,7 @@ describe('Markdown code-block copy', () => {
 
     const imgs = container.querySelectorAll('img');
     expect(imgs.length).toBe(1);
-    expect(imgs[0].getAttribute('src')).toBe(svgUri);
+    expect(imgs[0].getAttribute('src')).toBe(pngUri);
 
     // Plain fenced code block must not be mislabeled as CSS
     expect(container.querySelector('.language-css')).toBeNull();

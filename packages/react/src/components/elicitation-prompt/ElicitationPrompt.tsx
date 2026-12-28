@@ -409,7 +409,17 @@ export function ElicitationPrompt({ sessionId }: ElicitationPromptProps) {
         : parsed.schemaDescription
       : currentRequest.message;
 
+  const isSafeExternalUrl = (rawUrl: string): boolean => {
+    try {
+      const parsedUrl = new URL(rawUrl);
+      return parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
   const openExternalUrl = (url: string) => {
+    if (!isSafeExternalUrl(url)) return;
     if (platform?.dialogs?.openLink) {
       platform.dialogs.openLink(url);
     } else if (typeof window !== 'undefined') {
@@ -443,19 +453,32 @@ export function ElicitationPrompt({ sessionId }: ElicitationPromptProps) {
 
         <div className={styles.acpElicitationPromptBody}>
           {currentRequest.mode === 'url' ? (
-            <div className={styles.acpElicitationPromptUrlBox}>
-              <span className={styles.acpElicitationPromptUrlText} title={currentRequest.url}>
-                {currentRequest.url}
-              </span>
-              <button
-                type="button"
-                className={styles.acpElicitationPromptUrlOpen}
-                onClick={() => openExternalUrl(currentRequest.url)}
-              >
-                <LinkOutlined />
-                <span>{isZh ? '打开链接' : 'Open link'}</span>
-              </button>
-            </div>
+            (() => {
+              const urlAllowed = isSafeExternalUrl(currentRequest.url);
+              return (
+                <div className={styles.acpElicitationPromptUrlBox}>
+                  <span className={styles.acpElicitationPromptUrlText} title={currentRequest.url}>
+                    {currentRequest.url}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.acpElicitationPromptUrlOpen}
+                    disabled={!urlAllowed}
+                    title={
+                      urlAllowed
+                        ? undefined
+                        : isZh
+                          ? '仅允许打开 http:// 或 https:// 链接'
+                          : 'Only http:// and https:// URLs are allowed'
+                    }
+                    onClick={() => openExternalUrl(currentRequest.url)}
+                  >
+                    <LinkOutlined />
+                    <span>{isZh ? '打开链接' : 'Open link'}</span>
+                  </button>
+                </div>
+              );
+            })()
           ) : (
             parsed.fields.map((field) => {
               const val = draft[field.key];

@@ -10,7 +10,6 @@ import {
   getEffectiveProxySummary,
   loadAgyWebConfig,
   resolveAgyBinary,
-  updateAgyWebConfig,
 } from '../../../examples/server/src/agyWebConfig.js';
 import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
 import { BrowserBridge } from '../../../examples/server/src/browserBridge.js';
@@ -87,7 +86,12 @@ function parseCookies(header: string | null): Record<string, string> {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -116,7 +120,7 @@ function renderLoginHtml(errorMsg?: string): string {
 </style>
 </head>
 <body>
-  <form class="card" method="get" action="./__login">
+  <form class="card" method="post" action="./__login">
     <h1>AGY Web</h1>
     <p>Unofficial Web UI for Google Antigravity</p>
     ${errorMsg ? `<div class="err">${errorMsg}</div>` : ''}
@@ -213,8 +217,9 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     if (configuredToken) {
       requiredAuthToken = configuredToken;
     } else if (!LOOPBACK_HOSTS.has(host)) {
+      // Keep auto-generated non-loopback tokens ephemeral in memory so future
+      // loopback restarts are not permanently locked into auth mode.
       requiredAuthToken = randomBytes(24).toString('hex');
-      await updateAgyWebConfig({ authToken: requiredAuthToken });
     }
   }
 
@@ -376,13 +381,30 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     process.exit(0);
   };
 
+  function isLoopbackCliOnlyRoute(req: Request, pathname: string): boolean {
+    if (req.method === 'GET' && pathname === '/api/health') return true;
+    if (req.method === 'POST' && pathname === '/internal/shutdown') return true;
+    if (
+      req.method === 'POST' &&
+      (pathname === '/api/browser-bridge/read-page' ||
+        pathname === '/api/browser-bridge/fetch' ||
+        pathname === '/api/browser-bridge/page-actions')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function isRequestAuthenticated(req: Request, remoteAddr: string, pathname: string): boolean {
     if (!requiredAuthToken) return true;
     // Public read-only share routes (/share/<id>, /share/<id>/snapshot.json, /share/assets/*)
     if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/share/')) {
       return true;
     }
-    if (isLoopbackDirect(req, remoteAddr)) return true;
+    // Non-browser local CLI health/shutdown/bridge RPC calls on loopback
+    if (isLoopbackCliOnlyRoute(req, pathname) && isLoopbackDirect(req, remoteAddr)) {
+      return true;
+    }
     if (pathname === '/__login') return true;
     const cookies = parseCookies(req.headers.get('cookie'));
     if (cookies[AUTH_COOKIE_NAME] && tokensEqual(cookies[AUTH_COOKIE_NAME], requiredAuthToken)) {
@@ -409,9 +431,17 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
       }
 
       if (requiredAuthToken && url.pathname === '/__login') {
-        const supplied = url.searchParams.get('t')?.trim() ?? '';
-        if (supplied) {
-          if (tokensEqual(supplied, requiredAuthToken)) {
+        if (req.method === 'POST') {
+          let supplied = '';
+          const ct = (req.headers.get('content-type') ?? '').toLowerCase();
+          if (ct.startsWith('application/x-www-form-urlencoded')) {
+            const params = new URLSearchParams(await req.text());
+            supplied = params.get('t')?.trim() ?? '';
+          } else if (ct.startsWith('application/json')) {
+            const parsed = (await req.json().catch(() => null)) as { t?: unknown } | null;
+            supplied = typeof parsed?.t === 'string' ? parsed.t.trim() : '';
+          }
+          if (supplied && tokensEqual(supplied, requiredAuthToken)) {
             const isHttps =
               url.protocol === 'https:' ||
               req.headers.get('x-forwarded-proto') === 'https';
@@ -419,18 +449,19 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
               status: 302,
               headers: {
                 Location: './',
+                'Cache-Control': 'no-store',
                 'Set-Cookie': `${AUTH_COOKIE_NAME}=${encodeURIComponent(requiredAuthToken)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`,
               },
             });
           }
           return new Response(renderLoginHtml('Invalid access token'), {
             status: 401,
-            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+            headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
           });
         }
         return new Response(renderLoginHtml(), {
           status: 200,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
         });
       }
 

@@ -126,7 +126,12 @@ export function isAllowedOrigin(req: Request, extraAllowedOrigins?: ReadonlySet<
 }
 
 export function isLoopbackDirect(req: Request, remoteAddr: string): boolean {
-  if (req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || req.headers.get('origin')) {
+  if (
+    req.headers.get('x-forwarded-for') ||
+    req.headers.get('x-real-ip') ||
+    req.headers.get('forwarded') ||
+    req.headers.get('origin')
+  ) {
     return false;
   }
   return remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
@@ -358,7 +363,7 @@ export interface DaemonClient {
   triggerBackgroundCwdsRefresh(): void;
   notifyActivityRefresh(removedTask?: { sessionId: string; taskId: string }): void;
   notifyDismissSubagent(sessionId: string, subagentId: string): void;
-  reloadAgent(patch?: { agyBin?: string; proxy?: string; noProxy?: string }): Promise<void>;
+  reloadAgent(patch?: { agyBin?: string; proxy?: string; noProxy?: string }): Promise<boolean>;
 }
 
 export interface DaemonClientOptions {
@@ -579,7 +584,7 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     agyBin?: string;
     proxy?: string;
     noProxy?: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     if (patch?.agyBin?.trim()) {
       opts.setAgyBin(patch.agyBin.trim());
     } else {
@@ -588,16 +593,19 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     }
     if (daemonHttpUrl) {
       try {
-        await fetch(`${daemonHttpUrl}/internal/reload-agent`, {
+        const res = await fetch(`${daemonHttpUrl}/internal/reload-agent`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch ?? {}),
+          body: JSON.stringify({
+            ...(patch?.proxy !== undefined ? { proxy: patch.proxy } : {}),
+            ...(patch?.noProxy !== undefined ? { noProxy: patch.noProxy } : {}),
+          }),
           signal: AbortSignal.timeout(5000),
         });
+        return res.ok;
       } catch {
-        // Non-fatal if daemon is temporarily unreachable
+        return false;
       }
-      return;
     }
     const latestCfg = await loadAgyWebConfig();
     const latestProxy = getEffectiveProxySummary(latestCfg, opts.proxyOption);
@@ -609,6 +617,7 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
           : latestProxy.effectiveProxy || undefined,
       noProxy: patch?.noProxy ?? opts.noProxyOption ?? latestProxy.noProxy,
     });
+    return true;
   }
 
   return {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,8 +9,10 @@ import { formatBuildVersion } from '../dist/buildInfo.js';
 import {
   createApiHandler,
   createWorkspaceWatchPool,
+  isLoopbackDirect,
   serveNodeDiskFile,
 } from '../dist/routes/index.js';
+import { addServerWorkspace, loadServerWorkspaces } from '../dist/workspaces.js';
 
 function makeTestHandler(overrides = {}) {
   const browserBridge = new BrowserBridge();
@@ -59,7 +61,9 @@ function makeTestHandler(overrides = {}) {
       triggerBackgroundCwdsRefresh() {},
       notifyActivityRefresh() {},
       notifyDismissSubagent() {},
-      async reloadAgent() {},
+      async reloadAgent() {
+        return true;
+      },
     },
     browserBridge,
     watchPool,
@@ -245,4 +249,59 @@ test('formatBuildVersion renders compiled and source versions clearly', () => {
     }),
     '0.1.0 (7d65b11-dirty, source)',
   );
+});
+
+test('isLoopbackDirect rejects RFC 7239 Forwarded, X-Forwarded-For, and Origin headers', () => {
+  const baseUrl = 'http://127.0.0.1:31004/api/health';
+  assert.equal(isLoopbackDirect(new Request(baseUrl), '127.0.0.1'), true);
+  assert.equal(isLoopbackDirect(new Request(baseUrl), '::1'), true);
+  assert.equal(isLoopbackDirect(new Request(baseUrl), '10.0.0.5'), false);
+  assert.equal(
+    isLoopbackDirect(new Request(baseUrl, { headers: { forwarded: 'for=203.0.113.10' } }), '127.0.0.1'),
+    false,
+  );
+  assert.equal(
+    isLoopbackDirect(new Request(baseUrl, { headers: { 'x-forwarded-for': '203.0.113.10' } }), '127.0.0.1'),
+    false,
+  );
+  assert.equal(
+    isLoopbackDirect(new Request(baseUrl, { headers: { origin: 'http://127.0.0.1:31004' } }), '127.0.0.1'),
+    false,
+  );
+});
+
+test('workspaces mutators preserve legacy migrated workspaces and dismissed paths on first write', async () => {
+  const tmpHome = mkdtempSync(join(tmpdir(), 'agy-ws-migrate-'));
+  const prevHome = process.env.HOME;
+  const prevCfg = process.env.AGY_WEB_CONFIG_DIR;
+  const prevFile = process.env.ACP_WORKSPACES_FILE;
+  try {
+    const legacyDir = join(tmpHome, '.config', 'acp-workbench');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, 'workspaces.json'),
+      JSON.stringify({
+        workspaces: ['/legacy/ws-a'],
+        dismissed: ['/legacy/dismissed-b'],
+      }),
+      'utf-8',
+    );
+    process.env.HOME = tmpHome;
+    delete process.env.AGY_WEB_CONFIG_DIR;
+    delete process.env.ACP_WORKSPACES_FILE;
+
+    const afterAdd = await addServerWorkspace('/new/ws-c', ['/legacy/dismissed-b'], '/default');
+    assert.deepEqual(afterAdd, ['/legacy/ws-a', '/new/ws-c']);
+
+    const reloaded = await loadServerWorkspaces(['/legacy/dismissed-b'], '/default');
+    assert.deepEqual(reloaded, ['/legacy/ws-a', '/new/ws-c']);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevCfg === undefined) delete process.env.AGY_WEB_CONFIG_DIR;
+    else process.env.AGY_WEB_CONFIG_DIR = prevCfg;
+    if (prevFile === undefined) delete process.env.ACP_WORKSPACES_FILE;
+    else process.env.ACP_WORKSPACES_FILE = prevFile;
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

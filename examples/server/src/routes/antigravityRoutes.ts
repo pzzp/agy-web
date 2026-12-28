@@ -279,9 +279,9 @@ export async function handleAntigravityRoutes(
       const saved = await updateAgyWebConfig(patch);
       const summary = getEffectiveProxySummary(saved, ctx.proxyOption);
       const daemonConfigChanged = 'proxy' in patch || 'noProxy' in patch || 'agyBin' in patch;
-      const appliedLive = Boolean(body.reloadDaemon === true && daemonConfigChanged);
-      if (appliedLive) {
-        await ctx.daemon.reloadAgent({
+      let appliedLive = false;
+      if (body.reloadDaemon === true && daemonConfigChanged) {
+        appliedLive = await ctx.daemon.reloadAgent({
           agyBin: saved.agyBin,
           proxy: summary.effectiveProxy,
           noProxy: summary.noProxy,

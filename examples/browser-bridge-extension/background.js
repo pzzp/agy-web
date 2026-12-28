@@ -1,4 +1,5 @@
-const EXTENSION_VERSION = '0.2.0';
+const EXTENSION_VERSION =
+  (typeof chrome !== 'undefined' && chrome.runtime?.getManifest?.().version) || '0.2.1';
 const ALARM_NAME = 'acp-bridge-watchdog';
 const STORAGE_KEY_SETTINGS = 'bridgeSettings';
 const STORAGE_KEY_AUDIT = 'bridgeAudit';
@@ -159,19 +160,28 @@ async function getAuditLog() {
   return Array.isArray(stored[STORAGE_KEY_AUDIT]) ? stored[STORAGE_KEY_AUDIT] : [];
 }
 
-async function appendAudit(entry) {
-  const list = await getAuditLog();
-  list.unshift({
-    ts: new Date().toISOString(),
-    action: entry.action,
-    method: entry.method,
-    url: String(entry.url || '').slice(0, 500),
-    status: String(entry.status || '').slice(0, 120),
-    durationMs: Math.round(entry.durationMs || 0),
+let auditWriteQueue = Promise.resolve();
+
+function appendAudit(entry) {
+  const task = auditWriteQueue.then(async () => {
+    const list = await getAuditLog();
+    list.unshift({
+      ts: new Date().toISOString(),
+      action: entry.action,
+      method: entry.method,
+      url: String(entry.url || '').slice(0, 500),
+      status: String(entry.status || '').slice(0, 120),
+      durationMs: Math.round(entry.durationMs || 0),
+    });
+    const trimmed = list.slice(0, MAX_AUDIT_ENTRIES);
+    await chrome.storage.local.set({ [STORAGE_KEY_AUDIT]: trimmed });
+    return trimmed;
   });
-  const trimmed = list.slice(0, MAX_AUDIT_ENTRIES);
-  await chrome.storage.local.set({ [STORAGE_KEY_AUDIT]: trimmed });
-  return trimmed;
+  auditWriteQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
 }
 
 async function updateBadge(settings) {
@@ -245,18 +255,75 @@ async function executeFetchAction(params, settings) {
     }
   }
 
-  const init = {
-    method,
-    headers,
-    credentials: 'include',
-    redirect: 'follow',
-  };
-  if (method !== 'GET' && method !== 'HEAD' && params?.body !== undefined) {
-    init.body = typeof params.body === 'string' ? params.body : JSON.stringify(params.body);
+  const maxRedirects = 5;
+  let currentUrl = targetUrl;
+  let currentMethod = method;
+  let currentBody =
+    method !== 'GET' && method !== 'HEAD' && params?.body !== undefined
+      ? typeof params.body === 'string'
+        ? params.body
+        : JSON.stringify(params.body)
+      : undefined;
+  let resp = null;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const init = {
+      method: currentMethod,
+      headers,
+      credentials: 'include',
+      redirect: 'manual',
+    };
+    if (currentMethod !== 'GET' && currentMethod !== 'HEAD' && currentBody !== undefined) {
+      init.body = currentBody;
+    }
+
+    resp = await fetch(currentUrl, init);
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      const location = resp.headers.get('location');
+      if (!location) {
+        throw {
+          code: 'HOST_NOT_ALLOWED',
+          message: `Blocked opaque or unresolvable redirect from ${currentUrl}`,
+        };
+      }
+      if (hop === maxRedirects) {
+        throw {
+          code: 'TOO_MANY_REDIRECTS',
+          message: `Exceeded maximum redirects (${maxRedirects})`,
+        };
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw {
+          code: 'HOST_NOT_ALLOWED',
+          message: `Invalid redirect target: ${location}`,
+        };
+      }
+      if (isLikelyLoginUrl(nextUrl)) {
+        throw {
+          code: 'AUTH_REQUIRED',
+          message: `Local browser session is not logged in (redirected to ${nextUrl})`,
+        };
+      }
+      if (!isHostAllowed(nextUrl, settings.allowedHosts)) {
+        throw {
+          code: 'HOST_NOT_ALLOWED',
+          message: `Redirect target is outside browser bridge allowlist: ${nextUrl}`,
+        };
+      }
+      if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && currentMethod === 'POST')) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    break;
   }
 
-  const resp = await fetch(targetUrl, init);
-  const finalUrl = resp.url || targetUrl;
+  const finalUrl = resp?.url || currentUrl;
   if (isLikelyLoginUrl(finalUrl)) {
     throw {
       code: 'AUTH_REQUIRED',
@@ -374,7 +441,27 @@ async function extractPageInTab(options) {
   const waitMs = Math.max(500, Math.min(Number(options?.waitMs) || 4000, 20000));
   const maxChars = Math.max(2000, Math.min(Number(options?.maxChars) || 120000, 500000));
   const mode = options?.mode === 'html' ? 'html' : 'text';
+  const allowedHosts = Array.isArray(options?.allowedHosts) ? options.allowedHosts : [];
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const isCurrentHostAllowed = (urlStr) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    const hostPort = parsed.host.toLowerCase();
+    return allowedHosts.some((rule) => {
+      if (!rule) return false;
+      if (rule.startsWith('*.')) {
+        const suffix = rule.slice(2);
+        return hostname === suffix || hostname.endsWith(`.${suffix}`);
+      }
+      return rule.includes(':') ? hostPort === rule : hostname === rule;
+    });
+  };
 
   const isFeishuDoc = () =>
     Boolean(
@@ -394,6 +481,9 @@ async function extractPageInTab(options) {
   }
 
   const finalUrl = location.href;
+  if (allowedHosts.length > 0 && !isCurrentHostAllowed(finalUrl)) {
+    return { blocked: true, url: finalUrl };
+  }
   const title = (document.title || '').trim();
 
   if (mode === 'html') {
@@ -700,12 +790,24 @@ async function executeReadPageAction(params, settings) {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       func: extractPageInTab,
-      args: [{ waitMs, maxChars, mode }],
+      args: [{ waitMs, maxChars, mode, allowedHosts: settings.allowedHosts }],
     });
 
     const extracted = results?.[0]?.result;
     if (!extracted) {
       throw { code: 'EXTRACT_FAILED', message: 'Failed to extract page content from tab' };
+    }
+    if (extracted.blocked || (extracted.url && !isHostAllowed(extracted.url, settings.allowedHosts))) {
+      throw {
+        code: 'HOST_NOT_ALLOWED',
+        message: `Page navigated outside browser bridge allowlist: ${extracted.url || currentUrl}`,
+      };
+    }
+    if (extracted.url && isLikelyLoginUrl(extracted.url)) {
+      throw {
+        code: 'AUTH_REQUIRED',
+        message: `Local browser session is not logged in (redirected to ${extracted.url})`,
+      };
     }
     return extracted;
   } finally {
@@ -719,20 +821,46 @@ async function executeReadPageAction(params, settings) {
 async function runPageActionsInTab(options) {
   const waitMs = Math.max(500, Math.min(Number(options?.waitMs) || 5000, 20000));
   const actions = Array.isArray(options?.actions) ? options.actions : [];
+  const allowedHosts = Array.isArray(options?.allowedHosts) ? options.allowedHosts : [];
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const SUBMIT_GUARD_RE = /(提交|发布|submit|publish)/i;
+  const isCurrentHostAllowed = (urlStr) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    const hostPort = parsed.host.toLowerCase();
+    return allowedHosts.some((rule) => {
+      if (!rule) return false;
+      if (rule.startsWith('*.')) {
+        const suffix = rule.slice(2);
+        return hostname === suffix || hostname.endsWith(`.${suffix}`);
+      }
+      return rule.includes(':') ? hostPort === rule : hostname === rule;
+    });
+  };
 
   const clean = (s) => String(s || '').replace(/\u200b|\ufeff/g, '').replace(/\s+/g, ' ').trim();
 
   // Wait for SPA content to mount.
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
+    if (allowedHosts.length > 0 && !isCurrentHostAllowed(location.href)) {
+      return { blocked: true, url: location.href };
+    }
     const textLen = (document.body?.innerText || '').trim().length;
     if (textLen > 200) {
       await pause(1000);
       break;
     }
     await pause(250);
+  }
+  if (allowedHosts.length > 0 && !isCurrentHostAllowed(location.href)) {
+    return { blocked: true, url: location.href };
   }
 
   const findElements = (spec) => {
@@ -1067,12 +1195,18 @@ async function executePageActions(params, settings) {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       func: runPageActionsInTab,
-      args: [{ waitMs, actions }],
+      args: [{ waitMs, actions, allowedHosts: settings.allowedHosts }],
     });
 
     const out = results?.[0]?.result;
     if (!out) {
       throw { code: 'ACTION_FAILED', message: 'Failed to execute page actions in tab' };
+    }
+    if (out.blocked || (out.url && !isHostAllowed(out.url, settings.allowedHosts))) {
+      throw {
+        code: 'HOST_NOT_ALLOWED',
+        message: `Page navigated outside browser bridge allowlist: ${out.url || currentUrl}`,
+      };
     }
     return out;
   } finally {

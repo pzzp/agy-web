@@ -240,12 +240,10 @@ export async function createSessionShare(
     ...(selectedBlockIds ? { selectedBlockIds } : {}),
   };
 
-  const dir = getSharesDir();
-  await mkdir(dir, { recursive: true });
-  await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
-
   const indexPath = getIndexPath();
   await serializeFileWrite(indexPath, async () => {
+    await mkdir(getSharesDir(), { recursive: true });
+    await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
     const current = await readIndexFile();
     const next = [summary, ...current.filter((item) => item.shareId !== shareId)];
     await writeJsonAtomic(indexPath, next);
@@ -287,44 +285,43 @@ export async function updateSessionShare(
   input: UpdateSessionShareInput,
 ): Promise<SessionShareSummary | null> {
   if (!isValidShareId(shareId)) return null;
-  const existing = await getSessionShareDetail(shareId);
-  if (!existing) return null;
-
   const messages = sanitizeMessages(input.messages);
   if (messages.length === 0) {
     throw new Error('Select at least one message to share');
   }
-  const title =
-    (typeof input.title === 'string' ? input.title.trim() : '').slice(0, MAX_TITLE_CHARS) ||
-    existing.title;
-  const selectedBlockIds = sanitizeSelectedBlockIds(input.selectedBlockIds);
-  const updatedAt = new Date().toISOString();
-
-  const summary: SessionShareSummary = {
-    shareId,
-    sessionId: existing.sessionId,
-    title,
-    createdAt: existing.createdAt,
-    updatedAt,
-    messageCount: messages.length,
-  };
-  const snapshot: SessionShareSnapshot = {
-    version: 1,
-    ...summary,
-    messages,
-    ...(selectedBlockIds ? { selectedBlockIds } : {}),
-  };
-
-  await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
 
   const indexPath = getIndexPath();
-  await serializeFileWrite(indexPath, async () => {
+  return serializeFileWrite(indexPath, async () => {
+    const existing = await getSessionShareDetail(shareId);
+    if (!existing) return null;
+
+    const title =
+      (typeof input.title === 'string' ? input.title.trim() : '').slice(0, MAX_TITLE_CHARS) ||
+      existing.title;
+    const selectedBlockIds = sanitizeSelectedBlockIds(input.selectedBlockIds);
+    const updatedAt = new Date().toISOString();
+
+    const summary: SessionShareSummary = {
+      shareId,
+      sessionId: existing.sessionId,
+      title,
+      createdAt: existing.createdAt,
+      updatedAt,
+      messageCount: messages.length,
+    };
+    const snapshot: SessionShareSnapshot = {
+      version: 1,
+      ...summary,
+      messages,
+      ...(selectedBlockIds ? { selectedBlockIds } : {}),
+    };
+
+    await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
     const current = await readIndexFile();
     const next = [summary, ...current.filter((item) => item.shareId !== shareId)];
     await writeJsonAtomic(indexPath, next);
+    return summary;
   });
-
-  return summary;
 }
 
 export async function listSessionShares(sessionId?: string): Promise<SessionShareSummary[]> {
@@ -350,7 +347,7 @@ function escapeHtmlText(text: string): string {
 export function renderShareShellHtml(rawHtml: string, title: string): string {
   const safeTitle = escapeHtmlText(title.trim() || 'Shared Conversation');
   return rawHtml
-    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+    .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`)
     .replace(/<meta\s+name=["']description["'][^>]*>\s*/i, '');
 }
 
@@ -379,19 +376,18 @@ export async function getPublicSessionShare(
 
 export async function deleteSessionShare(shareId: string): Promise<boolean> {
   if (!isValidShareId(shareId)) return false;
-  const snapPath = getSnapshotPath(shareId);
-  const existed = existsSync(snapPath);
-  await rm(snapPath, { force: true });
-
   const indexPath = getIndexPath();
-  let removedFromIndex = false;
-  await serializeFileWrite(indexPath, async () => {
+  return serializeFileWrite(indexPath, async () => {
+    const snapPath = getSnapshotPath(shareId);
+    const existed = existsSync(snapPath);
+    await rm(snapPath, { force: true });
+
     const current = await readIndexFile();
     const next = current.filter((item) => item.shareId !== shareId);
-    removedFromIndex = next.length !== current.length;
+    const removedFromIndex = next.length !== current.length;
     if (removedFromIndex) {
       await writeJsonAtomic(indexPath, next);
     }
+    return existed || removedFromIndex;
   });
-  return existed || removedFromIndex;
 }

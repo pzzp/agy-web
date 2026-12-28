@@ -6,9 +6,13 @@ import {
   getEffectiveProxySummary,
   loadAgyWebConfig,
   resolveAgyBinary,
+  validateProxyUrl,
 } from '../../../examples/server/src/agyWebConfig.js';
 import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
+import { isLoopbackDirect } from '../../../examples/server/src/routes/httpUtils.js';
 import { BunBridgeSocket } from './bunSocket.js';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 export interface DaemonServerOptions {
   host?: string;
@@ -63,6 +67,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
 
   const proxyInfo = getEffectiveProxySummary(cfg, opts.proxy);
   let currentProxy = proxyInfo.effectiveProxy || undefined;
+  let currentProxySource = proxyInfo.source;
   let currentNoProxy = opts.noProxy ?? proxyInfo.noProxy;
   ensureLoopbackNoProxyInProcess(currentNoProxy);
 
@@ -91,9 +96,23 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
     idleTimeout: 255,
     async fetch(req, srv) {
       const url = new URL(req.url);
+      const remote = srv.requestIP(req)?.address ?? '127.0.0.1';
+
+      // Daemon is strictly internal (web server & CLI -> daemon), never browser-facing.
+      // Rejecting any Origin or forwarded header prevents CSWSH and browser CSRF/RCE.
+      if (
+        req.headers.get('origin') ||
+        req.headers.get('x-forwarded-for') ||
+        req.headers.get('x-real-ip') ||
+        req.headers.get('forwarded')
+      ) {
+        return jsonResponse({ error: 'Forbidden' }, 403);
+      }
+      if (LOOPBACK_HOSTS.has(host) && !isLoopbackDirect(req, remote)) {
+        return jsonResponse({ error: 'Loopback only' }, 403);
+      }
 
       if ((url.pathname === '/ws' || url.pathname === '/') && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-        const remote = srv.requestIP(req)?.address ?? '127.0.0.1';
         if (srv.upgrade(req, { data: { remote } })) return undefined;
         return jsonResponse({ error: 'WebSocket upgrade failed' }, 400);
       }
@@ -112,35 +131,42 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
           agentStartedAtMs: bridge.getAgentStartedAtMs(),
           agyBin: currentAgyBin,
           proxy: currentProxy ?? '',
-          proxySource: proxyInfo.source,
+          proxySource: currentProxySource,
           activePromptSessions: bridge.getActivePromptSessionIds(),
           pendingPermissionSessions: bridge.getPendingPermissionSessionIds(),
         });
       }
 
       if (url.pathname === '/internal/reload-agent' && req.method === 'POST') {
+        const ct = (req.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.startsWith('application/json')) {
+          return jsonResponse({ ok: false, error: 'Expected Content-Type: application/json' }, 415);
+        }
         try {
           const body = (await req.json().catch(() => ({}))) as {
-            agyBin?: unknown;
             proxy?: unknown;
             noProxy?: unknown;
           };
           const latestCfg = await loadAgyWebConfig();
           const latestProxy = getEffectiveProxySummary(latestCfg, opts.proxy);
-          const nextBin =
-            typeof body.agyBin === 'string' && body.agyBin.trim()
-              ? body.agyBin.trim()
-              : resolveAgyBinary(opts.agyBin ?? latestCfg.agyBin);
-          const nextProxy =
-            typeof body.proxy === 'string'
-              ? body.proxy.trim() || undefined
-              : latestProxy.effectiveProxy || undefined;
+          // Never allow arbitrary executable override via HTTP body; resolve only from CLI/config.
+          const nextBin = resolveAgyBinary(opts.agyBin ?? latestCfg.agyBin);
+          let nextProxy: string | undefined;
+          let nextProxySource = latestProxy.source;
+          if (typeof body.proxy === 'string') {
+            const raw = body.proxy.trim();
+            nextProxy = raw ? validateProxyUrl(raw) : undefined;
+            nextProxySource = raw ? latestProxy.source : 'none';
+          } else {
+            nextProxy = latestProxy.effectiveProxy || undefined;
+          }
           const nextNoProxy =
             typeof body.noProxy === 'string' && body.noProxy.trim()
               ? body.noProxy.trim()
               : opts.noProxy ?? latestProxy.noProxy;
           currentAgyBin = nextBin;
           currentProxy = nextProxy;
+          currentProxySource = nextProxySource;
           currentNoProxy = nextNoProxy;
           ensureLoopbackNoProxyInProcess(currentNoProxy);
           bridge.reloadAgent({
@@ -157,7 +183,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
         } catch (err) {
           return jsonResponse(
             { ok: false, error: err instanceof Error ? err.message : 'Failed to reload agent' },
-            500,
+            400,
           );
         }
       }

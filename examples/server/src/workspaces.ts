@@ -157,9 +157,9 @@ export async function addServerWorkspace(
   discoveredCwds: string[],
   defaultCwd: string,
 ): Promise<string[]> {
-  const filePath = getWorkspacesFilePath();
-  return serializeFileWrite(filePath, async () => {
-    const prev = await readPersistedState(filePath);
+  const { readPath, writePath } = getWorkspacesPaths();
+  return serializeFileWrite(writePath, async () => {
+    const prev = await readPersistedState(readPath);
     const norm = normalizeWorkspacePath(path);
     if (!norm) {
       return computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
@@ -178,7 +178,7 @@ export async function addServerWorkspace(
       workspaces: dedupePaths([...preserved, norm]),
       dismissed: prev.dismissed.filter((cwd) => cwd !== norm),
     };
-    await writePersistedState(nextState, filePath);
+    await writePersistedState(nextState, writePath);
     return computeEffectiveWorkspaces(nextState, discoveredCwds, defaultCwd);
   });
 }
@@ -192,9 +192,9 @@ export async function removeServerWorkspace(
   discoveredCwds: string[],
   defaultCwd: string,
 ): Promise<string[]> {
-  const filePath = getWorkspacesFilePath();
-  return serializeFileWrite(filePath, async () => {
-    const prev = await readPersistedState(filePath);
+  const { readPath, writePath } = getWorkspacesPaths();
+  return serializeFileWrite(writePath, async () => {
+    const prev = await readPersistedState(readPath);
     const norm = normalizeWorkspacePath(path);
     if (!norm) {
       return computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
@@ -203,7 +203,7 @@ export async function removeServerWorkspace(
       workspaces: prev.workspaces.filter((cwd) => cwd !== norm),
       dismissed: dedupePaths([...prev.dismissed, norm]),
     };
-    await writePersistedState(nextState, filePath);
+    await writePersistedState(nextState, writePath);
     return computeEffectiveWorkspaces(nextState, discoveredCwds, defaultCwd);
   });
 }
@@ -217,9 +217,9 @@ export async function reorderServerWorkspaces(
   discoveredCwds: string[],
   defaultCwd: string,
 ): Promise<string[]> {
-  const filePath = getWorkspacesFilePath();
-  return serializeFileWrite(filePath, async () => {
-    const prev = await readPersistedState(filePath);
+  const { readPath, writePath } = getWorkspacesPaths();
+  return serializeFileWrite(writePath, async () => {
+    const prev = await readPersistedState(readPath);
     const effective = computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
     const effectiveSet = new Set(effective);
     const ordered: string[] = [];
@@ -242,7 +242,7 @@ export async function reorderServerWorkspaces(
       workspaces: ordered,
       dismissed: prev.dismissed,
     };
-    await writePersistedState(nextState, filePath);
+    await writePersistedState(nextState, writePath);
     return ordered;
   });
 }
@@ -257,9 +257,9 @@ export async function saveServerWorkspaces(
   discoveredCwds: string[],
   defaultCwd?: string,
 ): Promise<string[]> {
-  const filePath = getWorkspacesFilePath();
-  return serializeFileWrite(filePath, async () => {
-    const prev = await readPersistedState(filePath);
+  const { readPath, writePath } = getWorkspacesPaths();
+  return serializeFileWrite(writePath, async () => {
+    const prev = await readPersistedState(readPath);
     const saved = dedupePaths(nextPaths);
     const savedSet = new Set(saved);
 
@@ -283,7 +283,7 @@ export async function saveServerWorkspaces(
       workspaces: saved,
       dismissed: Array.from(dismissedSet),
     };
-    await writePersistedState(nextState, filePath);
+    await writePersistedState(nextState, writePath);
     return saved;
   });
 }
