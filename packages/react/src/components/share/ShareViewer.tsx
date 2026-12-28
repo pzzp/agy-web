@@ -4,7 +4,6 @@ import {
   CheckOutlined,
   CopyOutlined,
   FileTextOutlined,
-  LockOutlined,
   MoonOutlined,
   SunOutlined,
   ToolOutlined,
@@ -196,6 +195,18 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
     [isZh],
   );
 
+  const hasBothRoles = useMemo(() => {
+    if (!snapshot) return false;
+    let hasUser = false;
+    let hasAssistant = false;
+    for (const m of snapshot.messages) {
+      if (m.role === 'user') hasUser = true;
+      else hasAssistant = true;
+      if (hasUser && hasAssistant) return true;
+    }
+    return false;
+  }, [snapshot]);
+
   return (
     <PlatformContext.Provider value={sharePlatform}>
       <I18nProvider defaultLocale={isZh ? 'zh-CN' : 'en-US'}>
@@ -205,15 +216,6 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
             <div className={styles.acpSharePageHeaderInner}>
               <div className={styles.acpSharePageIdentity}>
                 <span className={styles.acpSharePageBrand}>AGY Web</span>
-                <span className={styles.acpSharePageReadonlyBadge}>
-                  <LockOutlined />
-                  <span>{isZh ? '只读快照' : 'Read-only Snapshot'}</span>
-                </span>
-                {snapshot?.createdAt && (
-                  <span className={styles.acpSharePageTime}>
-                    {formatDateTime(snapshot.createdAt)}
-                  </span>
-                )}
               </div>
               <div className={styles.acpSharePageActions}>
                 {snapshot && (
@@ -250,32 +252,32 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
           <div ref={scrollRef} className={styles.acpSharePageBody}>
             {loading ? (
               <div className={styles.acpSharePageState}>
-                {isZh ? '正在加载分享内容…' : 'Loading shared conversation…'}
+                {isZh ? '正在加载…' : 'Loading…'}
               </div>
             ) : error || !snapshot ? (
               <div className={styles.acpSharePageState}>
-                <h2>{isZh ? '无法访问该分享' : 'Share Not Found'}</h2>
+                <h2>{isZh ? '页面不存在' : 'Page Not Found'}</h2>
                 <p>
                   {error === 'NOT_FOUND'
                     ? isZh
-                      ? '该分享链接不存在或已被创建者撤销。'
-                      : 'This share link does not exist or has been revoked.'
+                      ? '该分享链接不存在或已失效。'
+                      : 'This shared link does not exist or is no longer available.'
                     : isZh
                       ? `加载失败：${error ?? '未知错误'}`
-                      : `Failed to load snapshot: ${error ?? 'Unknown error'}`}
+                      : `Failed to load: ${error ?? 'Unknown error'}`}
                 </p>
               </div>
             ) : (
               <main className={styles.acpSharePageArticle}>
                 <div className={styles.acpSharePageDocHead}>
                   <h1 className={styles.acpSharePageDocTitle}>{snapshot.title}</h1>
-                  <div className={styles.acpSharePageDocMeta}>
-                    <span>
-                      {isZh
-                        ? `共 ${snapshot.messages.length} 条锁定消息 · 静态快照，不会随原会话更新`
-                        : `${snapshot.messages.length} locked message(s) · Static snapshot`}
-                    </span>
-                  </div>
+                  {snapshot.createdAt && (
+                    <div className={styles.acpSharePageDocMeta}>
+                      <time dateTime={snapshot.createdAt}>
+                        {formatDateTime(snapshot.createdAt)}
+                      </time>
+                    </div>
+                  )}
                 </div>
 
                 <div className={styles.acpSharePageMessages}>
@@ -292,15 +294,17 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
                           : styles.acpSharePageAssistantCard
                       }
                     >
-                      <div className={styles.acpSharePageRoleLabel}>
-                        {msg.role === 'user'
-                          ? isZh
-                            ? '用户输入'
-                            : 'User'
-                          : isZh
-                            ? '模型输出'
-                            : 'Assistant'}
-                      </div>
+                      {hasBothRoles && (
+                        <div className={styles.acpSharePageRoleLabel}>
+                          {msg.role === 'user'
+                            ? isZh
+                              ? '用户'
+                              : 'User'
+                            : isZh
+                              ? 'AI'
+                              : 'Assistant'}
+                        </div>
+                      )}
 
                       {msg.thought && (
                         <details className={styles.acpSharePageDetails}>
