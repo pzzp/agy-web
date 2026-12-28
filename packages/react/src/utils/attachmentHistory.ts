@@ -125,11 +125,11 @@ function openDb(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
-async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+async function readBlobBytes(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
   if (typeof blob.arrayBuffer === 'function') {
     return new Uint8Array(await blob.arrayBuffer());
   }
-  return new Promise<Uint8Array>((resolve, reject) => {
+  return new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
     reader.onerror = () => reject(reader.error ?? new Error('Failed to read blob'));
