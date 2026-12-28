@@ -7,6 +7,7 @@ describe('buildWebSystemPromptAppend', () => {
     expect(out).toBe(DEFAULT_WEB_SYSTEM_PROMPT);
     expect(out).toContain('LaTeX');
     expect(out).toContain('mermaid');
+    expect(out).toContain('/artifact');
   });
 
   it('appends trimmed custom instructions after the default prompt when both are set', () => {
