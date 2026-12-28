@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import { sessionStore, subscribeHostActivity } from '@acp-components/core';
-import type { AgentTerminalState, ToolCallState } from '@acp-components/core';
+import type { AgentTerminalState, Message, ToolCallState } from '@acp-components/core';
 import type {
   HostSessionActivity,
   HostSessionBackgroundTask,
@@ -183,6 +183,30 @@ function commandsOverlap(a: string, b: string): boolean {
   if (a.length >= 12 && b.startsWith(a)) return true;
   if (b.length >= 12 && a.startsWith(b)) return true;
   return false;
+}
+
+/**
+ * Collect tool calls belonging only to the latest conversation turn (agent
+ * messages after the most recent user message). Commands launched in earlier
+ * turns cannot still be running in the foreground — any that outlived their
+ * turn are tracked authoritatively as host background tasks.
+ */
+export function extractCurrentTurnToolCalls(messages: readonly Message[]): ToolCallState[] {
+  if (messages.length === 0) return [];
+  let start = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') break;
+    start = i;
+  }
+  const out: ToolCallState[] = [];
+  for (let i = start; i < messages.length; i++) {
+    for (const part of messages[i].parts) {
+      if (part.type === 'tool_calls') {
+        out.push(...part.toolCalls);
+      }
+    }
+  }
+  return out;
 }
 
 /**

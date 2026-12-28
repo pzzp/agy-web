@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook } from '@testing-library/react';
 import { acpStore, emitHostActivityUpdate, sessionStore } from '@acp-components/core';
 import type { SessionId, SessionMeta } from '@acp-components/core';
-import { sessionActivityStore, usePollSessionsActivity } from './useSessionActivity';
+import {
+  extractCurrentTurnToolCalls,
+  mergeSessionTasks,
+  sessionActivityStore,
+  usePollSessionsActivity,
+} from './useSessionActivity';
 import type { HostSessionActivity, PlatformSessionInspector } from '../context/PlatformContext';
 
 function seedSessions(ids: SessionId[]) {
@@ -258,5 +263,71 @@ describe('useSessionActivity & sessionActivityStore', () => {
     expect(sessionActivityStore.getState().runtimeRevisions.s1).toBe(2);
 
     unmount();
+  });
+
+  it('extractCurrentTurnToolCalls excludes unsettled tool calls from earlier historical turns', () => {
+    const currentTurn = extractCurrentTurnToolCalls([
+      {
+        id: 'u1',
+        role: 'user',
+        timestamp: 1,
+        parts: [{ type: 'content', content: [{ type: 'text', text: 'Turn 1' }] }],
+      },
+      {
+        id: 'a1',
+        role: 'agent',
+        timestamp: 2,
+        parts: [
+          {
+            type: 'tool_calls',
+            toolCalls: [
+              {
+                toolCallId: 'call_old_ghost',
+                name: 'run_command',
+                kind: 'execute',
+                title: 'Old crashed command',
+                status: 'in_progress',
+                content: [],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        timestamp: 3,
+        parts: [{ type: 'content', content: [{ type: 'text', text: 'Turn 2' }] }],
+      },
+      {
+        id: 'a2',
+        role: 'agent',
+        timestamp: 4,
+        parts: [
+          {
+            type: 'tool_calls',
+            toolCalls: [
+              {
+                toolCallId: 'call_live_fg',
+                name: 'run_command',
+                kind: 'execute',
+                title: 'Current foreground check',
+                status: 'in_progress',
+                content: [],
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    expect(currentTurn.map((tc) => tc.toolCallId)).toEqual(['call_live_fg']);
+    const merged = mergeSessionTasks(currentTurn, [], [
+      { taskId: 'task-1', summary: 'Finished job', status: 'completed' },
+    ]);
+    expect(merged.map((t) => ({ id: t.id, status: t.status }))).toEqual([
+      { id: 'call_live_fg', status: 'running' },
+      { id: 'task-1', status: 'completed' },
+    ]);
   });
 });

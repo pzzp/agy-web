@@ -281,6 +281,7 @@ export function partitionCachedUpdatesIntoRounds(
 
   const rounds: MutableRound[] = [];
   const tailMetaByKind = new Map<string, CachedUpdateEntry>();
+  const toolCallOwnerRound = new Map<string, MutableRound>();
 
   const startRound = (): MutableRound => {
     const next: MutableRound = {
@@ -374,14 +375,36 @@ export function partitionCachedUpdatesIntoRounds(
 
     const r = current ?? startRound();
     r.hasAgentActivity = true;
-    r.entries.push(entry);
+
+    // Fold cross-round `tool_call` / `tool_call_update` mutations back onto the
+    // round that created the tool call so every historical round returned by
+    // `_acp/session/get_rounds` is self-contained and immutable once settled.
+    let targetRound = r;
+    if (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') {
+      const toolCallId =
+        typeof update!.toolCallId === 'string' && update!.toolCallId
+          ? update!.toolCallId
+          : undefined;
+      if (toolCallId) {
+        const owner = toolCallOwnerRound.get(toolCallId);
+        if (owner) {
+          targetRound = owner;
+        } else if (sessionUpdate === 'tool_call') {
+          toolCallOwnerRound.set(toolCallId, r);
+        }
+      }
+    }
+    targetRound.entries.push(entry);
 
     if (sessionUpdate === 'agent_message_chunk' && !r.agentPreview) {
       const content = update!.content as Record<string, unknown> | undefined;
       if (content?.type === 'text' && typeof content.text === 'string') {
         r.agentPreview = formatPreviewSnippet(content.text);
       }
-    } else if (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') {
+    } else if (
+      (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') &&
+      targetRound === r
+    ) {
       if (!r.agentFallbackPreview && typeof update!.title === 'string' && update!.title.trim()) {
         r.agentFallbackPreview = formatPreviewSnippet(update!.title);
       }
@@ -2472,6 +2495,7 @@ export class PersistentAcpBridge {
                       epoch: this.bridgeEpoch,
                       incrementalSync: true,
                       windowedHistory: true,
+                      selfContainedRounds: true,
                       activityPush: true,
                     },
                   },

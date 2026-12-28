@@ -3,7 +3,16 @@ import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, Que
 import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent,
   ForegroundActivity, Subagent, SessionEvent, SessionSyncCursor, TurnIndexEntry } from '../types';
 import { generateId } from '../utils/id';
-import { applyToolCallPatchesToMessages, mergeToolCallPatch } from '../utils/replayUpdates';
+import {
+  appendPartBlockToMessages,
+  applyToolCallPatchesToMessages,
+  attachToolCallToMessages,
+  mergeToolCallPatch,
+  mergeToolCallState,
+  removePlanFromMessages,
+  replaceToolCallInMessages,
+  upsertPlanInMessages,
+} from '../utils/replayUpdates';
 import { mergeMetadata } from '../protocol/metadata';
 
 export interface SessionData {
@@ -227,64 +236,6 @@ function concatBytes(previous: Uint8Array | undefined, next: Uint8Array): Uint8A
   return result;
 }
 
-// --- Message update helpers (avoid O(n) message scans during streaming) ---
-
-function appendContentBlockToMessage(m: Message, block: ContentBlock): Message {
-  const parts = m.parts;
-  const last = parts[parts.length - 1];
-  if (last?.type === 'content') {
-    const blocks = last.content;
-    if (blocks.length > 0) {
-      const lastBlock = blocks[blocks.length - 1];
-      if (lastBlock.type === 'text' && block.type === 'text') {
-        const hasAnnotations = 'annotations' in block && block.annotations != null;
-        if (!hasAnnotations) {
-          return {
-            ...m,
-            parts: [
-              ...parts.slice(0, -1),
-              { ...last, content: [...blocks.slice(0, -1), { ...lastBlock, text: lastBlock.text + block.text }] },
-            ],
-          };
-        }
-      }
-    }
-    return {
-      ...m,
-      parts: [...parts.slice(0, -1), { ...last, content: [...blocks, block] }],
-    };
-  }
-  return { ...m, parts: [...parts, { type: 'content', content: [block] }] };
-}
-
-function appendThoughtBlockToMessage(m: Message, block: ContentBlock): Message {
-  const parts = m.parts;
-  const last = parts[parts.length - 1];
-  if (last?.type === 'thought') {
-    const blocks = last.thought;
-    if (blocks.length > 0) {
-      const lastBlock = blocks[blocks.length - 1];
-      if (lastBlock.type === 'text' && block.type === 'text') {
-        const hasAnnotations = 'annotations' in block && block.annotations != null;
-        if (!hasAnnotations) {
-          return {
-            ...m,
-            parts: [
-              ...parts.slice(0, -1),
-              { ...last, thought: [...blocks.slice(0, -1), { ...lastBlock, text: lastBlock.text + block.text }] },
-            ],
-          };
-        }
-      }
-    }
-    return {
-      ...m,
-      parts: [...parts.slice(0, -1), { ...last, thought: [...blocks, block] }],
-    };
-  }
-  return { ...m, parts: [...parts, { type: 'thought', thought: [block] }] };
-}
-
 export const sessionStore = createStore<SessionStoreState>((set) => ({
   sessions: new Map(),
 
@@ -368,32 +319,14 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
-      const msgs = data.messages;
-      const lastIdx = msgs.length - 1;
-
-      let messages: Message[];
-
-      // Fast path: last message matches (common streaming case, O(1))
-      if (lastIdx >= 0 && msgs[lastIdx].id === messageId) {
-        const updated = appendContentBlockToMessage(msgs[lastIdx], block);
-        messages = [...msgs.slice(0, lastIdx), updated];
-      } else {
-        // Slow path: find the target message (for edge cases, O(n) but rare)
-        const idx = msgs.findIndex((m) => m.id === messageId);
-        if (idx >= 0) {
-          const updated = appendContentBlockToMessage(msgs[idx], block);
-          messages = [...msgs.slice(0, idx), updated, ...msgs.slice(idx + 1)];
-        } else {
-          const newMsg: Message = {
-            id: messageId,
-            role,
-            parts: [{ type: 'content', content: [block] }],
-            timestamp: Date.now(),
-          };
-          messages = [...msgs, newMsg];
-        }
-      }
-
+      const messages = appendPartBlockToMessages(
+        data.messages,
+        messageId,
+        role,
+        'content',
+        block,
+        Date.now(),
+      );
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, messages });
       return { sessions: next };
@@ -403,32 +336,14 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
-      const msgs = data.messages;
-      const lastIdx = msgs.length - 1;
-
-      let messages: Message[];
-
-      // Fast path: last message matches (common streaming case, O(1))
-      if (lastIdx >= 0 && msgs[lastIdx].id === messageId) {
-        const updated = appendThoughtBlockToMessage(msgs[lastIdx], block);
-        messages = [...msgs.slice(0, lastIdx), updated];
-      } else {
-        // Slow path: find the target message (for edge cases, O(n) but rare)
-        const idx = msgs.findIndex((m) => m.id === messageId);
-        if (idx >= 0) {
-          const updated = appendThoughtBlockToMessage(msgs[idx], block);
-          messages = [...msgs.slice(0, idx), updated, ...msgs.slice(idx + 1)];
-        } else {
-          const newMsg: Message = {
-            id: messageId,
-            role,
-            parts: [{ type: 'thought', thought: [block] }],
-            timestamp: Date.now(),
-          };
-          messages = [...msgs, newMsg];
-        }
-      }
-
+      const messages = appendPartBlockToMessages(
+        data.messages,
+        messageId,
+        role,
+        'thought',
+        block,
+        Date.now(),
+      );
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, messages });
       return { sessions: next };
@@ -638,58 +553,16 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       if (orphanPatch) {
         orphanedToolCallUpdates = new Map(data.orphanedToolCallUpdates);
         orphanedToolCallUpdates.delete(tc.toolCallId);
-        mergedTc = {
-          ...mergedTc,
-          ...orphanPatch,
-          content: 'content' in orphanPatch ? (orphanPatch.content ?? []) : mergedTc.content,
-          locations: 'locations' in orphanPatch ? (orphanPatch.locations ?? []) : mergedTc.locations,
-          expanded: mergedTc.expanded,
-        };
+        mergedTc = mergeToolCallState(mergedTc, orphanPatch);
       }
-      // Preserve UI-only expanded state (agent never sends it)
       toolCalls.set(tc.toolCallId, mergedTc);
 
-      const lastMsg = data.messages[data.messages.length - 1];
-      let messages: Message[];
-
-      if (lastMsg && lastMsg.role === 'agent') {
-        const parts = lastMsg.parts;
-        const last = parts[parts.length - 1];
-        if (last?.type === 'tool_calls') {
-          const tcs = last.toolCalls;
-          const idx = tcs.findIndex((t) => t.toolCallId === tc.toolCallId);
-          if (idx >= 0) {
-            const updatedTcs = [...tcs];
-            // Preserve UI-only expanded state (agent never sends it)
-            updatedTcs[idx] = { ...updatedTcs[idx], ...mergedTc, expanded: updatedTcs[idx].expanded };
-            messages = [
-              ...data.messages.slice(0, -1),
-              { ...lastMsg, parts: [...parts.slice(0, -1), { ...last, toolCalls: updatedTcs }] },
-            ];
-          } else {
-            messages = [
-              ...data.messages.slice(0, -1),
-              { ...lastMsg, parts: [...parts.slice(0, -1), { ...last, toolCalls: [...tcs, mergedTc] }] },
-            ];
-          }
-        } else {
-          messages = [
-            ...data.messages.slice(0, -1),
-            { ...lastMsg, parts: [...parts, { type: 'tool_calls' as const, toolCalls: [mergedTc] }] },
-          ];
-        }
-      } else {
-        messages = [
-          ...data.messages,
-          {
-            id: generateId('msg'),
-            role: 'agent',
-            parts: [{ type: 'tool_calls' as const, toolCalls: [mergedTc] }],
-            timestamp: Date.now(),
-          },
-        ];
-      }
-
+      const messages = attachToolCallToMessages(
+        data.messages,
+        mergedTc,
+        () => generateId('msg'),
+        Date.now(),
+      );
       next.set(sessionId, { ...data, pendingToolCalls: toolCalls, orphanedToolCallUpdates, messages });
       return { sessions: next };
     }),
@@ -700,9 +573,9 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       if (!data) return s;
       const existing = data.pendingToolCalls.get(id);
       if (!existing) {
-        // Only buffer out-of-order updates while earlier historical rounds are still
-        // unloaded (or tail history is actively replaying); avoid triggering store
-        // churn or retaining stray unknown IDs once full history is loaded.
+        // Legacy compatibility for bridges without `acpBridge.selfContainedRounds`:
+        // buffer out-of-order updates while earlier historical rounds are still
+        // unloaded (or tail history is actively replaying).
         if (data.isLoadingHistory || data.loadedFromRound > 0) {
           const prevOrphan = data.orphanedToolCallUpdates.get(id);
           data.orphanedToolCallUpdates.set(
@@ -713,32 +586,9 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
         return s;
       }
       const toolCalls = new Map(data.pendingToolCalls);
-
-      const updated = {
-        ...existing,
-        ...update,
-        content: 'content' in update ? (update.content ?? []) : existing.content,
-        locations: 'locations' in update ? (update.locations ?? []) : existing.locations,
-        expanded: existing.expanded,
-      };
+      const updated = mergeToolCallState(existing, update);
       toolCalls.set(id, updated);
-
-      // Also update tool call on the attached message
-      const messages = data.messages.map((m) => {
-        const tcPartIdx = m.parts.findIndex((p) => p.type === 'tool_calls' && p.toolCalls.some((t) => t.toolCallId === id));
-        if (tcPartIdx >= 0) {
-          const part = m.parts[tcPartIdx];
-          if (part.type === 'tool_calls') {
-            const updatedParts = [...m.parts];
-            updatedParts[tcPartIdx] = {
-              ...part,
-              toolCalls: part.toolCalls.map((t) => (t.toolCallId === id ? updated : t)),
-            };
-            return { ...m, parts: updatedParts };
-          }
-        }
-        return m;
-      });
+      const messages = replaceToolCallInMessages(data.messages, id, updated);
 
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, pendingToolCalls: toolCalls, messages });
@@ -754,12 +604,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       const updated = { ...existing, content: [...(existing.content ?? []), block], expanded: existing.expanded };
       const pendingToolCalls = new Map(data.pendingToolCalls);
       pendingToolCalls.set(id, updated);
-      const messages = data.messages.map((m) => ({
-        ...m,
-        parts: m.parts.map((p) => p.type === 'tool_calls'
-          ? { ...p, toolCalls: p.toolCalls.map((t) => t.toolCallId === id ? updated : t) }
-          : p),
-      }));
+      const messages = replaceToolCallInMessages(data.messages, id, updated);
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, pendingToolCalls, messages });
       return { sessions: next };
@@ -839,20 +684,13 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
-      const planMessageIndex = data.messages.findIndex((message) =>
-        message.parts.some((part) => part.type === 'plan' && part.planId === planId));
       const planPart = { type: 'plan' as const, plan: entries, planId, markdown, path };
-      const messages = [...data.messages];
-      if (planMessageIndex >= 0) {
-        const message = messages[planMessageIndex];
-        messages[planMessageIndex] = {
-          ...message,
-          parts: message.parts.map((part) =>
-            part.type === 'plan' && part.planId === planId ? planPart : part),
-        };
-      } else {
-        messages.push({ id: generateId('plan'), role: 'agent', parts: [planPart], timestamp: Date.now() });
-      }
+      const messages = upsertPlanInMessages(
+        data.messages,
+        planPart,
+        () => generateId('plan'),
+        Date.now(),
+      );
       const next = new Map(s.sessions);
       next.set(sessionId, { ...data, plan: entries, messages });
       return { sessions: next };
@@ -862,11 +700,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
-      const messages = data.messages.flatMap((message) => {
-        const parts = message.parts.filter((part) => !(part.type === 'plan' && part.planId === planId));
-        if (parts.length === message.parts.length) return [message];
-        return parts.length ? [{ ...message, parts }] : [];
-      });
+      const messages = removePlanFromMessages(data.messages, planId);
       const remainingPlans = messages.flatMap((message) => message.parts
         .filter((part): part is Extract<Message['parts'][number], { type: 'plan' }> => part.type === 'plan')
         .map((part) => part.plan));

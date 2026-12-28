@@ -2,7 +2,9 @@ import type * as acp from '@agentclientprotocol/sdk/unstable';
 import { normalizeUpdate } from '../protocol/v1/normalize';
 import type { ContentBlock, Message, ToolCallState, ToolCallUpdate } from '../types';
 
-function appendBlockToPart(blocks: ContentBlock[], block: ContentBlock): ContentBlock[] {
+type PlanMessagePart = Extract<Message['parts'][number], { type: 'plan' }>;
+
+function appendBlockToBlocks(blocks: ContentBlock[], block: ContentBlock): ContentBlock[] {
   if (blocks.length > 0) {
     const last = blocks[blocks.length - 1];
     if (last.type === 'text' && block.type === 'text') {
@@ -15,7 +17,90 @@ function appendBlockToPart(blocks: ContentBlock[], block: ContentBlock): Content
   return [...blocks, block];
 }
 
-function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
+/** Whether a message already contains a committed text block in any content part. */
+export function messageHasTextBlock(msg: Message | undefined): boolean {
+  return Boolean(
+    msg?.parts.some((p) => p.type === 'content' && p.content.some((b) => b.type === 'text')),
+  );
+}
+
+/** Append a content or thought block onto a message, coalescing adjacent plain text blocks. */
+export function appendBlockToMessagePart(
+  msg: Message,
+  partType: 'content' | 'thought',
+  block: ContentBlock,
+): Message {
+  const parts = msg.parts;
+  const last = parts[parts.length - 1];
+  if (partType === 'content' && last?.type === 'content') {
+    return {
+      ...msg,
+      parts: [...parts.slice(0, -1), { ...last, content: appendBlockToBlocks(last.content, block) }],
+    };
+  }
+  if (partType === 'thought' && last?.type === 'thought') {
+    return {
+      ...msg,
+      parts: [...parts.slice(0, -1), { ...last, thought: appendBlockToBlocks(last.thought, block) }],
+    };
+  }
+  return {
+    ...msg,
+    parts: [
+      ...parts,
+      partType === 'thought'
+        ? { type: 'thought' as const, thought: [block] }
+        : { type: 'content' as const, content: [block] },
+    ],
+  };
+}
+
+/**
+ * Append a content or thought block onto the target message in `messages`
+ * (O(1) fast path when the target is the trailing message), creating the
+ * message when absent.
+ */
+export function appendPartBlockToMessages(
+  messages: readonly Message[],
+  messageId: string,
+  role: Message['role'],
+  partType: 'content' | 'thought',
+  block: ContentBlock,
+  timestamp: number,
+  protocolMessageId?: string,
+): Message[] {
+  const lastIdx = messages.length - 1;
+  if (lastIdx >= 0 && messages[lastIdx].id === messageId) {
+    return [
+      ...messages.slice(0, lastIdx),
+      appendBlockToMessagePart(messages[lastIdx], partType, block),
+    ];
+  }
+  const idx = messages.findIndex((m) => m.id === messageId);
+  if (idx >= 0) {
+    return [
+      ...messages.slice(0, idx),
+      appendBlockToMessagePart(messages[idx], partType, block),
+      ...messages.slice(idx + 1),
+    ];
+  }
+  return [
+    ...messages,
+    {
+      id: messageId,
+      role,
+      parts: [
+        partType === 'thought'
+          ? { type: 'thought' as const, thought: [block] }
+          : { type: 'content' as const, content: [block] },
+      ],
+      timestamp,
+      ...(protocolMessageId ? { protocolMessageId } : {}),
+    },
+  ];
+}
+
+export function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
   const { title, kind, status, content, locations, canCancel, ...rest } = update;
   return {
     ...rest,
@@ -40,6 +125,133 @@ export function mergeToolCallPatch(
   };
 }
 
+export function mergeToolCallState(
+  existing: ToolCallState,
+  patch: Partial<ToolCallState>,
+): ToolCallState {
+  return {
+    ...existing,
+    ...patch,
+    content: 'content' in patch ? (patch.content ?? []) : existing.content,
+    locations: 'locations' in patch ? (patch.locations ?? []) : existing.locations,
+    expanded: existing.expanded,
+  };
+}
+
+/** Attach or update a tool call on the trailing agent message (creating one when needed). */
+export function attachToolCallToMessages(
+  messages: readonly Message[],
+  tc: ToolCallState,
+  makeMessageId: () => string,
+  timestamp: number,
+): Message[] {
+  const lastMsg = messages[messages.length - 1];
+  if (lastMsg && lastMsg.role === 'agent') {
+    const parts = lastMsg.parts;
+    const last = parts[parts.length - 1];
+    if (last?.type === 'tool_calls') {
+      const idx = last.toolCalls.findIndex((t) => t.toolCallId === tc.toolCallId);
+      const nextToolCalls =
+        idx >= 0
+          ? last.toolCalls.map((t, i) =>
+              i === idx ? { ...t, ...tc, expanded: t.expanded } : t,
+            )
+          : [...last.toolCalls, tc];
+      return [
+        ...messages.slice(0, -1),
+        { ...lastMsg, parts: [...parts.slice(0, -1), { ...last, toolCalls: nextToolCalls }] },
+      ];
+    }
+    return [
+      ...messages.slice(0, -1),
+      { ...lastMsg, parts: [...parts, { type: 'tool_calls' as const, toolCalls: [tc] }] },
+    ];
+  }
+  return [
+    ...messages,
+    {
+      id: makeMessageId(),
+      role: 'agent',
+      parts: [{ type: 'tool_calls' as const, toolCalls: [tc] }],
+      timestamp,
+    },
+  ];
+}
+
+/** Replace every embedded copy of `toolCallId` in `messages` with `updated`. */
+export function replaceToolCallInMessages(
+  messages: readonly Message[],
+  toolCallId: string,
+  updated: ToolCallState,
+): Message[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    let msgChanged = false;
+    const updatedParts = m.parts.map((part) => {
+      if (part.type !== 'tool_calls' || !part.toolCalls.some((t) => t.toolCallId === toolCallId)) {
+        return part;
+      }
+      msgChanged = true;
+      return {
+        ...part,
+        toolCalls: part.toolCalls.map((t) => (t.toolCallId === toolCallId ? updated : t)),
+      };
+    });
+    if (!msgChanged) return m;
+    changed = true;
+    return { ...m, parts: updatedParts };
+  });
+  return changed ? next : (messages as Message[]);
+}
+
+/** Upsert a keyed or unkeyed plan part in `messages`, preserving sibling parts when updating in place. */
+export function upsertPlanInMessages(
+  messages: readonly Message[],
+  planPart: PlanMessagePart,
+  makeMessageId: () => string,
+  timestamp: number,
+): Message[] {
+  if (planPart.planId !== undefined) {
+    const existingIdx = messages.findIndex((m) =>
+      m.parts.some((p) => p.type === 'plan' && p.planId === planPart.planId),
+    );
+    if (existingIdx >= 0) {
+      const target = messages[existingIdx];
+      const next = [...messages];
+      next[existingIdx] = {
+        ...target,
+        parts: target.parts.map((p) =>
+          p.type === 'plan' && p.planId === planPart.planId ? planPart : p,
+        ),
+      };
+      return next;
+    }
+  }
+  return [
+    ...messages,
+    {
+      id: makeMessageId(),
+      role: 'agent',
+      parts: [planPart],
+      timestamp,
+    },
+  ];
+}
+
+/** Remove all plan parts matching `planId`, dropping messages that become empty. */
+export function removePlanFromMessages(
+  messages: readonly Message[],
+  planId: string,
+): Message[] {
+  return messages.flatMap((message) => {
+    const parts = message.parts.filter(
+      (part) => !(part.type === 'plan' && part.planId === planId),
+    );
+    if (parts.length === message.parts.length) return [message];
+    return parts.length ? [{ ...message, parts }] : [];
+  });
+}
+
 /**
  * Apply pending out-of-order `tool_call_update` patches onto any matching
  * `tool_calls` parts inside `messages`, consuming applied entries from `patches`.
@@ -61,13 +273,7 @@ export function applyToolCallPatchesToMessages(
         if (!patch) return tc;
         partChanged = true;
         applied.add(tc.toolCallId);
-        return {
-          ...tc,
-          ...patch,
-          content: 'content' in patch ? (patch.content ?? []) : tc.content,
-          locations: 'locations' in patch ? (patch.locations ?? []) : tc.locations,
-          expanded: tc.expanded,
-        };
+        return mergeToolCallState(tc, patch);
       });
       if (!partChanged) return part;
       msgChanged = true;
@@ -132,23 +338,23 @@ export function reconcileRoundToolCallPatches(
 export interface MaterializeUpdatesOptions {
   /**
    * Optional collector for `tool_call_update` patches whose creating `tool_call`
-   * occurred in an earlier round outside `rawUpdates` (e.g., background commands
-   * that finish in a later round after a user steer/message).
+   * occurred in an earlier round outside `rawUpdates` (compatibility path for
+   * bridges that do not advertise `acpBridge.selfContainedRounds`).
    */
   orphanToolCallUpdates?: Map<string, Partial<ToolCallState>>;
 }
 
 /**
  * Materialize an ordered list of raw ACP v1 `session/update` payloads (for one
- * or more completed historical rounds) into frontend `Message[]`, reusing the
- * exact `normalizeUpdate` protocol normalizer without touching live stores.
+ * or more completed historical rounds) into frontend `Message[]`, sharing the
+ * exact same transcript reduction primitives used by live `sessionStore` updates.
  */
 export function materializeUpdatesToMessages(
   rawUpdates: readonly unknown[],
   idPrefix: string,
   options?: MaterializeUpdatesOptions,
 ): Message[] {
-  const messages: Message[] = [];
+  let messages: Message[] = [];
   const toolCalls = new Map<string, ToolCallState>();
   const lastMsgId: Partial<Record<'user' | 'agent' | 'thought', string>> = {};
   let msgSeq = 0;
@@ -159,13 +365,6 @@ export function materializeUpdatesToMessages(
     for (const role of ['user', 'agent', 'thought'] as const) {
       if (role !== keep) delete lastMsgId[role];
     }
-  };
-
-  const findMessageIndex = (id: string): number => {
-    if (messages.length > 0 && messages[messages.length - 1].id === id) {
-      return messages.length - 1;
-    }
-    return messages.findIndex((m) => m.id === id);
   };
 
   for (const raw of rawUpdates) {
@@ -179,18 +378,12 @@ export function materializeUpdatesToMessages(
       case 'message_chunk': {
         const { entity, messageId, content } = update;
         const role: Message['role'] = entity === 'user' ? 'user' : 'agent';
-        const isThought = entity === 'thought';
+        const partType = entity === 'thought' ? 'thought' : 'content';
         clearOtherRoles(entity);
 
         if (entity === 'user' && !messageId && lastMsgId.user) {
-          const existingIdx = findMessageIndex(lastMsgId.user);
-          const existingMsg = existingIdx >= 0 ? messages[existingIdx] : undefined;
-          const hasText = Boolean(
-            existingMsg?.parts.some(
-              (p) => p.type === 'content' && p.content.some((b) => b.type === 'text'),
-            ),
-          );
-          if (hasText) {
+          const existingMsg = messages.find((m) => m.id === lastMsgId.user);
+          if (messageHasTextBlock(existingMsg)) {
             delete lastMsgId.user;
           }
         }
@@ -206,39 +399,15 @@ export function materializeUpdatesToMessages(
           lastMsgId[entity] = targetId;
         }
 
-        const idx = findMessageIndex(targetId);
-        if (idx < 0) {
-          messages.push({
-            id: targetId,
-            role,
-            parts: isThought
-              ? [{ type: 'thought', thought: [content] }]
-              : [{ type: 'content', content: [content] }],
-            timestamp: 0,
-            ...(messageId ? { protocolMessageId: messageId } : {}),
-          });
-        } else {
-          const msg = messages[idx];
-          const lastPart = msg.parts[msg.parts.length - 1];
-          if (isThought && lastPart?.type === 'thought') {
-            msg.parts = [
-              ...msg.parts.slice(0, -1),
-              { ...lastPart, thought: appendBlockToPart(lastPart.thought, content) },
-            ];
-          } else if (!isThought && lastPart?.type === 'content') {
-            msg.parts = [
-              ...msg.parts.slice(0, -1),
-              { ...lastPart, content: appendBlockToPart(lastPart.content, content) },
-            ];
-          } else {
-            msg.parts = [
-              ...msg.parts,
-              isThought
-                ? { type: 'thought', thought: [content] }
-                : { type: 'content', content: [content] },
-            ];
-          }
-        }
+        messages = appendPartBlockToMessages(
+          messages,
+          targetId,
+          role,
+          partType,
+          content,
+          0,
+          messageId,
+        );
         break;
       }
 
@@ -251,24 +420,9 @@ export function materializeUpdatesToMessages(
         const existing = toolCalls.get(toolCallId);
 
         if (existing) {
-          const updated: ToolCallState = {
-            ...existing,
-            ...patch,
-            content: 'content' in patch ? (patch.content ?? []) : existing.content,
-            locations: 'locations' in patch ? (patch.locations ?? []) : existing.locations,
-          };
+          const updated = mergeToolCallState(existing, patch);
           toolCalls.set(toolCallId, updated);
-          for (const m of messages) {
-            for (let i = 0; i < m.parts.length; i++) {
-              const part = m.parts[i];
-              if (part.type === 'tool_calls' && part.toolCalls.some((t) => t.toolCallId === toolCallId)) {
-                m.parts[i] = {
-                  ...part,
-                  toolCalls: part.toolCalls.map((t) => (t.toolCallId === toolCallId ? updated : t)),
-                };
-              }
-            }
-          }
+          messages = replaceToolCallInMessages(messages, toolCallId, updated);
         } else if (update.create) {
           const tc: ToolCallState = {
             title: 'Tool call',
@@ -279,22 +433,7 @@ export function materializeUpdatesToMessages(
             toolCallId,
           };
           toolCalls.set(toolCallId, tc);
-          const lastMsg = messages[messages.length - 1];
-          if (lastMsg && lastMsg.role === 'agent') {
-            const lastPart = lastMsg.parts[lastMsg.parts.length - 1];
-            if (lastPart?.type === 'tool_calls') {
-              lastPart.toolCalls = [...lastPart.toolCalls, tc];
-            } else {
-              lastMsg.parts = [...lastMsg.parts, { type: 'tool_calls', toolCalls: [tc] }];
-            }
-          } else {
-            messages.push({
-              id: nextId('tc'),
-              role: 'agent',
-              parts: [{ type: 'tool_calls', toolCalls: [tc] }],
-              timestamp: 0,
-            });
-          }
+          messages = attachToolCallToMessages(messages, tc, () => nextId('tc'), 0);
         } else if (options?.orphanToolCallUpdates) {
           const prev = options.orphanToolCallUpdates.get(toolCallId);
           options.orphanToolCallUpdates.set(
@@ -305,48 +444,45 @@ export function materializeUpdatesToMessages(
         break;
       }
 
+      case 'tool_content': {
+        let existing = toolCalls.get(update.toolCallId);
+        if (!existing) {
+          existing = {
+            toolCallId: update.toolCallId,
+            title: 'Tool call',
+            kind: 'other',
+            status: 'in_progress',
+            content: [],
+          };
+          toolCalls.set(update.toolCallId, existing);
+          messages = attachToolCallToMessages(messages, existing, () => nextId('tc'), 0);
+        }
+        const updated: ToolCallState = {
+          ...existing,
+          content: [...(existing.content ?? []), update.content],
+        };
+        toolCalls.set(update.toolCallId, updated);
+        messages = replaceToolCallInMessages(messages, update.toolCallId, updated);
+        break;
+      }
+
       case 'plan': {
         delete lastMsgId.user;
         delete lastMsgId.agent;
         delete lastMsgId.thought;
-        const planPart = {
-          type: 'plan' as const,
+        const planPart: PlanMessagePart = {
+          type: 'plan',
           ...(update.planId ? { planId: update.planId } : {}),
           plan: update.entries,
           ...(update.markdown !== undefined ? { markdown: update.markdown } : {}),
           ...(update.path !== undefined ? { path: update.path } : {}),
         };
-        if (update.planId) {
-          const existingIdx = messages.findIndex((m) =>
-            m.parts.some((p) => p.type === 'plan' && p.planId === update.planId),
-          );
-          if (existingIdx >= 0) {
-            messages[existingIdx] = { ...messages[existingIdx], parts: [planPart] };
-            break;
-          }
-        }
-        messages.push({
-          id: nextId('plan'),
-          role: 'agent',
-          parts: [planPart],
-          timestamp: 0,
-        });
+        messages = upsertPlanInMessages(messages, planPart, () => nextId('plan'), 0);
         break;
       }
 
       case 'plan_removed': {
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const nextParts = messages[i].parts.filter(
-            (p) => !(p.type === 'plan' && p.planId === update.planId),
-          );
-          if (nextParts.length !== messages[i].parts.length) {
-            if (nextParts.length === 0) {
-              messages.splice(i, 1);
-            } else {
-              messages[i] = { ...messages[i], parts: nextParts };
-            }
-          }
-        }
+        messages = removePlanFromMessages(messages, update.planId);
         break;
       }
 
@@ -354,19 +490,22 @@ export function materializeUpdatesToMessages(
         delete lastMsgId.user;
         delete lastMsgId.agent;
         delete lastMsgId.thought;
-        messages.push({
-          id: nextId('notice'),
-          role: 'system',
-          parts: [
-            {
-              type: 'notice',
-              title: update.title,
-              description: update.description ?? undefined,
-              severity: update.severity,
-            },
-          ],
-          timestamp: 0,
-        });
+        messages = [
+          ...messages,
+          {
+            id: nextId('notice'),
+            role: 'system',
+            parts: [
+              {
+                type: 'notice',
+                title: update.title,
+                description: update.description ?? undefined,
+                severity: update.severity,
+              },
+            ],
+            timestamp: 0,
+          },
+        ];
         break;
       }
 

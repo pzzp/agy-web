@@ -157,6 +157,72 @@ test('partitionCachedUpdatesIntoRounds handles leading agent message without pri
   assert.equal(turnIndex[1].userPreview, 'Hello');
 });
 
+test('partitionCachedUpdatesIntoRounds folds cross-round tool_call_update onto the originating round', () => {
+  const sid = 's-cross-round';
+  const { rounds, turnIndex } = partitionCachedUpdatesIntoRounds([
+    // Round 0: starts a background command
+    makeLineEntry(sid, {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Start long build' },
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call_bg_0',
+      kind: 'execute',
+      title: 'ninja build',
+      status: 'in_progress',
+    }),
+    // Round 1: user follows up while build finishes
+    makeLineEntry(sid, {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Any progress?' },
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call_bg_0',
+      title: 'ninja build',
+      status: 'completed',
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Build succeeded.' },
+    }),
+    // Round 2: another turn after round 1
+    makeLineEntry(sid, {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Next step' },
+    }),
+  ]);
+
+  assert.equal(rounds.length, 3);
+  const r0Updates = rounds[0].entries.map((e) => JSON.parse(e.line).params.update);
+  const r1Updates = rounds[1].entries.map((e) => JSON.parse(e.line).params.update);
+
+  // Round 0 must contain both the creating tool_call and its closing tool_call_update
+  assert.equal(
+    r0Updates.some((u) => u.sessionUpdate === 'tool_call' && u.toolCallId === 'call_bg_0'),
+    true,
+  );
+  assert.equal(
+    r0Updates.some(
+      (u) =>
+        u.sessionUpdate === 'tool_call_update' &&
+        u.toolCallId === 'call_bg_0' &&
+        u.status === 'completed',
+    ),
+    true,
+  );
+  // Round 1 must NOT carry a dangling orphan update for Round 0's tool call
+  assert.equal(
+    r1Updates.some((u) => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'call_bg_0'),
+    false,
+  );
+  // Round boundaries and previews stay intact
+  assert.equal(turnIndex[1].userPreview, 'Any progress?');
+  assert.equal(turnIndex[1].agentPreview, 'Build succeeded.');
+  assert.equal(turnIndex[2].userPreview, 'Next step');
+});
+
 test('coalesceDeltaLinesForSync merges consecutive text/thought chunks and keeps highest sync seq', () => {
   const mk = (update, seq) =>
     JSON.stringify({

@@ -46,6 +46,7 @@ export {
 export {
   INITIAL_TAIL_ROUNDS,
   clientSupportsWindowedHistory,
+  clientSupportsSelfContainedRounds,
   createSession,
   loadSession,
   loadTailSession,

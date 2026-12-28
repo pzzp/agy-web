@@ -326,4 +326,49 @@ describe('materializeUpdatesToMessages', () => {
     expect(data.pendingToolCalls.get('call_501')?.status).toBe('completed');
     expect(data.orphanedToolCallUpdates.size).toBe(0);
   });
+
+  it('materializes plan_update and plan_removed using the same shared reducer semantics as sessionStore', () => {
+    const messages = materializeUpdatesToMessages(
+      [
+        {
+          sessionUpdate: 'plan_update',
+          plan: {
+            type: 'items',
+            planId: 'plan-1',
+            entries: [{ content: 'Step 1', priority: 'medium', status: 'in_progress' }],
+          },
+        },
+        {
+          sessionUpdate: 'plan_update',
+          plan: {
+            type: 'items',
+            planId: 'plan-1',
+            entries: [{ content: 'Step 1', priority: 'medium', status: 'completed' }],
+          },
+        },
+        {
+          sessionUpdate: 'plan_update',
+          plan: {
+            type: 'items',
+            planId: 'plan-2',
+            entries: [{ content: 'Step 2', priority: 'low', status: 'pending' }],
+          },
+        },
+        {
+          sessionUpdate: 'plan_removed',
+          planId: 'plan-1',
+        },
+      ],
+      'hist-plan',
+    );
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0].parts).toEqual([
+      {
+        type: 'plan',
+        planId: 'plan-2',
+        plan: [{ content: 'Step 2', priority: 'low', status: 'pending' }],
+      },
+    ]);
+  });
 });

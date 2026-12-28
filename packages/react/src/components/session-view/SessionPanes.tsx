@@ -58,6 +58,7 @@ import { useAcpStore } from '../../hooks/useAcpStore';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
 import {
+  extractCurrentTurnToolCalls,
   getCachedSessionRuntime,
   mergeSessionTasks,
   prefetchSessionRuntime,
@@ -71,7 +72,7 @@ import { showToast } from '../../hooks/useToast';
 import {
   useSessionIsLoadingHistory,
   useSessionIsStreaming,
-  useSessionPendingToolCalls,
+  useSessionMessages,
   useSessionPlan,
   useSessionTerminals,
 } from '../../hooks/useSession';
@@ -569,7 +570,8 @@ const Pane = memo(function Pane({
   const isLoadingHistory = useSessionIsLoadingHistory(sessionId);
   const isViewedLoadingHistory = useSessionIsLoadingHistory(viewedSessionId);
   const rawPlan = useSessionPlan(viewedSessionId);
-  const pendingToolCalls = useSessionPendingToolCalls(viewedSessionId);
+  const viewedMessages = useSessionMessages(viewedSessionId);
+  const viewedHostActivity = sessionActivityStore((s) => s.bySession[viewedSessionId]);
   const terminals = useSessionTerminals(viewedSessionId);
   const nativeSubagentMaps = useStore(
     sessionStore,
@@ -830,14 +832,23 @@ const Pane = memo(function Pane({
     [plan],
   );
 
+  const hasHostInspector = Boolean(platform?.sessionInspector);
+  const isViewedTurnActive =
+    isViewedStreaming || Boolean(viewedHostActivity?.activePrompt) || activeLeafSubagentRunning;
+  const includeLocalRunning = !isViewedLoadingHistory && (!hasHostInspector || isViewedTurnActive);
+  const currentTurnToolCalls = useMemo(
+    () => (includeLocalRunning ? extractCurrentTurnToolCalls(viewedMessages) : []),
+    [includeLocalRunning, viewedMessages],
+  );
+
   const taskItems = useMemo<MergedTaskItem[]>(() => {
     return mergeSessionTasks(
-      isViewedLoadingHistory ? [] : pendingToolCalls,
-      isViewedLoadingHistory ? [] : terminals,
+      currentTurnToolCalls,
+      includeLocalRunning ? terminals : [],
       effectiveHostTasks,
       isZh ? '执行命令' : 'Running command',
     );
-  }, [isViewedLoadingHistory, pendingToolCalls, terminals, effectiveHostTasks, isZh]);
+  }, [currentTurnToolCalls, includeLocalRunning, terminals, effectiveHostTasks, isZh]);
 
   const runningTaskCount = useMemo(
     () => taskItems.filter((item) => item.status === 'running').length,

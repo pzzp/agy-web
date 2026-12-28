@@ -88,6 +88,16 @@ export function clientSupportsWindowedHistory(client: AcpClient): boolean {
   return bridgeMeta?.windowedHistory === true && typeof client.extMethod === 'function';
 }
 
+export function clientSupportsSelfContainedRounds(client: AcpClient): boolean {
+  const bridgeMeta = (
+    client.initialization?._meta as
+      | { acpBridge?: { selfContainedRounds?: unknown } }
+      | null
+      | undefined
+  )?.acpBridge;
+  return bridgeMeta?.selfContainedRounds === true;
+}
+
 export function registerSessionBatcherFlusher(
   sessionId: SessionId,
   flusher: () => void,

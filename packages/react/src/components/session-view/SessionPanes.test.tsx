@@ -913,6 +913,79 @@ describe('SessionPanes drop targeting', () => {
     expect(screen.getByText('kbench/fused_inplace_qknorm | ok')).toBeDefined();
   });
 
+  it('treats host runtime as single source of truth when idle or for earlier turns, and includes current-turn foreground commands while streaming', async () => {
+    seedStore(['s1']);
+    sessionStore.getState().ensureSession('s1');
+    // Earlier turn has a stuck `in_progress` command (e.g. legacy un-folded history or crashed agent),
+    // followed by a newer turn with a foreground `in_progress` command.
+    sessionStore.getState().addMessage('s1', {
+      id: 'u1',
+      role: 'user',
+      timestamp: 1,
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Earlier turn' }] }],
+    });
+    sessionStore.getState().upsertToolCall('s1', {
+      toolCallId: 'call-historical-ghost',
+      name: 'run_command',
+      kind: 'execute',
+      title: 'Stale historical command',
+      status: 'in_progress',
+      content: [],
+    });
+    sessionStore.getState().addMessage('s1', {
+      id: 'u2',
+      role: 'user',
+      timestamp: 2,
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Latest turn' }] }],
+    });
+    sessionStore.getState().upsertToolCall('s1', {
+      toolCallId: 'call-current-fg',
+      name: 'run_command',
+      kind: 'execute',
+      title: 'Live foreground command',
+      status: 'in_progress',
+      content: [],
+    });
+
+    const getRuntime = vi.fn(async () => ({
+      subagents: [],
+      tasks: [{ taskId: 'task-done-1', summary: 'Earlier finished job', status: 'completed' as const }],
+    }));
+    const platform: Platform = {
+      platform: 'web',
+      os: 'linux',
+      storage: () => ({
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+      }),
+      sessionInspector: { getRuntime },
+    };
+
+    render(
+      <PlatformContext.Provider value={platform}>
+        <AcpContext.Provider value={mockAcpContext}>
+          <SessionPanes sessionId="s1" />
+        </AcpContext.Provider>
+      </PlatformContext.Provider>,
+    );
+
+    // Idle session with host inspector: 0 running tasks (only the 1 finished host task),
+    // neither the historical ghost nor the stale current-turn command leaks into Tasks.
+    await screen.findByRole('button', { name: /Tasks 1|任务 1/i });
+    expect(screen.queryByRole('button', { name: /Tasks \d+\/\d+|任务 \d+\/\d+/i })).toBeNull();
+
+    // While actively streaming: ONLY the current-turn foreground command supplements host tasks
+    // (1/2, NOT 2/3 — the earlier turn's historical ghost is still excluded).
+    act(() => {
+      sessionStore.getState().setIsStreaming('s1', true);
+    });
+    const activeBtn = await screen.findByRole('button', { name: /Tasks 1\/2|任务 1\/2/i });
+    fireEvent.click(activeBtn);
+    expect(await screen.findByText('Live foreground command')).toBeDefined();
+    expect(screen.queryByText('Stale historical command')).toBeNull();
+  });
+
   it('subscribes to live task log tails only while the Tasks popover is open and unsubscribes on close', async () => {
     seedStore(['s1']);
     sessionStore.getState().ensureSession('s1');

@@ -3,8 +3,9 @@ import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpCli
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
-import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, SessionEvent, SessionId, ToolCallState, ToolCallUpdate } from './types';
+import type { AcpHost, AgentConfig, ContentBlock, ForegroundActivity, PermissionRequest, PermissionResponse, SessionEvent, SessionId, ToolCallUpdate } from './types';
 import { mergeMetadata } from './protocol/metadata';
+import { messageHasTextBlock, toolCallPatch } from './utils/replayUpdates';
 import {
   getClientTabId,
   probeAgentConfigOptions,
@@ -54,19 +55,6 @@ function extractStepsPlan(toolCall: ToolCallUpdate): Array<{ content: string; pr
     entries.push({ content: step.title, priority: 'medium', status });
   }
   return entries.length > 0 ? entries : null;
-}
-
-function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
-  const { title, kind, status, content, locations, canCancel, ...rest } = update;
-  return {
-    ...rest,
-    ...(title !== undefined && { title: title ?? '' }),
-    ...(kind !== undefined && { kind: kind ?? 'other' }),
-    ...(status !== undefined && { status: status ?? 'pending' }),
-    ...(content !== undefined && { content: content ?? [] }),
-    ...(locations !== undefined && { locations: locations ?? [] }),
-    ...(canCancel !== undefined && { canCancel: canCancel ?? false }),
-  };
 }
 
 export interface HostActivityEntry {
@@ -656,12 +644,7 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
                 .getState()
                 .sessions.get(sessionId)
                 ?.messages.find((m) => m.id === existingUserId);
-              const hasCommittedText = Boolean(
-                existingMsg?.parts.some(
-                  (p) => p.type === 'content' && p.content.some((b) => b.type === 'text'),
-                ),
-              );
-              if (hasBatchedText || hasCommittedText) {
+              if (hasBatchedText || messageHasTextBlock(existingMsg)) {
                 flushSessionBatcher(sessionId);
                 clearMsgIdCache(sessionId, 'user');
               }

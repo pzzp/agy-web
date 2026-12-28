@@ -33,7 +33,6 @@ import {
   useSessionLoadedFromRound,
   useSessionPlan,
   useSessionAvailableCommands,
-  useSessionPendingToolCalls,
   useSessionPendingPermissions,
   useSessionQueuedMessages,
   useSessionPendingSteers,
@@ -57,6 +56,7 @@ import { exportSessionToMarkdown } from '../../utils/exportSession';
 import { gitDiffViewerStore } from '../../hooks/useGitDiffViewer';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import {
+  extractCurrentTurnToolCalls,
   mergeSessionTasks,
   resolveSessionLocalTask,
   sessionActivityStore,
@@ -488,7 +488,6 @@ export function ChatView({
   const prevScrollTopRef = useRef(0);
   const plan = useSessionPlan(sessionId);
   const availableCommands = useSessionAvailableCommands(sessionId);
-  const pendingToolCalls = useSessionPendingToolCalls(sessionId);
   const terminals = useSessionTerminals(sessionId);
   const pendingPermissions = useSessionPendingPermissions(sessionId);
   const queuedMessages = useSessionQueuedMessages(sessionId);
@@ -699,16 +698,33 @@ export function ChatView({
     };
   }, [showRuntimeBars, sessionId, sessionInspector, isLoadingHistory, isStreaming, runtimeRevision]);
 
-  // Live in-flight commands from ACP tool_calls / terminals + host background tasks
+  const currentTurnToolCalls = useMemo(() => extractCurrentTurnToolCalls(messages), [messages]);
+  const isTurnActive = isStreaming || Boolean(hostActivity?.activePrompt);
+
+  // Authoritative host background tasks, supplemented only by live current-turn
+  // foreground commands while the turn is actively running (or always when no
+  // host runtime inspector is available).
   const activeCommands = useMemo(() => {
     if (!showRuntimeBars || isLoadingHistory) return [];
-    return mergeSessionTasks(pendingToolCalls, terminals, hostTasks, 'Running command').map(
-      (item) => ({
-        ...item,
-        label: item.shortId ? `${item.shortId}: ${item.label}` : item.label,
-      }),
-    );
-  }, [showRuntimeBars, isLoadingHistory, pendingToolCalls, terminals, hostTasks]);
+    const includeLocal = !sessionInspector || isTurnActive;
+    return mergeSessionTasks(
+      includeLocal ? currentTurnToolCalls : [],
+      includeLocal ? terminals : [],
+      hostTasks,
+      'Running command',
+    ).map((item) => ({
+      ...item,
+      label: item.shortId ? `${item.shortId}: ${item.label}` : item.label,
+    }));
+  }, [
+    showRuntimeBars,
+    isLoadingHistory,
+    sessionInspector,
+    isTurnActive,
+    currentTurnToolCalls,
+    terminals,
+    hostTasks,
+  ]);
 
   const handleKillInlineTask = useCallback(
     async (cmd: { id: string; commandLine?: string }) => {
@@ -2799,7 +2815,7 @@ export function ChatView({
     }
     const lastMsg = messages[messages.length - 1];
     const lastPart = lastMsg?.parts[lastMsg.parts.length - 1];
-    const hasActiveForegroundTool = pendingToolCalls.some(
+    const hasActiveForegroundTool = currentTurnToolCalls.some(
       (tc) =>
         (tc.status === 'pending' || tc.status === 'in_progress') &&
         !/^(?:run_command|invoke_subagent|schedule)$/i.test(tc.name ?? ''),
@@ -2833,7 +2849,7 @@ export function ChatView({
     hasRunningBackgroundWork,
     pendingSteers.length,
     messages,
-    pendingToolCalls,
+    currentTurnToolCalls,
     runningSubagentCount,
     runningBackgroundTaskCount,
     isZh,
