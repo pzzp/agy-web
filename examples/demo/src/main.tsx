@@ -40,6 +40,7 @@ import type { AgentConfig } from '@acp-components/core';
 import {
   AcpApp,
   LoginDialog,
+  ShareViewer,
   SIDEBAR_VIEW_NEW_SESSION,
   SIDEBAR_VIEW_SESSIONS,
   WorkbenchShell,
@@ -428,12 +429,16 @@ const builtinAgents: AgentConfig[] = [{
   transport: { type: 'websocket', url: LOCAL_AGENT_URL },
 }];
 
-const initialPlatform = createWebPlatform({ enableFs: true });
+const PUBLIC_SHARE_MATCH = window.location.pathname.match(/\/share\/([A-Za-z0-9_-]{16,64})\/?$/);
+const PUBLIC_SHARE_ID = PUBLIC_SHARE_MATCH ? PUBLIC_SHARE_MATCH[1] : null;
+
+const initialPlatform = PUBLIC_SHARE_ID ? null : createWebPlatform({ enableFs: true });
 
 // Synchronously hydrate cached workspaces, sidebar sessions, and the last
 // active session before React's first paint so reloads never flash an empty
 // workspace list or temporary New Session view while network RPCs complete.
 const preRestoredSession: { id: string; cwd: string } | null = (() => {
+  if (!initialPlatform) return null;
   try {
     const rawWs = initialPlatform.storage('workspaces').getItemSync?.('workspaces');
     if (rawWs) {
@@ -600,7 +605,7 @@ function AppInner() {
   // before the WebSocket finishes connecting.
   useEffect(() => {
     const initialId = pendingRestoreIdRef.current ?? preRestoredRef.current?.id ?? null;
-    if (initialId) {
+    if (initialId && initialPlatform) {
       void hydrateSessionFromCache(initialId);
       void prefetchSessionRuntime(initialPlatform.sessionInspector, initialId);
     }
@@ -1153,4 +1158,6 @@ function App({ platform }: { platform: Platform }) {
   );
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(<App platform={initialPlatform} />);
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  PUBLIC_SHARE_ID ? <ShareViewer shareId={PUBLIC_SHARE_ID} /> : <App platform={initialPlatform!} />,
+);

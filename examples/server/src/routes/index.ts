@@ -7,6 +7,7 @@ import {
   type RouteHandler,
 } from './httpUtils.js';
 import { handleSessionsRoutes } from './sessionsRoutes.js';
+import { handleSharesRoutes } from './sharesRoutes.js';
 
 export {
   ACTIVE_CONTENT_EXTS,
@@ -41,6 +42,7 @@ const DOMAIN_HANDLERS: readonly RouteHandler[] = [
   handleBrowserBridgeRoutes,
   handleFilesAndGitRoutes,
   handleSessionsRoutes,
+  handleSharesRoutes,
 ];
 
 export function createApiHandler(

@@ -607,6 +607,54 @@ export interface PlatformWebTerminal {
   listShells?(): Promise<HostTerminalShellsResult>;
 }
 
+export interface HostSharedImageAttachment {
+  name?: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
+export interface HostSharedToolSummary {
+  title: string;
+  status: string;
+}
+
+export interface HostSharedMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  images?: HostSharedImageAttachment[];
+  attachments?: string[];
+  thought?: string;
+  toolSummaries?: HostSharedToolSummary[];
+}
+
+export interface HostSessionShareSummary {
+  shareId: string;
+  sessionId: string;
+  title: string;
+  createdAt: string;
+  messageCount: number;
+}
+
+export interface HostSessionShareSnapshot {
+  version: 1;
+  shareId: string;
+  title: string;
+  createdAt: string;
+  messageCount: number;
+  messages: HostSharedMessage[];
+}
+
+export interface PlatformShares {
+  create(input: {
+    sessionId: string;
+    title: string;
+    messages: HostSharedMessage[];
+  }): Promise<HostSessionShareSummary>;
+  list(sessionId?: string): Promise<HostSessionShareSummary[]>;
+  remove(shareId: string): Promise<boolean>;
+}
+
 export interface Platform {
   /** Host runtime kind. */
   platform: PlatformKind;
@@ -631,6 +679,8 @@ export interface Platform {
   sessionPrefs?: PlatformSessionPrefs;
   /** Optional interactive PTY web terminal endpoint builder. */
   webTerminal?: PlatformWebTerminal;
+  /** Optional host-backed read-only session snapshot sharing (1-to-many per session). */
+  shares?: PlatformShares;
   /** Named async KV storage. web: localStorage; tauri: shell command / file. */
   storage(name?: string): PlatformStorage;
   /** External-editor delegate. When set, file opening is delegated to the host. */

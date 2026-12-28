@@ -15,6 +15,7 @@ import {
 import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
 import { BrowserBridge } from '../../../examples/server/src/browserBridge.js';
 import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
+import { hasSessionShare } from '../../../examples/server/src/sessionShares.js';
 import {
   COMPRESSIBLE_STATIC_EXTS,
   createApiHandler,
@@ -368,6 +369,10 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
 
   function isRequestAuthenticated(req: Request, remoteAddr: string, pathname: string): boolean {
     if (!requiredAuthToken) return true;
+    // Public read-only share routes (/share/<id>, /share/<id>/snapshot.json, /share/assets/*)
+    if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/share/')) {
+      return true;
+    }
     if (isLoopbackDirect(req, remoteAddr)) return true;
     if (pathname === '/__login') return true;
     const cookies = parseCookies(req.headers.get('cookie'));
@@ -471,6 +476,32 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
       if (apiResponse) return apiResponse;
 
       if (req.method === 'GET' || req.method === 'HEAD') {
+        // Public share routes: canonicalize trailing slash, serve shared assets under /share/assets/*,
+        // and serve the SPA shell for existing /share/<shareId> links.
+        if (url.pathname.startsWith('/share/assets/')) {
+          const assetResp = await serveStatic(req, url.pathname.slice('/share'.length));
+          if (assetResp) return assetResp;
+          return jsonRes({ error: 'Not found' }, 404);
+        }
+        const shareTrailingMatch = url.pathname.match(/^\/share\/([^/]+)\/$/);
+        if (shareTrailingMatch) {
+          return new Response(null, {
+            status: 301,
+            headers: { Location: `../${shareTrailingMatch[1]}` },
+          });
+        }
+        const sharePageMatch = url.pathname.match(/^\/share\/([^/]+)$/);
+        if (sharePageMatch) {
+          if (!hasSessionShare(sharePageMatch[1])) {
+            return new Response(
+              '<!doctype html><meta charset="utf-8"><title>Share Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Share not found</h2><p>This shared conversation does not exist or has been revoked.</p></body>',
+              { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } },
+            );
+          }
+          const shellResp = await serveStatic(req, '/index.html');
+          if (shellResp) return shellResp;
+        }
+
         const staticResp = await serveStatic(req, url.pathname);
         if (staticResp) return staticResp;
       }

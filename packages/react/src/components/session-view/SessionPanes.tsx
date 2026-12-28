@@ -25,6 +25,7 @@ import {
   ReloadOutlined,
   RobotOutlined,
   SearchOutlined,
+  ShareAltOutlined,
   SplitCellsOutlined,
   StopOutlined,
   SyncOutlined,
@@ -69,6 +70,7 @@ import {
 import { useSessions } from '../../hooks/useSessions';
 import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
+import { ShareSessionModal } from '../share/ShareSessionModal';
 import { exportSessionToMarkdown } from '../../utils/exportSession';
 import styles from './session-panes.module.scss';
 import { SESSION_DRAG_MIME } from '../../constants';
@@ -408,6 +410,7 @@ const Pane = memo(function Pane({
   const [isForking, setIsForking] = useState(false);
   const [subagentPath, setSubagentPath] = useState<string[]>([]);
   const [openPopover, setOpenPopover] = useState<HeaderPopoverState | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
   const [expandedTaskTailId, setExpandedTaskTailId] = useState<string | null>(null);
   const [confirmKillTaskId, setConfirmKillTaskId] = useState<string | null>(null);
   const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
@@ -1342,6 +1345,20 @@ const Pane = memo(function Pane({
             >
               <DownloadOutlined />
             </button>
+            {platform?.shares && (
+              <button
+                type="button"
+                className={styles.acpSplitPaneBtn}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShareModalOpen(true);
+                }}
+                aria-label={isZh ? '分享会话' : 'Share conversation'}
+                title={isZh ? '分享当前会话（生成只读链接）' : 'Share conversation (read-only link)'}
+              >
+                <ShareAltOutlined />
+              </button>
+            )}
             {supportsFork && (
               <button
                 type="button"
@@ -1723,6 +1740,14 @@ const Pane = memo(function Pane({
           readOnlySubagent={effectiveSubagentPath.length > 0}
         />
       </div>
+      {platform?.shares && (
+        <ShareSessionModal
+          open={shareModalOpen}
+          sessionId={viewedSessionId}
+          sessionTitle={sessionTitle}
+          onClose={() => setShareModalOpen(false)}
+        />
+      )}
       {dropZoneClass && (
         <div
           className={`${styles.acpSplitPaneDropZone} ${dropZoneClass}`}

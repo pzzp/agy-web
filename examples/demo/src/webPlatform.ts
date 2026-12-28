@@ -693,6 +693,40 @@ const serverSessionPrefs: NonNullable<Platform['sessionPrefs']> = {
   },
 };
 
+const serverShares: NonNullable<Platform['shares']> = {
+  async create(input) {
+    const res = await fetch('./api/shares', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body.share;
+  },
+  async list(sessionId?: string) {
+    const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+    const res = await fetch(`./api/shares${qs}`, { cache: 'no-store' });
+    if (!res.ok) return [];
+    const body = (await res.json().catch(() => ({}))) as { shares?: unknown[] };
+    return Array.isArray(body.shares) ? (body.shares as never[]) : [];
+  },
+  async remove(shareId: string) {
+    const res = await fetch(`./api/shares/${encodeURIComponent(shareId)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    const body = (await res.json().catch(() => ({}))) as { deleted?: boolean };
+    return Boolean(body.deleted);
+  },
+};
+
 const serverWebTerminal: NonNullable<Platform['webTerminal']> = {
   getWsUrl(cwd: string, options?: { termId?: string; reset?: boolean; shell?: string }) {
     const target = new URL('./ws/terminal', window.location.href);
@@ -1019,6 +1053,7 @@ export function createWebPlatform({ enableFs = false }: WebPlatformOptions = {})
           git: serverGit,
           sessionPrefs: serverSessionPrefs,
           webTerminal: serverWebTerminal,
+          shares: serverShares,
         }
       : {}),
 

@@ -58,6 +58,10 @@ export { GlobalCommandPalette } from './components/global-palette/GlobalCommandP
 export type { GlobalCommandPaletteProps } from './components/global-palette/GlobalCommandPalette';
 export { DirectoryPickerModal } from './components/directory-picker/DirectoryPickerModal';
 export type { DirectoryPickerModalProps } from './components/directory-picker/DirectoryPickerModal';
+export { ShareSessionModal } from './components/share/ShareSessionModal';
+export type { ShareSessionModalProps } from './components/share/ShareSessionModal';
+export { ShareViewer } from './components/share/ShareViewer';
+export type { ShareViewerProps } from './components/share/ShareViewer';
 export { ToastContainer } from './components/toast/ToastContainer';
 export { Markdown } from './components/markdown';
 export type { MarkdownProps } from './components/markdown/Markdown';

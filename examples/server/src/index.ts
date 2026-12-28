@@ -10,6 +10,7 @@ import { getEffectiveProxySummary, loadAgyWebConfig } from './agyWebConfig.js';
 import { PersistentAcpBridge } from './bridge.js';
 import { BrowserBridge } from './browserBridge.js';
 import { getBuildInfo } from './buildInfo.js';
+import { hasSessionShare } from './sessionShares.js';
 import {
   COMPRESSIBLE_STATIC_EXTS,
   createApiHandler,
@@ -289,7 +290,7 @@ const httpServer = createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname.startsWith('/api/')) {
+  if (url.pathname.startsWith('/api/') || /^\/share\/[^/]+\/snapshot\.json$/.test(url.pathname)) {
     const ac = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) ac.abort();
@@ -309,6 +310,33 @@ const httpServer = createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' || req.method === 'HEAD') {
+    if (url.pathname.startsWith('/share/assets/')) {
+      if (await serveStatic(req, url.pathname.slice('/share'.length), res)) return;
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+      return;
+    }
+    const shareTrailingMatch = url.pathname.match(/^\/share\/([^/]+)\/$/);
+    if (shareTrailingMatch) {
+      res.writeHead(301, { Location: `../${shareTrailingMatch[1]}` });
+      res.end();
+      return;
+    }
+    const sharePageMatch = url.pathname.match(/^\/share\/([^/]+)$/);
+    if (sharePageMatch) {
+      if (!hasSessionShare(sharePageMatch[1])) {
+        res.writeHead(404, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        res.end(
+          '<!doctype html><meta charset="utf-8"><title>Share Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Share not found</h2><p>This shared conversation does not exist or has been revoked.</p></body>',
+        );
+        return;
+      }
+      if (await serveStatic(req, '/index.html', res)) return;
+    }
+
     if (await serveStatic(req, url.pathname, res)) return;
   }
 
