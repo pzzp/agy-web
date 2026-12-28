@@ -69,4 +69,44 @@ describe('explicit agent protocol', () => {
     expect(client.signal?.aborted).toBe(true);
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it('aborts in-flight initialize() on disconnect() without flipping status back to connected', async () => {
+    const outgoing = new TransformStream();
+    const incoming = new TransformStream();
+    const stream = { readable: outgoing.readable, writable: incoming.writable };
+    let resolveInit!: (res: { protocolVersion: number }) => void;
+    let markReceived!: () => void;
+    const initReceived = new Promise<void>((resolve) => { markReceived = resolve; });
+    const peer = v1.agent()
+      .onRequest(
+        v1.methods.agent.initialize,
+        () => new Promise<{ protocolVersion: number }>((resolve) => {
+          resolveInit = resolve;
+          markReceived();
+        }),
+      )
+      .connect(stream);
+    const client = new AcpClient();
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    cleanups.push(() => { client.disconnect(); peer.close(); });
+
+    await client.connect({
+      type: 'custom',
+      transport: {
+        connect: async () => ({ readable: incoming.readable, writable: outgoing.writable }),
+        disconnect: () => { /* keep peer open briefly so late response can attempt to settle */ },
+      },
+    }, 'v1');
+
+    const initPromise = client.initialize();
+    const initExpect = expect(initPromise).rejects.toThrow();
+    await initReceived;
+    client.disconnect();
+    resolveInit({ protocolVersion: 1 });
+
+    await initExpect;
+    expect(client.status).toBe('disconnected');
+    expect(statuses.at(-1)).toBe('disconnected');
+  });
 });

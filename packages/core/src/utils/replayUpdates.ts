@@ -1,6 +1,6 @@
 import type * as acp from '@agentclientprotocol/sdk/unstable';
 import { normalizeUpdate } from '../protocol/v1/normalize';
-import type { ContentBlock, Message, ToolCallState, ToolCallUpdate } from '../types';
+import type { ContentBlock, Message, PlanEntry, ToolCallState, ToolCallUpdate } from '../types';
 
 type PlanMessagePart = Extract<Message['parts'][number], { type: 'plan' }>;
 
@@ -364,6 +364,21 @@ export interface MaterializeUpdatesOptions {
   orphanToolCallUpdates?: Map<string, Partial<ToolCallState>>;
 }
 
+export function plansEqual(
+  a: readonly PlanEntry[],
+  b: readonly PlanEntry[],
+): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (p, idx) =>
+        p.content === b[idx].content &&
+        p.status === b[idx].status &&
+        p.priority === b[idx].priority,
+    )
+  );
+}
+
 /**
  * Materialize an ordered list of raw ACP v1 `session/update` payloads (for one
  * or more completed historical rounds) into frontend `Message[]`, sharing the
@@ -377,6 +392,7 @@ export function materializeUpdatesToMessages(
   let messages: Message[] = [];
   const toolCalls = new Map<string, ToolCallState>();
   const lastMsgId: Partial<Record<'user' | 'agent' | 'thought', string>> = {};
+  let lastPlan: PlanEntry[] = [];
   let msgSeq = 0;
 
   const nextId = (tag: string): string => `${idPrefix}-${tag}-${msgSeq++}`;
@@ -439,9 +455,11 @@ export function materializeUpdatesToMessages(
         const patch = toolCallPatch(update.toolCall);
         const existing = toolCalls.get(toolCallId);
 
+        let mergedToolCall: ToolCallState | undefined;
         if (existing) {
           const updated = mergeToolCallState(existing, patch);
           toolCalls.set(toolCallId, updated);
+          mergedToolCall = updated;
           messages = replaceToolCallInMessages(messages, toolCallId, updated);
         } else if (update.create) {
           const tc: ToolCallState = {
@@ -453,6 +471,7 @@ export function materializeUpdatesToMessages(
             toolCallId,
           };
           toolCalls.set(toolCallId, tc);
+          mergedToolCall = tc;
           messages = attachToolCallToMessages(messages, tc, () => nextId('tc'), 0);
         } else if (options?.orphanToolCallUpdates) {
           const prev = options.orphanToolCallUpdates.get(toolCallId);
@@ -461,8 +480,9 @@ export function materializeUpdatesToMessages(
             prev ? mergeToolCallPatch(prev, patch) : { ...patch },
           );
         }
-        const stepPlan = extractStepsPlan(update.toolCall);
-        if (stepPlan) {
+        const stepPlan = extractStepsPlan(mergedToolCall ?? update.toolCall);
+        if (stepPlan && !plansEqual(lastPlan, stepPlan)) {
+          lastPlan = stepPlan;
           messages = upsertPlanInMessages(
             messages,
             { type: 'plan', plan: stepPlan },
@@ -506,12 +526,19 @@ export function materializeUpdatesToMessages(
           ...(update.markdown !== undefined ? { markdown: update.markdown } : {}),
           ...(update.path !== undefined ? { path: update.path } : {}),
         };
+        lastPlan = update.entries;
         messages = upsertPlanInMessages(messages, planPart, () => nextId('plan'), 0);
         break;
       }
 
       case 'plan_removed': {
         messages = removePlanFromMessages(messages, update.planId);
+        const remainingPlans = messages.flatMap((m) =>
+          m.parts
+            .filter((part): part is PlanMessagePart => part.type === 'plan')
+            .map((part) => part.plan),
+        );
+        lastPlan = remainingPlans.at(-1) ?? [];
         break;
       }
 

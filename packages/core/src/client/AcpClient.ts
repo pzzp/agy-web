@@ -245,9 +245,15 @@ export class AcpClient {
     const conn = new ProtocolConnection({
       createStream: openTransport,
       onSessionEvent: (event) => {
+        if (this.connectEpoch !== epoch) return;
         for (const h of this.sessionEventHandlers) h(event);
       },
-      onPermission: (request, signal) => this.handlePermission(request, signal),
+      onPermission: (request, signal) => {
+        if (this.connectEpoch !== epoch) {
+          return Promise.resolve({ outcome: { outcome: 'cancelled' } });
+        }
+        return this.handlePermission(request, signal);
+      },
       onClose: () => {
         if (this.connectEpoch === epoch) this.notifyClosed();
       },
@@ -307,9 +313,14 @@ export class AcpClient {
   }
 
   async initialize(clientInfo?: Implementation): Promise<InitializeResult> {
-    if (!this.connection) throw new Error('Not connected');
+    const conn = this.connection;
+    if (!conn) throw new Error('Not connected');
+    const epoch = this.connectEpoch;
 
-    const res = await this.connection.initialize(clientInfo);
+    const res = await conn.initialize(clientInfo);
+    if (this.connectEpoch !== epoch || this.connection !== conn) {
+      throw new Error('Connection aborted');
+    }
     this._initialization = res;
     this._agentInfo = res.agentInfo ?? null;
     this._capabilities = res.capabilities ?? null;

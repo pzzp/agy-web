@@ -40,6 +40,8 @@ export interface Message {
   stopReason?: StopReason;
   /** Original agent-owned v2 ID; `id` is namespaced by entity type. */
   protocolMessageId?: string;
+  /** Explicit 0-based server round index attached when loaded from windowed/historical rounds. */
+  roundIndex?: number;
   _meta?: Record<string, unknown> | null;
 }
 

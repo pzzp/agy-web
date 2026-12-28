@@ -398,4 +398,50 @@ describe('materializeUpdatesToMessages', () => {
       { content: 'Implement fix', priority: 'medium', status: 'in_progress' },
     ]);
   });
+
+  it('deduplicates identical update_steps plans across tool_call + tool_call_update and merges partial patches', () => {
+    const messages = materializeUpdatesToMessages(
+      [
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-steps-2',
+          title: 'Run update_steps',
+          status: 'in_progress',
+          rawInput: {
+            steps: [
+              { title: 'Step A', status: 'in_progress' },
+            ],
+          },
+        },
+        // Completion update repeats identical steps -> must NOT create a duplicate plan card
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-steps-2',
+          status: 'completed',
+          rawInput: {
+            steps: [
+              { title: 'Step A', status: 'in_progress' },
+            ],
+          },
+        },
+        // Partial update changes step status without repeating title -> must still extract via merged ToolCallState
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-steps-2',
+          status: 'completed',
+          rawInput: {
+            steps: [
+              { title: 'Step A', status: 'done' },
+            ],
+          },
+        },
+      ],
+      'hist-steps-dedup',
+    );
+
+    const planParts = messages.flatMap((m) => m.parts).filter((p) => p.type === 'plan');
+    expect(planParts).toHaveLength(2);
+    expect(planParts[0].plan).toEqual([{ content: 'Step A', priority: 'medium', status: 'in_progress' }]);
+    expect(planParts[1].plan).toEqual([{ content: 'Step A', priority: 'medium', status: 'completed' }]);
+  });
 });

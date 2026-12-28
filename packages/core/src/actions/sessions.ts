@@ -463,12 +463,25 @@ export async function branchSessionAtMessage(
 
 export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: string): Promise<void> {
   // Deduplicate concurrent FULL `loadSession` calls for the same (client, sessionId).
-  // Never reuse an in-flight `loadTailSession` promise here: callers of `loadSession`
-  // require full history (and a failing tail load clears messages before returning false).
-  const existing = inFlightLoads.get(sessionId);
-  if (existing && existing.client === client && existing.kind === 'full') {
-    await existing.promise;
-    return;
+  // When the SAME `client` already has an in-flight tail load or incremental sync,
+  // drain it before resetting and issuing `session/load` so FIFO WebSocket notifications
+  // from the earlier RPC never interleave into the freshly replayed full transcript.
+  while (true) {
+    const existing = inFlightLoads.get(sessionId);
+    if (existing && existing.client === client) {
+      if (existing.kind === 'full') {
+        await existing.promise;
+        return;
+      }
+      await existing.promise.catch(() => {});
+      continue;
+    }
+    const existingSync = inFlightSyncs.get(sessionId);
+    if (existingSync && existingSync.client === client) {
+      await existingSync.promise.catch(() => {});
+      continue;
+    }
+    break;
   }
 
   const seq = bumpSessionOpSeq(sessionId);
@@ -642,13 +655,21 @@ export async function loadTailSession(
 ): Promise<boolean> {
   if (!clientSupportsWindowedHistory(client)) return false;
 
-  const existing = inFlightLoads.get(sessionId);
-  if (existing && existing.client === client) {
-    try {
-      return await existing.promise;
-    } catch {
-      return false;
+  while (true) {
+    const existing = inFlightLoads.get(sessionId);
+    if (existing && existing.client === client) {
+      try {
+        return await existing.promise;
+      } catch {
+        return false;
+      }
     }
+    const existingSync = inFlightSyncs.get(sessionId);
+    if (existingSync && existingSync.client === client) {
+      await existingSync.promise.catch(() => {});
+      continue;
+    }
+    break;
   }
 
   const seq = bumpSessionOpSeq(sessionId);
@@ -857,6 +878,7 @@ export async function closeSession(client: AcpClient, sessionId: SessionId): Pro
   sessionOpSeq.delete(sessionId);
   inFlightLoads.delete(sessionId);
   inFlightSyncs.delete(sessionId);
+  resetSessionUpdateHooks(sessionId);
   acpStore.getState().removeSession(sessionId);
   sessionStore.getState().removeSession(sessionId);
 }
@@ -866,6 +888,7 @@ export async function deleteSession(client: AcpClient, sessionId: SessionId): Pr
   sessionOpSeq.delete(sessionId);
   inFlightLoads.delete(sessionId);
   inFlightSyncs.delete(sessionId);
+  resetSessionUpdateHooks(sessionId);
   acpStore.getState().removeSession(sessionId);
   sessionStore.getState().removeSession(sessionId);
 }

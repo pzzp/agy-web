@@ -7,6 +7,7 @@ import { mergeMetadata } from './protocol/metadata';
 import {
   extractStepsPlan,
   messageHasTextBlock,
+  plansEqual,
   toolCallPatch,
 } from './utils/replayUpdates';
 import {
@@ -51,18 +52,20 @@ export interface HostActivityEntry {
 
 export type HostActivityMap = Record<string, HostActivityEntry>;
 
-const hostActivityListeners = new Set<(active: HostActivityMap) => void>();
+const hostActivityListeners = new Set<(active: HostActivityMap, agentId?: string) => void>();
 
-export function subscribeHostActivity(listener: (active: HostActivityMap) => void): () => void {
+export function subscribeHostActivity(
+  listener: (active: HostActivityMap, agentId?: string) => void,
+): () => void {
   hostActivityListeners.add(listener);
   return () => {
     hostActivityListeners.delete(listener);
   };
 }
 
-export function emitHostActivityUpdate(active: HostActivityMap): void {
+export function emitHostActivityUpdate(active: HostActivityMap, agentId?: string): void {
   for (const listener of hostActivityListeners) {
-    listener(active);
+    listener(active, agentId);
   }
 }
 
@@ -452,7 +455,7 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
               ...(rec.pendingPermission ? { pendingPermission: true } : {}),
             };
           }
-          emitHostActivityUpdate(normalized);
+          emitHostActivityUpdate(normalized, agentId);
         }
         return;
       }
@@ -733,18 +736,13 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
         if (update.patchMetadata && patch._meta !== undefined) patch._meta = mergeMetadata(existing?._meta, patch._meta);
         if (existing || !update.create) store.updateToolCall(sessionId, toolCallId, patch);
         else store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
-        const stepPlan = extractStepsPlan(update.toolCall);
+        const mergedToolCall =
+          sessionStore.getState().sessions.get(sessionId)?.pendingToolCalls.get(toolCallId) ??
+          update.toolCall;
+        const stepPlan = extractStepsPlan(mergedToolCall);
         if (stepPlan) {
           const prevPlan = sessionStore.getState().sessions.get(sessionId)?.plan ?? [];
-          const unchanged =
-            prevPlan.length === stepPlan.length &&
-            prevPlan.every(
-              (p, idx) =>
-                p.content === stepPlan[idx].content &&
-                p.status === stepPlan[idx].status &&
-                p.priority === stepPlan[idx].priority,
-            );
-          if (!unchanged) {
+          if (!plansEqual(prevPlan, stepPlan)) {
             store.setPlan(sessionId, stepPlan);
           }
         }
@@ -957,8 +955,8 @@ export function createAcpProvider(
     return !destroyed && connectEpochByAgent.get(agentId) === epoch;
   }
 
-  async function connectAgent(config: AgentConfig): Promise<void> {
-    if (destroyed) return;
+  async function connectAgent(config: AgentConfig): Promise<boolean> {
+    if (destroyed) return false;
     const epoch = (connectEpochByAgent.get(config.id) ?? 0) + 1;
     connectEpochByAgent.set(config.id, epoch);
 
@@ -1015,12 +1013,12 @@ export function createAcpProvider(
       await client.connect(config.transport, config.protocol);
       if (!isCurrentAgentAttempt(config.id, epoch)) {
         teardownThisAttempt();
-        return;
+        return false;
       }
       const initRes = await client.initialize(config.clientInfo);
       if (!isCurrentAgentAttempt(config.id, epoch)) {
         teardownThisAttempt();
-        return;
+        return false;
       }
 
       const bridgeMeta = (
@@ -1044,6 +1042,7 @@ export function createAcpProvider(
       }
 
       console.log(`Agent ${config.id} connected successfully.`);
+      return true;
     } catch (err) {
       teardownThisAttempt();
       if (isCurrentAgentAttempt(config.id, epoch)) {
@@ -1080,11 +1079,13 @@ export function createAcpProvider(
       if (listed.has(cwd)) continue;
       listed.add(cwd);
       client.listSessions(undefined, cwd).then((res) => {
+        if (destroyed || scopedClientRegistry.get(agentId) !== client) return;
         acpStore.getState().setSessions(res.sessions, agentId, cwd);
         if (res.nextCursor != null) {
           acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
         }
       }).catch(() => {
+        if (destroyed || scopedClientRegistry.get(agentId) !== client) return;
         listed.delete(cwd);
       });
     }
@@ -1171,7 +1172,8 @@ export function createAcpProvider(
       authMethods: [],
     });
 
-    await connectAgent(config);
+    const connected = await connectAgent(config);
+    if (!connected || destroyed) return;
 
     // A newly-connected agent may own sessions in workspaces that already
     // exist — the initial batch refresh (run once after the prop agents
@@ -1187,11 +1189,13 @@ export function createAcpProvider(
       for (const cwd of prioritizedKnownCwds()) {
         listed.add(cwd);
         client.listSessions(undefined, cwd).then((res) => {
+          if (destroyed || scopedClientRegistry.get(config.id) !== client) return;
           acpStore.getState().setSessions(res.sessions, config.id, cwd);
           if (res.nextCursor != null) {
             acpStore.getState().appendSessions([], config.id, cwd, res.nextCursor);
           }
         }).catch((err) => {
+          if (destroyed || scopedClientRegistry.get(config.id) !== client) return;
           listed.delete(cwd);
           console.error(`Agent ${config.id} session list failed for ${cwd}:`, err);
         });
@@ -1239,8 +1243,8 @@ export function createAcpProvider(
     // pending permissions re-attach cleanly.
     acpStore.getState().markSessionsUnloaded(undefined, agentId);
     acpStore.getState().updateAgent(agentId, { status: 'connecting' });
-    await connectAgent(config);
-    if (destroyed) return;
+    const connected = await connectAgent(config);
+    if (!connected || destroyed) return;
 
     rebindAllQueuedPromptClients((id) => scopedClientRegistry.get(id));
 
@@ -1251,6 +1255,7 @@ export function createAcpProvider(
       for (const cwd of prioritizedKnownCwds()) {
         listed.add(cwd);
         client.listSessions(undefined, cwd).then((res) => {
+          if (destroyed || scopedClientRegistry.get(agentId) !== client) return;
           const preserveIds = new Set<SessionId>(options?.preserveSessionIds);
           for (const sid of initialQueuedSessionIds) {
             preserveIds.add(sid);
@@ -1269,7 +1274,10 @@ export function createAcpProvider(
           if (res.nextCursor != null) {
             acpStore.getState().appendSessions([], agentId, cwd, res.nextCursor);
           }
-        }).catch(() => {});
+        }).catch(() => {
+          if (destroyed || scopedClientRegistry.get(agentId) !== client) return;
+          listed.delete(cwd);
+        });
       }
     }
   }

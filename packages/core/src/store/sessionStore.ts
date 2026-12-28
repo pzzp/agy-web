@@ -15,6 +15,35 @@ import {
 } from '../utils/replayUpdates';
 import { mergeMetadata } from '../protocol/metadata';
 
+function stampUnindexedMessageRounds(messages: Message[], startRound: number): Message[] {
+  if (messages.length === 0) return messages;
+  let roundIdx = startRound;
+  let started = false;
+  let changed = false;
+  const out: Message[] = new Array(messages.length);
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role === 'user') {
+      if (started) {
+        roundIdx = msg.roundIndex !== undefined ? msg.roundIndex : roundIdx + 1;
+      } else {
+        started = true;
+        if (msg.roundIndex !== undefined) roundIdx = msg.roundIndex;
+      }
+    } else {
+      if (!started) started = true;
+      if (msg.roundIndex !== undefined) roundIdx = msg.roundIndex;
+    }
+    if (msg.roundIndex === undefined) {
+      changed = true;
+      out[i] = { ...msg, roundIndex: roundIdx };
+    } else {
+      out[i] = msg;
+    }
+  }
+  return changed ? out : messages;
+}
+
 export interface SessionData {
   messages: Message[];
   isStreaming: boolean;
@@ -771,9 +800,14 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       const data = s.sessions.get(sessionId);
       if (!data) return s;
       const loadedFromRound = Math.max(0, Math.floor(meta.loadedFromRound));
+      // Stamp explicit server round indices on untagged loaded tail messages so
+      // subsequent prepends (including 0-message archived rounds) never shift
+      // round numbering or create a parallel index map in the UI.
+      const messages = stampUnindexedMessageRounds(data.messages, loadedFromRound);
       const next = new Map(s.sessions);
       next.set(sessionId, {
         ...data,
+        messages,
         turnIndex: meta.turnIndex,
         loadedFromRound,
       });
@@ -792,7 +826,8 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       const targetFrom = Math.max(0, Math.floor(newLoadedFromRound));
       if (targetFrom >= data.loadedFromRound) return s;
 
-      const existingIds = new Set(data.messages.map((m) => m.id));
+      const existingMessages = stampUnindexedMessageRounds(data.messages, data.loadedFromRound);
+      const existingIds = new Set(existingMessages.map((m) => m.id));
       let uniqueNew = messages.filter((m) => !existingIds.has(m.id));
       let orphanedToolCallUpdates = data.orphanedToolCallUpdates;
       if (uniqueNew.length > 0 && data.orphanedToolCallUpdates.size > 0) {
@@ -841,7 +876,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       const next = new Map(s.sessions);
       next.set(sessionId, {
         ...data,
-        messages: uniqueNew.length > 0 ? [...uniqueNew, ...data.messages] : data.messages,
+        messages: uniqueNew.length > 0 ? [...uniqueNew, ...existingMessages] : existingMessages,
         pendingToolCalls,
         orphanedToolCallUpdates,
         loadedFromRound: targetFrom,

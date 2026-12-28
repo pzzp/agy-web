@@ -17,8 +17,6 @@ export function getQueueFlushMode(): QueueFlushMode {
 
 interface PendingSteerFlight {
   steerId: string;
-  content: ContentBlock[];
-  interrupted: boolean;
   promise: Promise<{ cancelled: boolean }>;
 }
 
@@ -107,8 +105,6 @@ export async function sendPrompt(
     });
     steerFlight = {
       steerId: pendingSteerId,
-      content: contentBlocks,
-      interrupted: false,
       promise: flightPromise,
     };
     trackSteerFlight(sessionId, steerFlight);
@@ -509,9 +505,6 @@ export async function interruptPendingSteers(
   );
 
   activeInterruptSessions.add(sessionId);
-  // Mark each flight object permanently interrupted so even a late cancellation
-  // (>1500ms) is still dropped cleanly instead of committing as a phantom turn.
-  for (const flight of flights) flight.interrupted = true;
 
   try {
     await cancelPrompt(client, sessionId, { pauseQueue: false });

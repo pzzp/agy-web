@@ -44,27 +44,38 @@ function getOrInit(
   return ws;
 }
 
-function stripTrailingSeparators(p: string): string {
-  if (/^[/\\]+$/.test(p)) return p[0];
-  if (/^[a-zA-Z]:[/\\]+$/.test(p)) return p.slice(0, 3);
-  return p.replace(/[/\\]+$/, '');
+/**
+ * Canonical cross-platform path form for equality/prefix matching:
+ * converts backslashes to forward slashes, uppercases Windows drive letters,
+ * and strips trailing slashes while preserving filesystem roots (`/` and `C:/`).
+ */
+export function canonicalFsPath(p: string): string {
+  const trimmed = p.trim();
+  if (!trimmed) return '';
+  let slash = trimmed.replace(/\\/g, '/');
+  if (/^[a-z]:/.test(slash)) {
+    slash = `${slash[0].toUpperCase()}${slash.slice(1)}`;
+  }
+  if (/^\/+$/.test(slash)) return '/';
+  if (/^[A-Z]:\/+$/.test(slash)) return `${slash.slice(0, 2)}/`;
+  return slash.replace(/\/+$/, '');
 }
 
-function isPathPrefix(parentPath: string, childPath: string): boolean {
-  const normParent = stripTrailingSeparators(parentPath);
-  if (!childPath.startsWith(normParent)) return false;
-  if (childPath.length === normParent.length) return true;
-  if (normParent.endsWith('/') || normParent.endsWith('\\')) return true;
-  const sep = childPath[normParent.length];
-  return sep === '/' || sep === '\\';
+export function isFsPathPrefix(parentPath: string, childPath: string): boolean {
+  const parent = canonicalFsPath(parentPath);
+  const child = canonicalFsPath(childPath);
+  if (!parent || !child || !child.startsWith(parent)) return false;
+  if (child.length === parent.length) return true;
+  if (parent.endsWith('/')) return true;
+  return child[parent.length] === '/';
 }
 
 /**
- * Compare two absolute paths for equality, ignoring trailing path separators
- * while preserving filesystem roots (`/` and `C:\`).
+ * Compare two absolute paths for equality across POSIX and Windows slash/drive
+ * conventions, ignoring trailing path separators while preserving roots (`/` and `C:/`).
  */
-function isSamePath(a: string, b: string): boolean {
-  return stripTrailingSeparators(a) === stripTrailingSeparators(b);
+export function isSameFsPath(a: string, b: string): boolean {
+  return canonicalFsPath(a) === canonicalFsPath(b);
 }
 
 function findAndReplace(
@@ -75,12 +86,12 @@ function findAndReplace(
   let changed = false;
   const result = nodes.map((node) => {
     // Direct match — apply update
-    if (node.path === path) {
+    if (isSameFsPath(node.path, path)) {
       changed = true;
       return updater(node);
     }
     // Early exit: skip subtrees that cannot contain the target path
-    if (!node.children || !isPathPrefix(node.path, path)) {
+    if (!node.children || !isFsPathPrefix(node.path, path)) {
       return node;
     }
     const newChildren = findAndReplace(node.children, path, updater);
@@ -97,14 +108,20 @@ export function findNodeByPath(
   path: string,
 ): FileTreeNode | null {
   for (const node of nodes) {
-    if (node.path === path) return node;
+    if (isSameFsPath(node.path, path)) return node;
     // Early exit: only recurse into subtrees that could contain the target path
-    if (node.children && isPathPrefix(node.path, path)) {
+    if (node.children && isFsPathPrefix(node.path, path)) {
       const found = findNodeByPath(node.children, path);
       if (found) return found;
     }
   }
   return null;
+}
+
+const workspaceGenerations = new Map<string, number>();
+
+export function getWorkspaceTreeGeneration(cwd: string): number {
+  return workspaceGenerations.get(cwd) ?? 0;
 }
 
 export const fileTreeStore = createStore<FileTreeStoreState>((set) => ({
@@ -119,6 +136,7 @@ export const fileTreeStore = createStore<FileTreeStoreState>((set) => ({
   },
 
   removeWorkspace: (cwd) => {
+    workspaceGenerations.set(cwd, (workspaceGenerations.get(cwd) ?? 0) + 1);
     set((state) => {
       const workspaces = new Map(state.workspaces);
       workspaces.delete(cwd);
@@ -189,7 +207,7 @@ export const fileTreeStore = createStore<FileTreeStoreState>((set) => ({
       // root's children. A watcher reporting a change at the project root
       // (path === cwd) therefore must replace `rootNodes` directly rather than
       // search for a node whose `path` equals the cwd.
-      const rootNodes = isSamePath(path, cwd)
+      const rootNodes = isSameFsPath(path, cwd)
         ? children
         : findAndReplace(ws.rootNodes, path, (node) => ({
             ...node,

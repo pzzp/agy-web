@@ -1005,4 +1005,66 @@ describe('windowed history (loadTailSession / fetchHistoricalRounds)', () => {
     expect(mode).toBe('full');
     expect(loadSessionSpy).toHaveBeenCalledWith(sid, CWD);
   });
+
+  it('drains in-flight same-client loadTailSession before resetting and issuing full loadSession', async () => {
+    const sid = 's-win-drain';
+    acpStore.getState().addSession({ id: sid, cwd: CWD, agentId: AGENT, loaded: false });
+
+    let resolveTail!: (val: Record<string, unknown>) => void;
+    const extMethod = vi.fn().mockImplementation(
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolveTail = resolve;
+        }),
+    );
+    const loadSessionSpy = vi.fn().mockImplementation(async () => {
+      sessionStore.getState().addMessage(sid, {
+        id: 'full-m0',
+        role: 'user',
+        parts: [{ type: 'content', content: [{ type: 'text', text: 'Full 0' }] }],
+        timestamp: 1,
+      });
+      return { configOptions: [] };
+    });
+    const client = {
+      ...makeFakeClient({ loadSession: loadSessionSpy }),
+      initialization: {
+        _meta: { acpBridge: { epoch: 'epoch-w4', incrementalSync: true, windowedHistory: true } },
+      },
+      extMethod,
+    };
+
+    const tailPromise = loadTailSession(client as never, sid, CWD);
+    const fullPromise = loadSession(client as never, sid, CWD);
+
+    // Full load must wait until same-client tail load settles before issuing session/load
+    await Promise.resolve();
+    expect(loadSessionSpy).not.toHaveBeenCalled();
+
+    // Tail notifications arrive and tail RPC settles
+    sessionStore.getState().addMessage(sid, {
+      id: 'tail-m5',
+      role: 'user',
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Tail 5' }] }],
+      timestamp: 5,
+    });
+    resolveTail({
+      ok: true,
+      epoch: 'epoch-w4',
+      generation: 1,
+      seq: 5,
+      totalRounds: 6,
+      loadedFromRound: 5,
+      turnIndex: [],
+      activePrompt: false,
+      configOptions: [],
+    });
+
+    await Promise.all([tailPromise, fullPromise]);
+    expect(loadSessionSpy).toHaveBeenCalledTimes(1);
+    // Final transcript must contain ONLY the full replay (no stale tail duplicate)
+    expect(sessionStore.getState().sessions.get(sid)!.messages.map((m) => m.id)).toEqual([
+      'full-m0',
+    ]);
+  });
 });

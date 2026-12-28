@@ -1532,4 +1532,28 @@ describe('createAcpProvider — reconnect sync cursor & idempotent user echo', (
 
     provider.destroy();
   });
+
+  it('ignores late listSessions responses after removeAgent so removed agent sessions never resurrect', async () => {
+    const { provider, client } = await makeProvider();
+    let resolveList!: (val: { sessions: Array<{ sessionId: string; cwd: string; title: null; updatedAt: null }>; nextCursor: null }) => void;
+    client.listSessions.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+
+    acpStore.getState().addWorkspace('/ws-remove');
+    await vi.advanceTimersByTimeAsync(10);
+    await provider.removeAgent('a1');
+
+    resolveList({
+      sessions: [{ sessionId: 'ghost-sess', cwd: '/ws-remove', title: null, updatedAt: null }],
+      nextCursor: null,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(acpStore.getState().workspaces.get('/ws-remove')?.sessions.has('ghost-sess')).toBe(false);
+    provider.destroy();
+  });
 });

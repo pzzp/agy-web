@@ -709,4 +709,55 @@ describe('sessionStore — addMessage / updateMessage', () => {
     sessionStore.getState().setSyncCursor(SID, { epoch: 'e1', generation: 2, seq: 3, clientId: 'tab-2' });
     expect(getState().syncCursor).toEqual({ epoch: 'e1', generation: 2, seq: 3, clientId: 'tab-2' });
   });
+
+  it('stamps explicit server roundIndex on tail and prepended messages across 0-message archived rounds', () => {
+    // Tail load delivers rounds 3 and 4 (loadedFromRound = 3)
+    sessionStore.getState().addMessage(SID, {
+      id: 'u3',
+      role: 'user',
+      parts: [{ type: 'content', content: [textBlock('Q3')] }],
+      timestamp: 3,
+    });
+    sessionStore.getState().addMessage(SID, {
+      id: 'a3',
+      role: 'agent',
+      parts: [{ type: 'content', content: [textBlock('A3')] }],
+      timestamp: 4,
+    });
+    sessionStore.getState().addMessage(SID, {
+      id: 'u4',
+      role: 'user',
+      parts: [{ type: 'content', content: [textBlock('Q4')] }],
+      timestamp: 5,
+    });
+    sessionStore.getState().setWindowedHistoryMeta(SID, {
+      turnIndex: [
+        { index: 0, userPreview: 'Q0', agentPreview: '' },
+        { index: 1, userPreview: '', agentPreview: '' }, // 0-message archived round
+        { index: 2, userPreview: 'Q2', agentPreview: '' },
+        { index: 3, userPreview: 'Q3', agentPreview: 'A3' },
+        { index: 4, userPreview: 'Q4', agentPreview: '' },
+      ],
+      loadedFromRound: 3,
+    });
+
+    // Prepend rounds 0..2 where round 1 has 0 messages
+    sessionStore.getState().prependHistoricalMessages(
+      SID,
+      [
+        { id: 'u0', role: 'user', roundIndex: 0, parts: [{ type: 'content', content: [textBlock('Q0')] }], timestamp: 1 },
+        { id: 'u2', role: 'user', roundIndex: 2, parts: [{ type: 'content', content: [textBlock('Q2')] }], timestamp: 2 },
+      ],
+      0,
+    );
+
+    const msgs = getState().messages;
+    expect(msgs.map((m) => [m.id, m.roundIndex])).toEqual([
+      ['u0', 0],
+      ['u2', 2],
+      ['u3', 3],
+      ['a3', 3],
+      ['u4', 4],
+    ]);
+  });
 });

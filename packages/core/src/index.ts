@@ -10,7 +10,13 @@ export type { PromptResult, PromptSubmission, SubmissionState, ForegroundState }
 export { acpStore, findWorkspaceBySession } from './store/acpStore';
 export { sessionStore } from './store/sessionStore';
 export type { SessionData, SessionStoreState } from './store/sessionStore';
-export { fileTreeStore, findNodeByPath } from './store/fileTreeStore';
+export {
+  fileTreeStore,
+  findNodeByPath,
+  canonicalFsPath,
+  isSameFsPath,
+  isFsPathPrefix,
+} from './store/fileTreeStore';
 export type { WorkspaceFileTreeState } from './store/fileTreeStore';
 export {
   fileViewerStore,
@@ -41,6 +47,7 @@ export type {
 export { isUserVisibleContent } from './utils/content';
 export {
   materializeUpdatesToMessages,
+  plansEqual,
   reconcileRoundToolCallPatches,
 } from './utils/replayUpdates';
 export {
