@@ -5,7 +5,6 @@ import { AgentsPanel } from './AgentsPanel';
 
 const mocks = vi.hoisted(() => ({ addAgent: vi.fn(async () => {}) }));
 vi.mock('../../i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }));
-vi.mock('../../context/PlatformContext', () => ({ usePlatform: () => ({}) }));
 vi.mock('../../context/AcpContext', () => ({ useAcpContext: () => ({
   agents: [], addAgent: mocks.addAgent, removeAgent: vi.fn(), builtinAgentIds: new Set(),
 }) }));
@@ -17,19 +16,15 @@ afterEach(() => {
   else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
 });
 
-describe('agent protocol selection', () => {
-  it.each(['v1', 'v2'])('adds an agent with explicit %s configuration', async (protocol) => {
+describe('AgentsPanel', () => {
+  it('adds a WebSocket ACP v1 agent configuration', async () => {
     mocks.addAgent.mockClear();
     render(<AgentsPanel />);
     fireEvent.change(screen.getByRole('textbox', { name: 'agentsView.name' }), { target: { value: 'My Agent' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'agentsView.transportUrl' }), { target: { value: 'ws://localhost:3100' } });
-    if (protocol === 'v2') {
-      fireEvent.click(screen.getByRole('combobox', { name: 'agentsView.protocol' }));
-      fireEvent.click(screen.getByRole('option', { name: 'ACP v2' }));
-    }
     fireEvent.click(screen.getByRole('button', { name: /agentsView\.add$/ }));
     await waitFor(() => expect(mocks.addAgent).toHaveBeenCalledWith(expect.objectContaining({
-      name: 'My Agent', protocol, transport: { type: 'websocket', url: 'ws://localhost:3100' },
+      name: 'My Agent', protocol: 'v1', transport: { type: 'websocket', url: 'ws://localhost:3100' },
     })));
   });
 });

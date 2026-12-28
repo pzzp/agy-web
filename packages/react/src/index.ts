@@ -180,9 +180,7 @@ export type {
   Dialogs,
   OpenExternalEditor,
   PlatformSystem,
-  PlatformProcess,
   PlatformTerminal,
-  Updater,
   PlatformProviderProps,
   PlatformMenu,
   MenuAction,
@@ -249,8 +247,6 @@ export type {
   FileTreeWatchCallbacks,
   FileTreeWatcher,
   PlatformStorage,
-  UpdaterState,
-  UpdaterStatus,
   PlatformKind,
   PlatformOS,
 } from '@acp-components/core';

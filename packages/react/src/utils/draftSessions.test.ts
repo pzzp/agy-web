@@ -83,7 +83,7 @@ describe('draftSessions', () => {
     // Leaving with attachment preserves the draft even if text is cleared
     clearComposerDraft(draftId);
     const file = new File(['abc'], 'a.txt', { type: 'text/plain' });
-    setSessionAttachments(draftId, [{ file, previewUrl: null }]);
+    setSessionAttachments(draftId, [{ id: 'att-1', file, previewUrl: null }]);
     expect(maybeDiscardEmptyDraft(draftId)).toBe(false);
 
     // Once text and attachments are both empty and unmounted, draft is discarded

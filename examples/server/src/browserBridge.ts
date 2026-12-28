@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export interface BrowserBridgeAuditEntry {
   ts: string;
@@ -90,18 +89,6 @@ const DEFAULT_POLL_HOLD_MS = 25_000;
 const CONNECTED_GRACE_MS = 12_000;
 const MAX_PENDING_REQUESTS = 32;
 const MAX_AUDIT_ENTRIES = 30;
-
-export function isLoopbackDirectRequest(req: IncomingMessage): boolean {
-  if (
-    req.headers['x-forwarded-for'] ||
-    req.headers['x-real-ip'] ||
-    req.headers['forwarded']
-  ) {
-    return false;
-  }
-  const remote = req.socket?.remoteAddress ?? '';
-  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-}
 
 export function isBrowserExtensionOrigin(origin: string | undefined): boolean {
   if (!origin) return false;
@@ -282,16 +269,6 @@ export class BrowserBridge {
     });
   }
 
-  handlePoll(req: IncomingMessage, res: ServerResponse, body: BrowserBridgePollBody): void {
-    const ac = new AbortController();
-    req.on('close', () => ac.abort());
-    void this.pollAsync(body, ac.signal).then((payload) => {
-      if (!ac.signal.aborted && !res.destroyed && !res.writableEnded) {
-        this.sendJson(res, 200, payload);
-      }
-    });
-  }
-
   handleReply(body: BrowserBridgeReplyBody): { matched: boolean } {
     this.lastSeenAt = Date.now();
     const audit = sanitizeAuditEntries(body.recentAudit);
@@ -411,13 +388,5 @@ export class BrowserBridge {
       entry.reject(new BrowserBridgeError(503, 'BRIDGE_SHUTDOWN', 'ACP server shutting down'));
       this.pending.delete(id);
     }
-  }
-
-  private sendJson(res: ServerResponse, status: number, data: unknown): void {
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-    });
-    res.end(JSON.stringify(data));
   }
 }

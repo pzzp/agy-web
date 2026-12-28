@@ -93,12 +93,12 @@ describe('createSession', () => {
     expect(sessionStore.getState().sessions.get('s2')!.configOptions).toEqual([]);
   });
 
-  it('stores commands supplied in a v2 setup response', async () => {
+  it('stores commands supplied in a setup response', async () => {
     acpStore.getState().addWorkspace(CWD);
     const availableCommands = [{ type: 'command', name: 'help', description: 'Help' }];
-    const client = { ...makeFakeClient({ newSession: vi.fn().mockResolvedValue({ sessionId: 'v2', availableCommands }) }), protocolVersion: 2 };
+    const client = makeFakeClient({ newSession: vi.fn().mockResolvedValue({ sessionId: 's-cmd', availableCommands }) });
     await createSession(client as never, AGENT, CWD);
-    expect(sessionStore.getState().sessions.get('v2')?.availableCommands).toEqual(availableCommands);
+    expect(sessionStore.getState().sessions.get('s-cmd')?.availableCommands).toEqual(availableCommands);
   });
 
   it('forwards _meta.antigravity.systemPrompt.append only when agent advertises support', async () => {
@@ -278,7 +278,7 @@ describe('loadSession', () => {
     sessionStore.getState().enqueueMessage('s1', queued);
 
     const callOrder: string[] = [];
-    let unreg: (() => void) | null = null;
+    const cleanups: Array<() => void> = [];
     const promptSpy = vi.fn(async () => {
       callOrder.push('prompt');
       return { stopReason: 'end_turn' };
@@ -287,7 +287,7 @@ describe('loadSession', () => {
       ...makeFakeClient({
         loadSession: vi.fn(async () => {
           // Simulate a buffered 16ms chunk registered during replay
-          unreg = registerSessionBatcherFlusher('s1', () => {
+          cleanups.push(registerSessionBatcherFlusher('s1', () => {
             callOrder.push('batcher-flush');
             sessionStore.getState().appendContent('s1', 'replayed-1', 'agent', {
               type: 'text',
@@ -295,7 +295,7 @@ describe('loadSession', () => {
               _meta: null,
               annotations: null,
             });
-          });
+          }));
           return { configOptions: [] };
         }),
       }),
@@ -306,7 +306,7 @@ describe('loadSession', () => {
     try {
       await loadSession(client as never, 's1', CWD);
     } finally {
-      unreg?.();
+      for (const fn of cleanups) fn();
     }
 
     expect(callOrder).toEqual(['batcher-flush', 'prompt']);

@@ -1,5 +1,4 @@
 import { AcpClient } from './client/AcpClient';
-import type { StdioTransportFactory, TerminalAuthFactory } from './client/AcpClient';
 import { acpStore } from './store/acpStore';
 import { sessionStore } from './store/sessionStore';
 import { skillStore } from './store/skillStore';
@@ -857,8 +856,6 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
 
 export function createAcpProvider(
   options: MultiAgentProviderOptions,
-  stdioFactory: StdioTransportFactory | null = null,
-  terminalAuthFactory: TerminalAuthFactory | null = null,
   host: AcpHost = {},
 ): MultiAgentProviderInstance {
   const { agents = [] } = options;
@@ -933,14 +930,6 @@ export function createAcpProvider(
   async function connectAgent(config: AgentConfig): Promise<void> {
     scopedConfigRegistry.set(config.id, config);
     const client = new AcpClient(host, config.id);
-
-    // Inject the host stdio transport factory before connecting so `{ type:
-    // 'stdio' }` configs resolve against the host's spawn capability. A null
-    // factory (web host) leaves stdio configs to fail fast in createTransport.
-    client.setStdioTransportFactory(stdioFactory);
-    // Keep provider tests and embedders that wrap AcpClient compatible with
-    // older client facades while the optional host capability is adopted.
-    client.setTerminalAuthFactory?.(terminalAuthFactory);
 
     // Register client immediately so getClient works during connection
     scopedClientRegistry.set(config.id, client);

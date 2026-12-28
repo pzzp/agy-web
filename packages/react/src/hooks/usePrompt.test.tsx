@@ -21,8 +21,8 @@ function makeWrapper(getClient: (agentId: string) => AcpClient | null) {
 
 describe('usePrompt disconnected failure propagation', () => {
   beforeEach(() => {
-    sessionStore.setState({ sessions: new Map(), activeSessionId: null });
-    sessionPrefsStore.setState({ pinned: [], recentOrder: [] });
+    sessionStore.setState({ sessions: new Map() });
+    sessionPrefsStore.setState({ pinned: [], order: [] });
     acpStore.setState({
       agents: new Map(),
       workspaces: new Map(),
@@ -64,6 +64,6 @@ describe('usePrompt disconnected failure propagation', () => {
     expect(promptSpy).toHaveBeenCalledWith('subagent-42', [
       { type: 'text', text: 'follow up', _meta: null, annotations: null },
     ]);
-    expect(sessionPrefsStore.getState().recentOrder).not.toContain('subagent-42');
+    expect(sessionPrefsStore.getState().order).not.toContain('subagent-42');
   });
 });

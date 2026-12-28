@@ -11,7 +11,6 @@ import styles from './usage-bar.module.scss';
 
 export interface UsageBarProps {
   sessionId: SessionId | null;
-  readOnly?: boolean;
 }
 
 function formatTokens(n: number): string {
@@ -25,7 +24,7 @@ const RING_RADIUS = 9;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const SVG_SIZE = 24;
 
-export function UsageBar({ sessionId, readOnly = false }: UsageBarProps) {
+export function UsageBar({ sessionId }: UsageBarProps) {
   const usage = useSessionUsage(sessionId);
   const platform = useContext(PlatformContext);
   const { t, i18n } = useI18n();
@@ -211,23 +210,21 @@ export function UsageBar({ sessionId, readOnly = false }: UsageBarProps) {
               </div>
             )}
           </div>
-          {!readOnly && (
-            <button
-              type="button"
-              className={styles.acpUsageBarCompactBtn}
-              onClick={() => {
-                workbenchUiStore.getState().insertToComposer(sessionId, '/compact ', 'append');
-                setPopoverOpen(false);
-                showToast({
-                  kind: 'info',
-                  message: isZh ? '已在输入框填入 /compact，按 Enter 执行压缩' : 'Inserted /compact — press Enter to compact context',
-                });
-              }}
-            >
-              <CompressOutlined />
-              <span>{isZh ? '插入 /compact 压缩上下文' : 'Insert /compact'}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className={styles.acpUsageBarCompactBtn}
+            onClick={() => {
+              workbenchUiStore.getState().insertToComposer(sessionId, '/compact ', 'append');
+              setPopoverOpen(false);
+              showToast({
+                kind: 'info',
+                message: isZh ? '已在输入框填入 /compact，按 Enter 执行压缩' : 'Inserted /compact — press Enter to compact context',
+              });
+            }}
+          >
+            <CompressOutlined />
+            <span>{isZh ? '插入 /compact 压缩上下文' : 'Insert /compact'}</span>
+          </button>
         </div>
       )}
     </div>

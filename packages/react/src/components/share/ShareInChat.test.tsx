@@ -34,6 +34,7 @@ vi.mock('react-virtuoso', () => ({
 function makePlatform(overrides?: Partial<Platform>): Platform {
   return {
     platform: 'web',
+    os: 'linux',
     storage: () => ({
       getItem: async () => null,
       getItemSync: () => null,
@@ -46,13 +47,26 @@ function makePlatform(overrides?: Partial<Platform>): Platform {
   };
 }
 
+function makeAcpContext() {
+  return {
+    getClient: () => null,
+    agents: [],
+    addAgent: vi.fn(async () => {}),
+    removeAgent: vi.fn(async () => {}),
+    reconnectAgent: vi.fn(async () => {}),
+    builtinAgentIds: new Set<string>(),
+    isReady: true,
+  };
+}
+
 describe('In-chat share selection & ShareViewer', () => {
   beforeEach(() => {
-    sessionStore.setState({ sessions: new Map(), activeSessionId: null });
+    sessionStore.setState({ sessions: new Map() });
     acpStore.setState({
       agents: new Map(),
       workspaces: new Map(),
-      activeAgentId: null,
+      activeSessionId: null,
+      pendingAuth: null,
     });
   });
 
@@ -67,11 +81,13 @@ describe('In-chat share selection & ShareViewer', () => {
     sessionStore.getState().addMessage(sid, {
       id: 'u1',
       role: 'user',
+      timestamp: 1000,
       parts: [{ type: 'content', content: [{ type: 'text', text: 'Summarize the fix' }] }],
     });
     sessionStore.getState().addMessage(sid, {
       id: 'a1',
       role: 'agent',
+      timestamp: 2000,
       parts: [
         { type: 'thought', thought: [{ type: 'text', text: 'Private chain of thought' }] },
         {
@@ -108,7 +124,7 @@ describe('In-chat share selection & ShareViewer', () => {
     render(
       <PlatformContext.Provider value={platform}>
         <I18nProvider defaultLocale="zh-CN">
-          <AcpContext.Provider value={{ getClient: () => null, connectAgent: vi.fn(), disconnectAgent: vi.fn() }}>
+          <AcpContext.Provider value={makeAcpContext()}>
             <ChatView
               sessionId={sid}
               showHeader={false}
@@ -210,21 +226,25 @@ describe('In-chat share selection & ShareViewer', () => {
     sessionStore.getState().addMessage(subSid, {
       id: 'u1',
       role: 'user',
+      timestamp: 1000,
       parts: [{ type: 'content', content: [{ type: 'text', text: 'Analyze scheduling latency' }] }],
     });
     sessionStore.getState().addMessage(subSid, {
       id: 'a1',
       role: 'agent',
+      timestamp: 2000,
       parts: [{ type: 'content', content: [{ type: 'text', text: 'Initial latency breakdown.' }] }],
     });
     sessionStore.getState().addMessage(subSid, {
       id: 'u2',
       role: 'user',
+      timestamp: 3000,
       parts: [{ type: 'content', content: [{ type: 'text', text: 'Explain the stall in detail' }] }],
     });
     sessionStore.getState().addMessage(subSid, {
       id: 'a2',
       role: 'agent',
+      timestamp: 4000,
       parts: [{ type: 'content', content: [{ type: 'text', text: 'Detailed stall root cause.' }] }],
     });
 
@@ -273,11 +293,11 @@ describe('In-chat share selection & ShareViewer', () => {
     render(
       <PlatformContext.Provider value={platform}>
         <I18nProvider defaultLocale="zh-CN">
-          <AcpContext.Provider value={{ getClient: () => null, connectAgent: vi.fn(), disconnectAgent: vi.fn() }}>
+          <AcpContext.Provider value={makeAcpContext()}>
             <ChatView
               sessionId={subSid}
               sessionTitleOverride="Codebase Researcher"
-              readOnlySubagent={true}
+              isSubagent={true}
               showHeader={false}
               showRuntimeBars={false}
               shareMode={true}

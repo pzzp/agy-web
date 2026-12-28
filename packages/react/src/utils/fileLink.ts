@@ -101,24 +101,3 @@ export function parseFileLink(
 
   return null;
 }
-
-/**
- * Convert bare `file://...` URLs in Markdown prose into standard Markdown links
- * outside fenced/inline code and existing link destinations.
- */
-export function linkifyFileUrls(markdown: string): string {
-  if (!markdown.includes('file://')) return markdown;
-  const protectedSegments =
-    /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|!?\[[^\]]*\]\([^)\n]+\)|<file:\/\/[^>\s]+>)/gi;
-  return markdown
-    .split(protectedSegments)
-    .map((segment, idx) => {
-      if (idx % 2 === 1) return segment;
-      return segment.replace(/file:\/\/[^\s<>)\]"'`]+/gi, (rawUrl) => {
-        const cleaned = rawUrl.replace(/[.,;!?]+$/, '');
-        const trailing = rawUrl.slice(cleaned.length);
-        return `[${cleaned}](${cleaned})${trailing}`;
-      });
-    })
-    .join('');
-}

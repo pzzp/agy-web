@@ -57,20 +57,12 @@ describe('useComposerStorage', () => {
     vi.restoreAllMocks();
   });
 
-  it('merges pre-hydration history with persisted history and isolates corrupt JSON payloads', async () => {
+  it('preserves pre-hydration draft edits and tolerates corrupt persisted JSON', async () => {
     let resolveDrafts!: (v: string | null) => void;
-    let resolveHistory!: (v: string | null) => void;
     const storageImpl: PlatformStorage = {
-      getItem: vi.fn((key: string) => {
-        if (key === 'composer-drafts') {
-          return new Promise<string | null>((r) => {
-            resolveDrafts = r;
-          });
-        }
-        return new Promise<string | null>((r) => {
-          resolveHistory = r;
-        });
-      }),
+      getItem: vi.fn(() => new Promise<string | null>((r) => {
+        resolveDrafts = r;
+      })),
       setItem: vi.fn(async () => {}),
       removeItem: vi.fn(async () => {}),
     };
@@ -79,25 +71,22 @@ describe('useComposerStorage', () => {
       wrapper: makeWrapper(storageImpl),
     });
 
-    // Push a prompt before hydration completes
     act(() => {
-      result.current.pushHistory('early prompt');
+      result.current.setDraft('early draft');
     });
     expect(storageImpl.setItem).not.toHaveBeenCalled();
 
-    // Corrupt drafts JSON must NOT discard valid persisted history; early prompt merges after persisted history
     await act(async () => {
       resolveDrafts('{not-valid-json');
-      resolveHistory(JSON.stringify(['old-1', 'old-2']));
       await Promise.resolve();
       await Promise.resolve();
     });
 
     expect(result.current.hydrated).toBe(true);
-    expect(result.current.history).toEqual(['old-1', 'old-2', 'early prompt']);
+    expect(result.current.draft).toBe('early draft');
     expect(storageImpl.setItem).toHaveBeenCalledWith(
-      'composer-history',
-      JSON.stringify(['old-1', 'old-2', 'early prompt']),
+      'composer-drafts',
+      JSON.stringify({ s1: 'early draft' }),
     );
     unmount();
   });

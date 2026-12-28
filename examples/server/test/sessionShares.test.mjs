@@ -14,7 +14,6 @@ import {
   deleteSessionShare,
   getPublicSessionShare,
   getSessionShareDetail,
-  hasSessionShare,
   listSessionShares,
   renderShareShellHtml,
   updateSessionShare,
@@ -56,8 +55,7 @@ test('sessionShares supports 1-to-many snapshots, strips sessionId from public r
     });
 
     assert.notEqual(s1.shareId, s2.shareId);
-    assert.equal(hasSessionShare(s1.shareId), true);
-    assert.equal(hasSessionShare('../etc/passwd'), false);
+    assert.equal(await getPublicSessionShare('../etc/passwd'), null);
 
     const alphaShares = await listSessionShares('sess-alpha');
     assert.equal(alphaShares.length, 2);
@@ -96,7 +94,6 @@ test('sessionShares supports 1-to-many snapshots, strips sessionId from public r
 
     const deleted = await deleteSessionShare(s1.shareId);
     assert.equal(deleted, true);
-    assert.equal(hasSessionShare(s1.shareId), false);
     assert.equal(await getPublicSessionShare(s1.shareId), null);
     assert.equal((await listSessionShares('sess-alpha')).length, 1);
 

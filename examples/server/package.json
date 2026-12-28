@@ -4,14 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "start": "tsx src/index.ts",
-    "build": "tsc",
-    "build:start": "tsc && node dist/index.js"
+    "build": "tsc"
   },
   "dependencies": {
-    "ws": "^8.18.0",
-    "chokidar": "^3.6.0"
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

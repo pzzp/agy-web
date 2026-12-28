@@ -45,10 +45,8 @@ vi.mock('@acp-components/core', async (importActual) => {
   };
 });
 
-// `useAcpProvider` reads `usePlatform().process?.createStdioTransport`. Provide
-// a stub Platform via the real PlatformContext so the hook doesn't crash.
 vi.mock('../context/PlatformContext', () => ({
-  usePlatform: () => ({ process: { createStdioTransport: () => ({}) } }),
+  usePlatform: () => ({}),
 }));
 
 // Import AFTER the mocks are registered.
@@ -79,7 +77,7 @@ describe('useAcpProvider — singleton lifecycle (StrictMode-safe)', () => {
   it('passes a restricted ACP host instead of the complete Platform object', () => {
     vi.mocked(createAcpProvider).mockClear();
     const { unmount } = renderHook(() => useAcpProvider({ agents: [] }));
-    expect(createAcpProvider).toHaveBeenCalledWith({ agents: [] }, expect.any(Function), null, {});
+    expect(createAcpProvider).toHaveBeenCalledWith({ agents: [] }, {});
     unmount();
   });
   it('does NOT destroy the provider on unmount', () => {

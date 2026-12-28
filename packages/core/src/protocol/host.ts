@@ -3,7 +3,6 @@ import type { AcpHost, HostElicitationResult, HostRequestContext } from '../type
 export interface HostServices {
   agentId: string;
   host?: AcpHost;
-  terminalAuth?: boolean;
 }
 
 export function requestContext(services: HostServices, signal: AbortSignal, scope: { sessionId?: string; requestId?: string | number | null }): HostRequestContext {

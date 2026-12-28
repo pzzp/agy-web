@@ -444,7 +444,6 @@ export function useActions(bindings: ActionBinding[]): void {
       },
     }));
     return registerActions(wrapped);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registryKey]);
 
   // ALL actions are dispatched via the webview keydown listener. On desktop

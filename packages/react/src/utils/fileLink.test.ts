@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { linkifyFileUrls, parseFileLink } from './fileLink';
+import { parseFileLink } from './fileLink';
 
 describe('parseFileLink', () => {
   it('parses file:// URLs with line ranges and encoded characters', () => {
@@ -37,23 +37,5 @@ describe('parseFileLink', () => {
     expect(parseFileLink('http://localhost:3000/foo')).toBeNull();
     expect(parseFileLink('mailto:test@example.com')).toBeNull();
     expect(parseFileLink('#section-1')).toBeNull();
-  });
-});
-
-describe('linkifyFileUrls', () => {
-  it('turns bare file:// URLs in prose into Markdown links while sparing code and existing links', () => {
-    const input = [
-      'See file:///opt/acp-components/package.json#L12, and [link](file:///a.ts).',
-      'Inline `file:///ignored.ts` stays text.',
-      '```bash',
-      'echo file:///also-ignored.ts',
-      '```',
-    ].join('\n');
-
-    const output = linkifyFileUrls(input);
-    expect(output).toContain('[file:///opt/acp-components/package.json#L12](file:///opt/acp-components/package.json#L12),');
-    expect(output).toContain('[link](file:///a.ts)');
-    expect(output).toContain('`file:///ignored.ts`');
-    expect(output).toContain('echo file:///also-ignored.ts');
   });
 });

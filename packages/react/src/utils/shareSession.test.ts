@@ -36,6 +36,7 @@ describe('extractShareableBlocksFromMessages & buildSharedMessagesFromBlocks', (
     {
       id: 'u1',
       role: 'user',
+      timestamp: 1000,
       parts: [
         {
           type: 'content',
@@ -49,6 +50,7 @@ describe('extractShareableBlocksFromMessages & buildSharedMessagesFromBlocks', (
     {
       id: 'a1',
       role: 'agent',
+      timestamp: 2000,
       parts: [
         { type: 'thought', thought: [{ type: 'text', text: 'internal thinking' }] },
         {
@@ -75,11 +77,13 @@ describe('extractShareableBlocksFromMessages & buildSharedMessagesFromBlocks', (
     {
       id: 'u2',
       role: 'user',
+      timestamp: 3000,
       parts: [{ type: 'content', content: [{ type: 'text', text: 'Run checks' }] }],
     },
     {
       id: 'a2',
       role: 'agent',
+      timestamp: 4000,
       parts: [
         { type: 'thought', thought: [{ type: 'text', text: 'tool-only turn' }] },
         {

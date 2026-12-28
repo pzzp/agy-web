@@ -1,9 +1,9 @@
 export { AcpClient } from './client/AcpClient';
-export type { SessionUpdateHandler, PermissionHandler, StdioTransportFactory, TerminalAuthFactory } from './client/AcpClient';
-export { HttpTransport, WebSocketTransport } from './transport';
-export type { AcpTransport, AcpWireStream, StdioTransportOptions } from './transport';
+export type { PermissionHandler } from './client/AcpClient';
+export { WebSocketTransport } from './transport';
+export type { AcpTransport, AcpWireStream } from './transport';
 export type { AcpProtocolPreference, AcpProtocolVersion, ProtocolAdapter } from './protocol';
-export type { ProtocolSessionNotification, SessionEventHandler } from './protocol/types';
+export type { SessionEventHandler } from './protocol/types';
 export type * from './types/domain';
 export type * from './types/host';
 export type { PromptResult, PromptSubmission, SubmissionState, ForegroundState } from './types';
@@ -123,7 +123,5 @@ export type {
   PlatformKind,
   PlatformOS,
   PlatformStorage,
-  UpdaterState,
-  UpdaterStatus,
 } from './types';
 export { RequestError } from './types';

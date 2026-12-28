@@ -6,7 +6,6 @@ export type {
   NormalizedInitializeResult,
   PermissionHandler,
   ProtocolAdapter,
-  SessionUpdateHandler,
   NormalizedPermissionRequest,
-  ProtocolSessionNotification,
+  SessionEventHandler,
 } from './types';

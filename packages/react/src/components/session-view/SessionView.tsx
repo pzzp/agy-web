@@ -229,28 +229,6 @@ export function SessionView({
   // Derive the cwd of the workspace holding the active session
   const cwd = useActiveCwd(sessionId);
 
-  // Maintain backwards compatibility with legacy CustomEvent dispatchers
-  useEffect(() => {
-    const onToggleTerminal = () => {
-      if (hasWebTerminal) toggleTerminal();
-    };
-    const onTogglePanel = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ tab?: string }>).detail;
-      if (detail?.tab) {
-        setOpen(true);
-        handleActiveTabChange(detail.tab);
-      } else {
-        setOpen(!isOpen);
-      }
-    };
-    window.addEventListener('acp:toggle-terminal', onToggleTerminal);
-    window.addEventListener('acp:toggle-panel', onTogglePanel);
-    return () => {
-      window.removeEventListener('acp:toggle-terminal', onToggleTerminal);
-      window.removeEventListener('acp:toggle-panel', onTogglePanel);
-    };
-  }, [hasWebTerminal, isOpen, setOpen, handleActiveTabChange, toggleTerminal]);
-
   const showPanel = isOpen && hasPanelTabs;
 
   const rootCls = [styles.acpSessionView, className || '']

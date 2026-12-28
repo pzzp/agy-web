@@ -47,7 +47,7 @@ export class BunBridgeSocket implements BridgeSocket {
   on(event: 'message', listener: MessageListener): this;
   on(event: 'close', listener: CloseListener): this;
   on(event: 'error', listener: ErrorListener): this;
-  on(event: string, listener: (...args: any[]) => void): this {
+  on(event: string, listener: MessageListener | CloseListener | ErrorListener): this {
     if (event === 'message') this.messageListeners.add(listener as MessageListener);
     else if (event === 'close') this.closeListeners.add(listener as CloseListener);
     else if (event === 'error') this.errorListeners.add(listener as ErrorListener);

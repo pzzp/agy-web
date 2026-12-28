@@ -17,7 +17,6 @@ function Controlled({
   return (
     <ChatComposer
       availableCommands={rest.availableCommands}
-      history={rest.history}
       onSent={rest.onSent}
       onCancel={rest.onCancel}
       promptCapabilities={rest.promptCapabilities}
@@ -267,8 +266,8 @@ describe('ChatComposer', () => {
 });
 
 describe('ChatComposer — arrow keys preserve caret editing', () => {
-  it('does NOT hijack ArrowUp or ArrowDown to cycle prompt history', () => {
-    const { unmount } = render(<Controlled initial="draft text" history={['first', 'second']} />);
+  it('does NOT hijack ArrowUp or ArrowDown to overwrite draft text', () => {
+    const { unmount } = render(<Controlled initial="draft text" />);
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     fireEvent.keyDown(textarea, { key: 'ArrowUp' });
     expect(textarea.value).toBe('draft text');
@@ -277,8 +276,8 @@ describe('ChatComposer — arrow keys preserve caret editing', () => {
     unmount();
   });
 
-  it('does NOT overwrite empty composer on ArrowUp even when history is provided', () => {
-    const { unmount } = render(<Controlled history={['first', 'second']} />);
+  it('does NOT overwrite empty composer on ArrowUp', () => {
+    const { unmount } = render(<Controlled />);
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     fireEvent.keyDown(textarea, { key: 'ArrowUp' });
     expect(textarea.value).toBe('');
@@ -433,7 +432,6 @@ describe('ChatComposer — session isolation', () => {
         value="draft A"
         onChange={onChange}
         onSend={async () => {}}
-        history={['old prompt']}
         isStreaming={false}
       />,
     );
@@ -447,7 +445,6 @@ describe('ChatComposer — session isolation', () => {
         value="draft B"
         onChange={onChange}
         onSend={async () => {}}
-        history={['old prompt']}
         isStreaming={false}
       />,
     );

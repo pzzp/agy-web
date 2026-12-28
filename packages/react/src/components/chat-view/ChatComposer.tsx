@@ -96,9 +96,7 @@ export interface ChatComposerProps {
   promptCapabilities?: PromptCapabilities;
   /** Slash-command catalog; when empty the palette never opens. */
   availableCommands?: AvailableCommand[];
-  /** Prompt history (oldest → newest) for ↑/↓ recall at the first/last line. */
-  history?: string[];
-  /** Called after a successful send with the sent text (e.g. to record history). */
+  /** Called after a successful send with the sent text. */
   onSent?: (text: string) => void;
   /** Active workspace directory — enables `@` fuzzy file/folder mention autocomplete. */
   workspaceCwd?: string | null;

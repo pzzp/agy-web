@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { useStore } from 'zustand/react';
 import { useShallow } from 'zustand/shallow';
 import { createAcpProvider, acpStore } from '@acp-components/core';
-import type { MultiAgentProviderOptions, MultiAgentProviderInstance, AgentConfig, StdioTransportFactory, TerminalAuthFactory, ReconnectAgentOptions } from '@acp-components/core';
+import type { MultiAgentProviderOptions, MultiAgentProviderInstance, AgentConfig, ReconnectAgentOptions } from '@acp-components/core';
 import { usePlatform } from '../context/PlatformContext';
 import { createAcpHost } from '../utils/acpHost';
 
@@ -10,19 +10,10 @@ export function useAcpProvider(options: MultiAgentProviderOptions) {
   const providerRef = useRef<MultiAgentProviderInstance | null>(null);
   const [ready, setReady] = useState(false);
 
-  // Resolve the host stdio transport factory from Platform.process. A host
-  // that can't spawn a child process (e.g. web) omits the slice → `null` →
-  // `{ type: 'stdio' }` configs fail fast at connect. The AgentsPanel picker
-  // gates `stdio` on the same capability, so the two never disagree.
   const platform = usePlatform();
-  const processSlice = platform.process;
-  const stdioFactory: StdioTransportFactory | null =
-    processSlice?.createStdioTransport ? (options) => processSlice.createStdioTransport(options) : null;
-  const terminalAuthFactory: TerminalAuthFactory | null =
-    processSlice?.runTerminalAuth ? (options) => processSlice.runTerminalAuth!(options) : null;
 
   if (!providerRef.current) {
-    providerRef.current = createAcpProvider(options, stdioFactory, terminalAuthFactory, createAcpHost(platform));
+    providerRef.current = createAcpProvider(options, createAcpHost(platform));
   }
 
   useEffect(() => {
@@ -38,10 +29,7 @@ export function useAcpProvider(options: MultiAgentProviderOptions) {
     // React 18 StrictMode triggers as mount→unmount→mount in dev) would tear
     // down every agent connection, and because the ref is NOT cleared, the
     // remount would reuse the destroyed instance — leaving `getClient` dead and
-    // `ready` stale with no way to reconnect short of a full reload. Lifecycle
-    // teardown is the host app's responsibility (the provider lives for the
-    // whole app; a destroyed-on-unmount model only makes sense for a
-    // per-component provider, which this isn't).
+    // `ready` stale with no way to reconnect short of a full reload.
     return () => {
       unsub();
     };

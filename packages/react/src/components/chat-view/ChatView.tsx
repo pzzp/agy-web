@@ -37,7 +37,6 @@ import {
   useSessionQueuedMessages,
   useSessionPendingSteers,
   useSessionQueuePaused,
-  useSessionSubmissions,
   useSessionForegroundState,
   useSessionForegroundError,
   useSessionTerminals,
@@ -164,8 +163,6 @@ export interface ChatViewProps {
   agentIdOverride?: string | null;
   /** True when viewing a subagent session (enables direct messaging while hiding top-level-only actions like fork/new). */
   isSubagent?: boolean;
-  /** True when explicitly locking a subagent view to read-only (hides composer). */
-  readOnlySubagent?: boolean;
   /** When true, activates in-place multi-select share mode inside the conversation. */
   shareMode?: boolean;
   /** Called when the user exits in-place share selection mode. */
@@ -430,7 +427,6 @@ export function ChatView({
   sessionTitleOverride,
   agentIdOverride,
   isSubagent = false,
-  readOnlySubagent = false,
   shareMode = false,
   onExitShareMode,
   editingShareId,
@@ -499,19 +495,17 @@ export function ChatView({
   const webCustomPrompt = workbenchUiStore((s) => s.webCustomPrompt);
   const webPromptAppend = useMemo(
     () =>
-      readOnlySubagent || isSubagent
+      isSubagent
         ? undefined
         : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt),
-    [readOnlySubagent, isSubagent, webRichPromptEnabled, webCustomPrompt],
+    [isSubagent, webRichPromptEnabled, webCustomPrompt],
   );
   const hostActivity = sessionActivityStore((s) => (sessionId ? s.bySession[sessionId] : undefined));
   const [interruptingSteer, setInterruptingSteer] = useState(false);
   const [confirmInterruptSteer, setConfirmInterruptSteer] = useState(false);
   const confirmInterruptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const submissions = useSessionSubmissions(sessionId);
   const foregroundState = useSessionForegroundState(sessionId);
   const foregroundError = useSessionForegroundError(sessionId);
-  const unconfirmedSubmissions = submissions.filter(({ state }) => state.status !== 'completed' && !(state.status === 'accepted' && state.echoed));
   const { send, steer, cancel, resumeQueue, interruptSteers } = usePrompt(
     sessionId,
     agentIdOverride,
@@ -534,7 +528,6 @@ export function ChatView({
   });
   const promptCapabilities: PromptCapabilities | undefined = agent?.capabilities?.promptCapabilities;
   const supportsFork = !!agent?.capabilities?.sessionCapabilities?.fork;
-  const usesReceipts = agent?.protocolVersion === 2;
   const mergedCommands = useMemo(() => {
     const map = new Map<string, { name: string; description: string; input?: { hint: string } | null }>();
     for (const c of availableCommands) {
@@ -661,17 +654,6 @@ export function ChatView({
     setSearchOpen(true);
     window.setTimeout(() => searchInputRef.current?.focus(), 0);
   }, [chatSearchRequest, sessionId]);
-
-  useEffect(() => {
-    const onOpenSearch = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ sessionId?: string }>).detail;
-      if (detail?.sessionId && detail.sessionId !== sessionId) return;
-      setSearchOpen(true);
-      window.setTimeout(() => searchInputRef.current?.focus(), 0);
-    };
-    window.addEventListener('acp:open-chat-search', onOpenSearch);
-    return () => window.removeEventListener('acp:open-chat-search', onOpenSearch);
-  }, [sessionId]);
 
   // Event-driven host background task refresh when standalone runtime bars are enabled
   // (driven by WS activity revision bumps and streaming transitions — zero timer polling).
@@ -861,8 +843,6 @@ export function ChatView({
   const {
     draft: composerValue,
     setDraft: setComposerValue,
-    history: composerHistory,
-    pushHistory,
     hydrated: composerHydrated,
   } = useComposerStorage(sessionId);
 
@@ -870,7 +850,7 @@ export function ChatView({
   // (switching to another session or unmounting ChatView) if the composer has no
   // text or attachments. Deferring to a microtask keeps React StrictMode mounts safe.
   useEffect(() => {
-    if (!sessionId || !isDraftSessionId(sessionId) || readOnlySubagent) return;
+    if (!sessionId || !isDraftSessionId(sessionId)) return;
     registerDraftMount(sessionId);
     return () => {
       unregisterDraftMount(sessionId);
@@ -878,7 +858,7 @@ export function ChatView({
         maybeDiscardEmptyDraft(sessionId);
       });
     };
-  }, [sessionId, readOnlySubagent]);
+  }, [sessionId]);
 
   const rounds = useRounds(messages, sessionId);
 
@@ -1243,7 +1223,7 @@ export function ChatView({
 
   // Selection-to-Quote: capture selected text inside the chat message list.
   const handleListMouseUp = useCallback(() => {
-    if (readOnlySubagent || shareMode || !sessionId) {
+    if (shareMode || !sessionId) {
       setQuoteSelection(null);
       return;
     }
@@ -1273,7 +1253,7 @@ export function ChatView({
     const top = Math.max(8, rect.top - wrapRect.top - 34);
     const left = Math.max(12, Math.min(wrapRect.width - 96, rect.left - wrapRect.left + rect.width / 2 - 40));
     setQuoteSelection({ text: text.slice(0, 1600), top, left });
-  }, [readOnlySubagent, shareMode, sessionId]);
+  }, [shareMode, sessionId]);
 
   const handleApplyQuote = useCallback(() => {
     if (!quoteSelection || !sessionId) return;
@@ -1288,7 +1268,7 @@ export function ChatView({
 
   const handleRetryRound = useCallback(
     (round: Round) => {
-      if (!sessionId || readOnlySubagent || !round.userMessage) return;
+      if (!sessionId || !round.userMessage) return;
       const blocks: ContentBlock[] = [];
       for (const part of round.userMessage.parts) {
         if (part.type === 'content') {
@@ -1299,7 +1279,7 @@ export function ChatView({
       syncScrollIntentOnSend();
       void send(blocks).catch(() => {});
     },
-    [sessionId, readOnlySubagent, send, syncScrollIntentOnSend],
+    [sessionId, send, syncScrollIntentOnSend],
   );
 
   // Anchor the hidden-round prefix on session switch / history load completion
@@ -1568,7 +1548,7 @@ export function ChatView({
 
   const handleForkAtRound = useCallback(
     async (round: Round, roundIdx: number) => {
-      if (!sessionId || readOnlySubagent || !round.userMessage) return;
+      if (!sessionId || !round.userMessage) return;
       if (loadedFromRound > 0) {
         await loadRoundRange(0);
       }
@@ -1587,12 +1567,12 @@ export function ChatView({
         console.error('Failed to fork before round:', err);
       }
     },
-    [sessionId, readOnlySubagent, loadedFromRound, loadRoundRange, branchSessionAtMessage, setActiveSession],
+    [sessionId, loadedFromRound, loadRoundRange, branchSessionAtMessage, setActiveSession],
   );
 
   const handleUnwindAtRound = useCallback(
     async (round: Round, roundIdx: number, promptText: string) => {
-      if (!sessionId || readOnlySubagent || !round.userMessage) return;
+      if (!sessionId || !round.userMessage) return;
       if (loadedFromRound > 0) {
         await loadRoundRange(0);
       }
@@ -1614,7 +1594,7 @@ export function ChatView({
         console.error('Failed to unwind to round:', err);
       }
     },
-    [sessionId, readOnlySubagent, loadedFromRound, loadRoundRange, branchSessionAtMessage, setActiveSession],
+    [sessionId, loadedFromRound, loadRoundRange, branchSessionAtMessage, setActiveSession],
   );
 
   const focusComposerEnd = useCallback((textLength: number) => {
@@ -1638,7 +1618,7 @@ export function ChatView({
   // Handle cross-component quote/insert requests targeting this session's composer.
   const composerInsert = workbenchUiStore((s) => s.composerInsert);
   useEffect(() => {
-    if (!composerInsert || readOnlySubagent || !sessionId || !composerHydrated) return;
+    if (!composerInsert || !sessionId || !composerHydrated) return;
     if (composerInsert.sessionId && composerInsert.sessionId !== sessionId) return;
     const { seq, text, mode } = composerInsert;
     workbenchUiStore.getState().clearComposerInsert(seq);
@@ -1652,7 +1632,7 @@ export function ChatView({
           : `${composerValue}${text}`;
     setComposerValue(nextValue);
     focusComposerEnd(nextValue.length);
-  }, [composerInsert, composerHydrated, readOnlySubagent, sessionId, composerValue, setComposerValue, focusComposerEnd]);
+  }, [composerInsert, composerHydrated, sessionId, composerValue, setComposerValue, focusComposerEnd]);
 
   const handleRecallQueuedFrom = useCallback(
     (queuedId: string) => {
@@ -1779,8 +1759,10 @@ export function ChatView({
       err: unknown,
     ) => {
       if (
-        usesReceipts ||
-        (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === -32800)
+        err &&
+        typeof err === 'object' &&
+        'code' in err &&
+        (err as { code?: unknown }).code === -32800
       ) {
         return;
       }
@@ -1822,7 +1804,7 @@ export function ChatView({
             : 'Failed to send message (connection lost); please retry',
       });
     },
-    [usesReceipts, isZh, setComposerValue],
+    [isZh, setComposerValue],
   );
 
   const materializeDraftAndSend = useCallback(
@@ -1966,11 +1948,8 @@ export function ChatView({
     const draftBlocks: ContentBlock[] = draftText
       ? [{ type: 'text', text: composerValue, _meta: null, annotations: null }]
       : [];
-    if (draftText) {
-      pushHistory(composerValue);
-    }
     void handleComposerSteer(draftBlocks);
-  }, [sessionId, composerValue, pushHistory, handleComposerSteer]);
+  }, [sessionId, composerValue, handleComposerSteer]);
 
   const handleComposerCancel = useCallback(() => {
     void cancel().catch((error: unknown) => console.error('ACP cancellation failed:', error));
@@ -2668,7 +2647,7 @@ export function ChatView({
       const actualRoundIdx = totalEarlierRoundsRef.current + localIndex;
       const isLastRound = actualRoundIdx === loadedFromRoundRef.current + roundsLengthRef.current - 1;
       const isSearchHit = activeMatchedRoundIdx === actualRoundIdx;
-      const canBranch = !readOnlySubagent && !isSubagent && !!agent;
+      const canBranch = !isSubagent && !!agent;
       const roundEvents = internalEventsByRound.get(actualRoundIdx) ?? [];
       const segments = interleaveRoundItems(round.agentMessages, roundEvents);
       let lastMessageSegmentIdx = -1;
@@ -2685,7 +2664,7 @@ export function ChatView({
           onNavigateFile={navigateFile}
           cwd={workspaceCwd}
           hideActions={shareMode}
-          onEdit={readOnlySubagent ? undefined : handleUserMessageEdit}
+          onEdit={handleUserMessageEdit}
           onForkHere={
             canBranch && actualRoundIdx > 0
               ? () => void handleForkAtRound(round, actualRoundIdx)
@@ -2741,7 +2720,6 @@ export function ChatView({
                   onRetry={
                     isLastRound &&
                     segIdx === lastMessageSegmentIdx &&
-                    !readOnlySubagent &&
                     round.userMessage
                       ? () => handleRetryRound(round)
                       : undefined
@@ -2755,7 +2733,6 @@ export function ChatView({
     },
     [
       activeMatchedRoundIdx,
-      readOnlySubagent,
       isSubagent,
       agent,
       internalEventsByRound,
@@ -3387,30 +3364,6 @@ export function ChatView({
             )}
           </div>
         )}
-        {usesReceipts && unconfirmedSubmissions.length > 0 && (
-          <div className={styles.acpChatQueue} aria-label={t('chat.submissions')}>
-            {unconfirmedSubmissions.map(({ id, content, state }) => (
-              <div key={id} className={styles.acpChatQueueItem} role="status">
-                <span className={styles.acpChatQueueText}>
-                  {extractQueuedPreview(content, { image: t('chat.queueImage'), file: t('chat.queueFile') })}
-                </span>
-                <span title={state.status === 'failed' ? state.error : undefined}>
-                  {t(state.status === 'disconnected' && state.receipt ? 'submission.disconnectedAccepted' : `submission.${state.status}`)}
-                </span>
-                {state.status !== 'pending' && state.status !== 'accepted' && (
-                  <button
-                    type="button"
-                    className={styles.acpChatQueueRemove}
-                    aria-label={t('submission.dismiss')}
-                    onClick={() => sessionId && sessionStore.getState().dismissSubmission(sessionId, id)}
-                  >
-                    <CloseOutlined />
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
         {(foregroundState === 'unknown' || foregroundState === 'unconfirmed') && <div role="status">{t('chat.activityUnconfirmed')}</div>}
         {foregroundError && <div role="alert">{foregroundError}</div>}
         {showRuntimeBars && !isLoadingHistory && plan.length > 0 && (
@@ -3548,29 +3501,6 @@ export function ChatView({
                 </div>
               </div>
             )}
-          </div>
-        ) : readOnlySubagent ? (
-          <div className={styles.acpReadOnlyBanner} role="status">
-            <div className={styles.acpChatFooterLeft}>
-              <span>
-                {isZh
-                  ? '正在查看子代理对话记录（只读）'
-                  : 'Viewing subagent transcript (read-only)'}
-              </span>
-              {workspaceCwd && (
-                <button
-                  type="button"
-                  className={styles.acpChatFooterCwd}
-                  onClick={() => void handleCopyCwd()}
-                  title={isZh ? `工作目录：${workspaceCwd}（点击复制）` : `CWD: ${workspaceCwd} (click to copy)`}
-                  aria-label={isZh ? `复制工作目录 ${workspaceCwd}` : `Copy CWD ${workspaceCwd}`}
-                >
-                  <FolderOutlined className={styles.acpChatFooterCwdIcon} />
-                  <span className={styles.acpChatFooterCwdText}>{workspaceCwd}</span>
-                </button>
-              )}
-            </div>
-            <UsageBar sessionId={sessionId} readOnly={readOnlySubagent} />
           </div>
         ) : (
           <>
@@ -3735,7 +3665,7 @@ export function ChatView({
               steerTriggerRef={composerSteerRef}
               queuedCount={queuedMessages.length}
               onCancel={handleComposerCancel}
-              isStreaming={isStreaming || usesReceipts && submissions.some(({ state }) => state.status === 'pending')}
+              isStreaming={isStreaming}
               allowSendWhileStreaming={true}
               disabled={!sessionId || agent?.status === 'disconnected'}
               placeholder={
@@ -3747,8 +3677,6 @@ export function ChatView({
               }
               promptCapabilities={promptCapabilities}
               availableCommands={mergedCommands}
-              history={composerHistory}
-              onSent={pushHistory}
               workspaceCwd={workspaceCwd}
               toolbarLeft={
                 <>
@@ -3783,7 +3711,7 @@ export function ChatView({
                   )}
                 </>
               }
-              toolbarRight={<UsageBar sessionId={sessionId} readOnly={readOnlySubagent} />}
+              toolbarRight={<UsageBar sessionId={sessionId} />}
             />
           </>
         )}

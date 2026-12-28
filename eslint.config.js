@@ -5,15 +5,19 @@ import reactHooks from 'eslint-plugin-react-hooks';
 export default tseslint.config(
   {
     // Global ignores — generated output and node_modules.
-    ignores: ['**/dist/**', '**/node_modules/**', '**/.vite/**', 'examples/tauri/src-tauri/target/**'],
+    ignores: ['**/dist/**', '**/node_modules/**', '**/.vite/**'],
   },
 
   js.configs.recommended,
   ...tseslint.configs.recommended,
 
   {
-    // Lint only the package source (matches the root `lint` script target).
-    files: ['packages/*/src/**/*.{ts,tsx}'],
+    // Lint package, server, and app sources (matches the root `lint` script target).
+    files: [
+      'packages/*/src/**/*.{ts,tsx}',
+      'examples/server/src/**/*.ts',
+      'apps/agy-web/src/**/*.ts',
+    ],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'module',
@@ -25,6 +29,8 @@ export default tseslint.config(
       ...reactHooks.configs.recommended.rules,
       // The codebase uses console.log/error for provider lifecycle logging.
       'no-console': 'off',
+      // Allow empty catch blocks (ES2019 optional catch binding) while still catching empty if/else blocks.
+      'no-empty': ['error', { allowEmptyCatch: true }],
       // Allow unused vars/args/caught-errors prefixed with _.
       '@typescript-eslint/no-unused-vars': [
         'error',

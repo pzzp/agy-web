@@ -24,7 +24,6 @@ import type {
   PermissionHandler,
   ProtocolAdapter,
   SessionEventHandler,
-  SessionUpdateHandler,
 } from '../types';
 import type { ContentBlock, McpServer, SessionCreated, SessionSetup } from '../../types';
 import type { HostServices } from '../host';
@@ -33,7 +32,6 @@ import { normalizeAuth, normalizeCapabilities, normalizeUpdate, toContent, toMcp
 
 export interface V1AdapterOptions {
   stream: Stream;
-  onSessionUpdate: SessionUpdateHandler;
   onSessionEvent?: SessionEventHandler;
   onPermission: PermissionHandler;
   services?: HostServices;
@@ -51,7 +49,6 @@ export class V1Adapter implements ProtocolAdapter {
       .onNotification(methods.client.session.update, (ctx) => {
         const notification = { ...ctx.params, protocolVersion: 1 as const };
         options.onSessionEvent?.({ sessionId: notification.sessionId, update: normalizeUpdate(notification.update), raw: { protocolVersion: 1, value: notification } });
-        options.onSessionUpdate(notification);
       })
       .onNotification(
         '_acp/prompt_finished',
@@ -90,7 +87,6 @@ export class V1Adapter implements ProtocolAdapter {
             update: { type: 'unhandled', name: '_acp_permission_resolved', data: ctx.params },
             raw: { protocolVersion: 1, value: notification },
           });
-          options.onSessionUpdate(notification as never);
         },
       )
       .onNotification(

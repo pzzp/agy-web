@@ -1,12 +1,10 @@
-import type * as V1 from '@agentclientprotocol/sdk/unstable';
-import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { ContentBlock, Implementation, InitializeResult, McpServer, PermissionOption,
   PermissionResponse, PromptResult, SessionCreated, SessionEvent, SessionPage, SessionSetup,
   ToolCallUpdate, WithMetadata } from '../types';
 
-export type AcpProtocolVersion = 1 | 2;
-/** Explicit wire protocol selection; connections never probe or downgrade. */
-export type AcpProtocolPreference = 'v1' | 'v2';
+export type AcpProtocolVersion = 1;
+/** Explicit wire protocol selection (AGY Web targets ACP v1). */
+export type AcpProtocolPreference = 'v1';
 
 /** The JSON-RPC stream shared by all transports and protocol adapters. */
 export interface AcpWireStream {
@@ -34,26 +32,9 @@ export interface NormalizedPermissionRequest {
   _meta?: Record<string, unknown> | null;
 }
 
-export type ProtocolSessionNotification = {
-  sessionId: string;
-  update: V1.SessionNotification['update'];
-  protocolVersion: 1;
-  _meta?: Record<string, unknown> | null;
-} | {
-  sessionId: string;
-  update: V2.SessionUpdate;
-  protocolVersion: 2;
-  _meta?: Record<string, unknown> | null;
-};
-
 export interface ProtocolAdapter {
   readonly version: AcpProtocolVersion;
   readonly signal: AbortSignal;
-  readonly v2?: V2.ClientContext;
-  readonly v2Capabilities?: V2.AgentCapabilities | null;
-  hasPendingPrompt?(sessionId: string): boolean;
-  isSessionRunning?(sessionId: string): boolean;
-  waitUntilIdle?(sessionId: string): Promise<void>;
 
   initialize(
     clientInfo?: Implementation,
@@ -75,7 +56,6 @@ export interface ProtocolAdapter {
   close(): void;
 }
 
-export type SessionUpdateHandler = (notification: ProtocolSessionNotification) => void;
 export type SessionEventHandler = (event: SessionEvent) => void;
 
 export type PermissionHandler = (

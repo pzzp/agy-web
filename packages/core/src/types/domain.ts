@@ -174,9 +174,9 @@ export interface Subagent extends WithMetadata {
   canCancel?: boolean;
 }
 
-export interface ProtocolSource { protocolVersion: 1 | 2; value: unknown }
+export interface ProtocolSource { protocolVersion: 1; value: unknown }
 export interface InitializeResult extends WithMetadata {
-  protocolVersion: 1 | 2;
+  protocolVersion: 1;
   agentInfo: Implementation;
   capabilities: AgentCapabilities | null;
   authMethods: AuthMethod[];

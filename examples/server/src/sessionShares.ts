@@ -330,11 +330,6 @@ export async function listSessionShares(sessionId?: string): Promise<SessionShar
   return filtered.filter((item) => existsSync(getSnapshotPath(item.shareId)));
 }
 
-export function hasSessionShare(shareId: string): boolean {
-  if (!isValidShareId(shareId)) return false;
-  return existsSync(getSnapshotPath(shareId));
-}
-
 function escapeHtmlText(text: string): string {
   return text
     .replace(/&/g, '&amp;')

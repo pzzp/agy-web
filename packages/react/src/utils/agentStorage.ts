@@ -31,36 +31,17 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function isStringRecord(value: unknown): value is Record<string, string> {
-  return isRecord(value) && Object.values(value).every((entry) => typeof entry === 'string');
-}
-
 function parseTransport(value: unknown): StoredTransport | null {
   if (!isRecord(value)) return null;
-  if (value.type === 'stdio') {
-    if (!isNonEmptyString(value.command)) return null;
-    if (value.args !== undefined && (!Array.isArray(value.args) || !value.args.every((arg) => typeof arg === 'string'))) return null;
-    if (value.env !== undefined && !isStringRecord(value.env)) return null;
-    return {
-      type: 'stdio', command: value.command,
-      ...(value.args !== undefined && { args: [...value.args as string[]] }),
-      ...(value.env !== undefined && { env: { ...value.env as Record<string, string> } }),
-    };
-  }
-  if (value.type !== 'http' && value.type !== 'websocket') return null;
+  if (value.type !== 'websocket') return null;
   if (!isNonEmptyString(value.url)) return null;
   try {
     const url = new URL(value.url);
-    const schemes = value.type === 'http' ? ['http:', 'https:'] : ['ws:', 'wss:'];
-    if (!schemes.includes(url.protocol) || !url.hostname) return null;
+    if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') || !url.hostname) return null;
   } catch {
     return null;
   }
-  if (value.type === 'websocket') return { type: 'websocket', url: value.url };
-  if (value.headers !== undefined && !isStringRecord(value.headers)) return null;
-  return { type: 'http', url: value.url,
-    ...(value.headers !== undefined && { headers: { ...value.headers as Record<string, string> } }),
-  };
+  return { type: 'websocket', url: value.url };
 }
 
 function isJsonValue(value: unknown, ancestors = new Set<object>()): boolean {
@@ -88,7 +69,7 @@ function parseClientInfo(value: unknown): Implementation | null {
 function parseAgent(value: unknown, allowLegacy: boolean): StoredAgentConfig | null {
   if (!isRecord(value) || !isNonEmptyString(value.id) || !isNonEmptyString(value.name)) return null;
   const protocol = value.protocol === undefined && allowLegacy ? 'v1' : value.protocol;
-  if (protocol !== 'v1' && protocol !== 'v2') return null;
+  if (protocol !== 'v1') return null;
   const transport = parseTransport(value.transport);
   if (!transport) return null;
   const clientInfo = value.clientInfo === undefined ? undefined : parseClientInfo(value.clientInfo);

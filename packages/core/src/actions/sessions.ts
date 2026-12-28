@@ -174,18 +174,13 @@ export function flushSessionChunkBatcher(sessionId: SessionId): void {
   }
 }
 
-function applySessionSetup(client: AcpClient, sessionId: SessionId, response: {
+function applySessionSetup(sessionId: SessionId, response: {
   configOptions?: SessionConfigOption[] | null;
   availableCommands?: AvailableCommand[] | null;
 }): void {
   const store = sessionStore.getState();
-  if (client.protocolVersion === 2) {
-    store.setConfigOptions(sessionId, response.configOptions ?? []);
-    store.setAvailableCommands(sessionId, response.availableCommands ?? []);
-  } else {
-    if (response.configOptions) store.setConfigOptions(sessionId, response.configOptions);
-    if (response.availableCommands) store.setAvailableCommands(sessionId, response.availableCommands);
-  }
+  if (response.configOptions) store.setConfigOptions(sessionId, response.configOptions);
+  if (response.availableCommands) store.setAvailableCommands(sessionId, response.availableCommands);
 }
 
 /**
@@ -248,7 +243,7 @@ export async function createSession(
   const meta: SessionMeta = { id: res.sessionId, cwd, agentId, loaded: true };
   acpStore.getState().addSession(meta);
   sessionStore.getState().ensureSession(res.sessionId);
-  applySessionSetup(client, res.sessionId, res);
+  applySessionSetup(res.sessionId, res);
   applySyncCursorFromMeta(res.sessionId, res._meta);
   cacheAgentConfigOptions(agentId, res.configOptions);
   cacheAgentCommands(agentId, res.availableCommands);
@@ -277,7 +272,7 @@ export async function forkSession(client: AcpClient, sourceSessionId: SessionId)
   };
   acpStore.getState().addSession(meta);
   sessionStore.getState().ensureSession(res.sessionId);
-  applySessionSetup(client, res.sessionId, res);
+  applySessionSetup(res.sessionId, res);
   applySyncCursorFromMeta(res.sessionId, res._meta);
   cacheAgentConfigOptions(sourceMeta.agentId, res.configOptions);
   cacheAgentCommands(sourceMeta.agentId, res.availableCommands);
@@ -410,7 +405,7 @@ export async function branchSessionAtMessage(
 
   acpStore.getState().addSession(branchedMeta);
   sessionStore.getState().ensureSession(res.sessionId);
-  applySessionSetup(client, res.sessionId, res);
+  applySessionSetup(res.sessionId, res);
   cacheAgentConfigOptions(sourceMeta.agentId, res.configOptions);
   cacheAgentCommands(sourceMeta.agentId, res.availableCommands);
 
@@ -476,7 +471,6 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
   resetSessionUpdateHooks(sessionId);
   flushSessionChunkBatcher(sessionId);
   sessionStore.getState().resetSessionForReload(sessionId, { isLoadingHistory: true });
-  if (client.protocolVersion === 2) sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
 
   const promise = (async (): Promise<boolean> => {
     let succeeded = false;
@@ -485,7 +479,7 @@ export async function loadSession(client: AcpClient, sessionId: SessionId, cwd: 
       // If a newer loadSession call superseded this one (e.g. reconnect), do
       // not clobber the newer load's state or clear its `isLoadingHistory`.
       if (sessionLoadSeq.get(sessionId) !== seq) return false;
-      applySessionSetup(client, sessionId, res);
+      applySessionSetup(sessionId, res);
       const meta = (res as { _meta?: Record<string, unknown> } | undefined)?._meta;
       applySyncCursorFromMeta(sessionId, meta);
       if (meta?.acpActivePrompt === true) {
@@ -658,9 +652,6 @@ export async function loadTailSession(
   resetSessionUpdateHooks(sessionId);
   flushSessionChunkBatcher(sessionId);
   sessionStore.getState().resetSessionForReload(sessionId, { isLoadingHistory: true });
-  if (client.protocolVersion === 2) {
-    sessionStore.getState().setForegroundState(sessionId, 'unconfirmed');
-  }
 
   const promise = (async (): Promise<boolean> => {
     let succeeded = false;
@@ -681,7 +672,7 @@ export async function loadTailSession(
       const availableCommands = Array.isArray(res.availableCommands)
         ? (res.availableCommands as AvailableCommand[])
         : undefined;
-      applySessionSetup(client, sessionId, { configOptions, availableCommands });
+      applySessionSetup(sessionId, { configOptions, availableCommands });
 
       if (
         typeof res.epoch === 'string' &&

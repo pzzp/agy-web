@@ -271,10 +271,10 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
   });
 
   // Gzip static asset cache
-  const gzipCache = new Map<string, Uint8Array>();
+  const gzipCache = new Map<string, Uint8Array<ArrayBuffer>>();
   const MAX_GZIP_CACHE = 64;
 
-  function cacheGzip(key: string, raw: Uint8Array): Uint8Array {
+  function cacheGzip(key: string, raw: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
     const cached = gzipCache.get(key);
     if (cached) return cached;
     const compressed = new Uint8Array(gzipSync(raw, { level: 6 }));

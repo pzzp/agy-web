@@ -4,7 +4,7 @@ import { elicit, requestContext, type HostServices } from '../host';
 
 export function bindHost(app: acp.ClientApp, services: HostServices): acp.ClientCapabilities {
   const { host } = services;
-  const capabilities: acp.ClientCapabilities = { auth: { terminal: services.terminalAuth === true } };
+  const capabilities: acp.ClientCapabilities = { auth: { terminal: false } };
   const fs = host?.fs;
   if (fs) {
     capabilities.fs = { readTextFile: true, writeTextFile: typeof fs.writeFileContent === 'function' };

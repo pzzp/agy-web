@@ -3,9 +3,7 @@ import type { PlatformStorage, SessionId } from '@acp-components/core';
 import { usePlatform } from '../context/PlatformContext';
 
 const DRAFTS_KEY = 'composer-drafts';
-const HISTORY_KEY = 'composer-history';
 const LOCAL_FALLBACK_DRAFTS_KEY = 'acp:composer:composer-drafts';
-const HISTORY_LIMIT = 50;
 const SAVE_DEBOUNCE_MS = 500;
 
 export interface ComposerAttachedFile {
@@ -31,27 +29,15 @@ export function createAttachedFile(
 }
 
 // Module-level caches shared across hook instances (drafts survive view
-// switches, history survives session switches, attachments stay isolated per session).
+// switches; attachments stay isolated per session).
 let draftsCache: Record<string, string> = {};
 const dirtyDraftKeys = new Set<string>();
-let historyCache: string[] = [];
-let preHydrateHistoryCount = 0;
 let isHydrated = false;
 let hydratePromise: Promise<void> | null = null;
 let globalDraftTimer: ReturnType<typeof setTimeout> | null = null;
 let hasPendingDraftFlush = false;
 let lastStorageRef: PlatformStorage | null = null;
 const sessionAttachmentsCache = new Map<string, ComposerAttachedFile[]>();
-
-function mergeHistory(base: string[], extra: string[]): string[] {
-  const merged: string[] = [];
-  for (const item of [...base, ...extra]) {
-    if (typeof item !== 'string' || !item.trim()) continue;
-    if (merged.length > 0 && merged[merged.length - 1] === item) continue;
-    merged.push(item);
-  }
-  return merged.length > HISTORY_LIMIT ? merged.slice(merged.length - HISTORY_LIMIT) : merged;
-}
 
 function flushDraftsNow(storage?: PlatformStorage | null, syncFallback = false): void {
   if (globalDraftTimer !== null) {
@@ -96,12 +82,8 @@ function hydrate(storage: PlatformStorage): Promise<void> {
   lastStorageRef = storage;
   if (!hydratePromise) {
     hydratePromise = (async () => {
-      const [rawDrafts, rawHistory] = await Promise.all([
-        storage.getItem(DRAFTS_KEY).catch(() => null),
-        storage.getItem(HISTORY_KEY).catch(() => null),
-      ]);
+      const rawDrafts = await storage.getItem(DRAFTS_KEY).catch(() => null);
 
-      // Separate try/catch blocks so corrupt drafts JSON never wipes history and vice versa.
       const parsedDrafts: Record<string, string> = {};
       if (rawDrafts) {
         try {
@@ -118,20 +100,6 @@ function hydrate(storage: PlatformStorage): Promise<void> {
         }
       }
 
-      let parsedHistory: string[] = [];
-      if (rawHistory) {
-        try {
-          const arr = JSON.parse(rawHistory);
-          if (Array.isArray(arr)) {
-            parsedHistory = arr.filter(
-              (v): v is string => typeof v === 'string' && v.trim().length > 0,
-            );
-          }
-        } catch {
-          // Ignore corrupt history payload
-        }
-      }
-
       // Merge remote drafts with any early edits/clears that landed before hydration settled.
       const mergedDrafts: Record<string, string> = { ...parsedDrafts };
       for (const key of dirtyDraftKeys) {
@@ -144,20 +112,10 @@ function hydrate(storage: PlatformStorage): Promise<void> {
       }
       dirtyDraftKeys.clear();
       draftsCache = mergedDrafts;
-
-      // Merge stored history with any prompts sent before hydration settled.
-      const earlyHistory = historyCache;
-      const hadEarlyHistory = preHydrateHistoryCount > 0;
-      preHydrateHistoryCount = 0;
-      historyCache = mergeHistory(parsedHistory, earlyHistory);
-
       isHydrated = true;
 
       if (hasPendingDraftFlush) {
         flushDraftsNow(storage, false);
-      }
-      if (hadEarlyHistory) {
-        void storage.setItem(HISTORY_KEY, JSON.stringify(historyCache)).catch(() => {});
       }
     })();
   }
@@ -225,8 +183,6 @@ export function __resetComposerStorageForTests(): void {
   }
   draftsCache = {};
   dirtyDraftKeys.clear();
-  historyCache = [];
-  preHydrateHistoryCount = 0;
   isHydrated = false;
   hydratePromise = null;
   hasPendingDraftFlush = false;
@@ -235,16 +191,11 @@ export function __resetComposerStorageForTests(): void {
 }
 
 /**
- * Per-session composer persistence: draft text + prompt history.
- *
- * - Drafts are keyed by sessionId and auto-saved to `platform.storage('composer')`.
- * - History keeps the last 50 sent prompts (oldest → newest) for ↑/↓ recall.
+ * Per-session composer draft persistence backed by `platform.storage('composer')`.
  */
 export function useComposerStorage(sessionId: SessionId | null): {
   draft: string;
   setDraft: (value: string) => void;
-  history: string[];
-  pushHistory: (text: string) => void;
   hydrated: boolean;
 } {
   const { storage } = usePlatform();
@@ -254,7 +205,6 @@ export function useComposerStorage(sessionId: SessionId | null): {
   const [draft, setDraftState] = useState(() =>
     sessionId ? (draftsCache[sessionId] ?? '') : '',
   );
-  const [history, setHistory] = useState<string[]>(() => historyCache);
   const [hydrated, setHydrated] = useState(() => isHydrated);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
@@ -277,7 +227,6 @@ export function useComposerStorage(sessionId: SessionId | null): {
         if (cancelled) return;
         const sid = sessionIdRef.current;
         setDraftState(sid ? (draftsCache[sid] ?? '') : '');
-        setHistory(historyCache);
         setHydrated(true);
       })
       .catch(() => {
@@ -326,27 +275,5 @@ export function useComposerStorage(sessionId: SessionId | null): {
     [sessionId, composerStorage],
   );
 
-  const pushHistory = useCallback(
-    (text: string) => {
-      if (!text.trim()) return;
-      const prev = historyCache;
-      // Skip duplicates at the tail.
-      if (prev.length > 0 && prev[prev.length - 1] === text) {
-        setHistory(prev);
-        return;
-      }
-      const next = [...prev, text];
-      if (next.length > HISTORY_LIMIT) next.shift();
-      historyCache = next;
-      setHistory(next);
-      if (isHydrated) {
-        composerStorage.setItem(HISTORY_KEY, JSON.stringify(next)).catch(() => {});
-      } else {
-        preHydrateHistoryCount += 1;
-      }
-    },
-    [composerStorage],
-  );
-
-  return { draft: syncedDraft, setDraft, history, pushHistory, hydrated };
+  return { draft: syncedDraft, setDraft, hydrated };
 }

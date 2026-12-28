@@ -151,7 +151,7 @@ export function AcpProvider({
     }
   }, [initialTheme, setTheme]);
 
-  const settingsValue = useMemo(() => ({ theme, setTheme }), [theme]);
+  const settingsValue = useMemo(() => ({ theme, setTheme }), [theme, setTheme]);
 
   // AcpContext carries ONLY agent data-layer values. Native capabilities
   // (file open, file content read, directory pickers, …) live on Platform and

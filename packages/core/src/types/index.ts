@@ -99,8 +99,6 @@ export interface AcpClientConfig {
 }
 
 export type TransportConfig =
-  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
-  | { type: 'http'; url: string; headers?: Record<string, string> }
   | { type: 'websocket'; url: string }
   | { type: 'custom'; transport: AcpTransport };
 
@@ -254,25 +252,4 @@ export interface PlatformStorage {
   removeItem(key: string): Promise<void>;
   /** Optional synchronous read for init-time lookups; may be omitted. */
   getItemSync?(key: string): string | null;
-}
-
-/** Lifecycle status of an auto-updater */
-export type UpdaterStatus =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'installing'
-  | 'ready'
-  | 'error';
-
-/** Snapshot of the auto-updater's current state */
-export interface UpdaterState {
-  status: UpdaterStatus;
-  /** Version available/installed, when known */
-  version?: string;
-  /** Error message when `status === 'error'` */
-  error?: string;
-  /** Download/install progress in the range 0..1, when applicable */
-  progress?: number;
 }

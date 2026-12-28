@@ -11,35 +11,16 @@ import type {
   PermissionResponse,
   McpServer,
 } from '../types';
-import { HttpTransport, WebSocketTransport } from '../transport';
-import type { AcpTransport, StdioTransportOptions } from '../transport';
+import { WebSocketTransport } from '../transport';
+import type { AcpTransport } from '../transport';
 import type { ConnectionStatus, TransportConfig, PromptResult } from '../types';
 import type { Skill } from '../store/skillStore';
 import { ProtocolConnection } from '../protocol';
-import type { AcpProtocolPreference, AcpProtocolVersion, NormalizedPermissionRequest, ProtocolSessionNotification } from '../protocol';
-import type * as V2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import type { AcpProtocolPreference, AcpProtocolVersion, NormalizedPermissionRequest } from '../protocol';
 import type { SessionEventHandler } from '../protocol/types';
 
 export type { McpServer } from '../types';
 
-/**
- * Host-injected factory that turns a stdio spawn config into a concrete
- * `AcpTransport`. core does not own a stdio spawn implementation (spawning a
- * child process is a host-native capability a browser cannot back), so a host
- * provides this via `Platform.process.createStdioTransport`; the React
- * `AcpProvider` resolves it and injects it through `createAcpProvider`. When
- * unset, a `{ type: 'stdio' }` config fails fast at connect time.
- */
-export type StdioTransportFactory = (options: StdioTransportOptions) => AcpTransport;
-
-/** Host-native runner for ACP terminal authentication. */
-export type TerminalAuthFactory = (options: {
-  command: string;
-  args?: string[];
-  env?: Record<string, string>;
-}) => Promise<void>;
-
-export type SessionUpdateHandler = (update: ProtocolSessionNotification) => void;
 export type PermissionHandler = (request: NormalizedPermissionRequest, signal?: AbortSignal) => Promise<PermissionResponse>;
 
 /**
@@ -118,23 +99,8 @@ function normalizeSkill(raw: Record<string, unknown>): Skill {
   return skill;
 }
 
-function createTransport(
-  config: TransportConfig,
-  stdioFactory: StdioTransportFactory | null,
-): AcpTransport {
+function createTransport(config: TransportConfig): AcpTransport {
   switch (config.type) {
-    case 'stdio':
-      if (!stdioFactory) {
-        // No host stdio capability was injected (e.g. a web platform that cannot
-        // spawn a process). Fail fast here rather than inside a baked-in spawn
-        // — the host must provide `Platform.process.createStdioTransport`.
-        throw new Error(
-          'stdio transport requires a host-provided factory (Platform.process.createStdioTransport); none was injected.',
-        );
-      }
-      return stdioFactory({ command: config.command, args: config.args, env: config.env });
-    case 'http':
-      return new HttpTransport({ url: config.url, headers: config.headers });
     case 'websocket':
       return new WebSocketTransport({ url: config.url });
     case 'custom':
@@ -156,7 +122,6 @@ export class AcpClient {
   private _clientInfo: Implementation | undefined = undefined;
   private protocolPreference: AcpProtocolPreference = 'v1';
 
-  private sessionUpdateHandlers = new Set<SessionUpdateHandler>();
   private sessionEventHandlers = new Set<SessionEventHandler>();
   private permissionHandler: PermissionHandler | null = null;
   private statusHandlers = new Set<(status: ConnectionStatus) => void>();
@@ -168,30 +133,8 @@ export class AcpClient {
    * `undefined` after `this.connection` is cleared.
    */
   private disconnectController: AbortController | null = null;
-  /**
-   * Host-injected stdio transport factory (`Platform.process.createStdioTransport`).
-   * Resolved by the React `AcpProvider` and injected before `connect()`. `null`
-   * means the host cannot spawn a process — a `{ type: 'stdio' }` config then
-   * throws in `createTransport`.
-   */
-  private stdioFactory: StdioTransportFactory | null = null;
-  private terminalAuthFactory: TerminalAuthFactory | null = null;
-  private authMethods: import('../types').AuthMethod[] = [];
 
   constructor(private readonly host: AcpHost = {}, private readonly agentId = '') {}
-
-  /**
-   * Inject the host stdio transport factory. Called once by the provider before
-   * connecting each agent; subsequent calls replace the previous factory (used
-   * when the host swaps its `Platform` capability set at runtime).
-   */
-  setStdioTransportFactory(factory: StdioTransportFactory | null): void {
-    this.stdioFactory = factory;
-  }
-
-  setTerminalAuthFactory(factory: TerminalAuthFactory | null): void {
-    this.terminalAuthFactory = factory;
-  }
 
   get status(): ConnectionStatus {
     return this._status;
@@ -222,23 +165,6 @@ export class AcpClient {
     return this.connection?.signal ?? this.disconnectController?.signal;
   }
 
-  /** Native draft-v2 API, including typed requests for optional capabilities. */
-  get v2(): V2.ClientContext | null {
-    return this._status === 'connected' ? this.connection?.current.v2 ?? null : null;
-  }
-
-  get v2Capabilities(): V2.AgentCapabilities | null {
-    return this._status === 'connected' ? this.connection?.current.v2Capabilities ?? null : null;
-  }
-
-  hasPendingPrompt(sessionId: string): boolean {
-    return this.connection?.current.hasPendingPrompt?.(sessionId) ?? false;
-  }
-
-  isSessionRunning(sessionId: string): boolean {
-    return this.connection?.current.isSessionRunning?.(sessionId) ?? false;
-  }
-
   private setStatus(status: ConnectionStatus): void {
     this._status = status;
     for (const h of this.statusHandlers) h(status);
@@ -267,12 +193,7 @@ export class AcpClient {
     return () => this.closeHandlers.delete(handler);
   }
 
-  onSessionUpdate(handler: SessionUpdateHandler): () => void {
-    this.sessionUpdateHandlers.add(handler);
-    return () => this.sessionUpdateHandlers.delete(handler);
-  }
-
-  /** Version-independent events for stores and host UI. */
+  /** Normalized session events for stores and host UI. */
   onSessionEvent(handler: SessionEventHandler): () => void {
     this.sessionEventHandlers.add(handler);
     return () => this.sessionEventHandlers.delete(handler);
@@ -283,7 +204,7 @@ export class AcpClient {
   }
 
   async connect(config: TransportConfig, protocol: AcpProtocolPreference): Promise<void> {
-    if (protocol !== 'v1' && protocol !== 'v2') throw new TypeError('Agent protocol must be explicitly set to v1 or v2');
+    if (protocol !== 'v1') throw new TypeError('Agent protocol must be explicitly set to v1');
     if (this._status === 'connecting') {
       return;
     }
@@ -299,14 +220,12 @@ export class AcpClient {
     this._capabilities = null;
     this._initialization = null;
     this._hasSession = false;
-    this.authMethods = [];
 
     const openTransport = async (): Promise<import('../protocol').AcpWireStream> => {
-      // Each connection owns a fresh transport and host process, when used.
       const previous = this.transport;
       this.transport = null;
       previous?.disconnect();
-      const next = createTransport(config, this.stdioFactory);
+      const next = createTransport(config);
       this.transport = next;
       // The protocol connection drains queued notifications before signalling
       // close. Do not let a raw transport close race that final drain.
@@ -318,15 +237,12 @@ export class AcpClient {
 
     this.connection = new ProtocolConnection({
       createStream: openTransport,
-      onSessionUpdate: (notification) => {
-        for (const h of this.sessionUpdateHandlers) h(notification);
-      },
       onSessionEvent: (event) => {
         for (const h of this.sessionEventHandlers) h(event);
       },
       onPermission: (request, signal) => this.handlePermission(request, signal),
       onClose: () => this.notifyClosed(),
-      services: { host: this.host, agentId: this.agentId, terminalAuth: !!this.terminalAuthFactory && config.type === 'stdio' },
+      services: { host: this.host, agentId: this.agentId },
       protocol,
     });
     try {
@@ -369,7 +285,6 @@ export class AcpClient {
     this._agentInfo = res.agentInfo ?? null;
     this._capabilities = res.capabilities ?? null;
     this._hasSession = res.hasSession ?? !!res.capabilities?.sessionCapabilities?.list;
-    this.authMethods = res.authMethods ?? [];
     this.setStatus('connected');
     return res;
   }
@@ -382,16 +297,8 @@ export class AcpClient {
     return this.requireAdapter().forkSession(sessionId, cwd, mcpServers);
   }
 
-  /** V1 resolves on completion; v2 resolves on insertion, independently of activity. */
   async prompt(sessionId: string, prompt: ContentBlock[], meta?: Record<string, unknown>): Promise<PromptResult> {
     return this.requireAdapter().prompt(sessionId, prompt, meta);
-  }
-
-  /** Observe session activity, not the outcome of an individual submission. V2 only. */
-  async waitUntilIdle(sessionId: string): Promise<void> {
-    const adapter = this.requireAdapter();
-    if (!adapter.waitUntilIdle) throw new Error('Independent foreground observation requires ACP v2');
-    await adapter.waitUntilIdle(sessionId);
   }
 
   async cancel(sessionId: string): Promise<void> {
@@ -419,27 +326,6 @@ export class AcpClient {
   }
 
   async authenticate(methodId: string): Promise<WithMetadata> {
-    const authMethod = this.authMethods.find((method) => method.id === methodId);
-    if (authMethod && 'type' in authMethod && authMethod.type === 'terminal') {
-      if (!this.terminalAuthFactory) throw new Error('Terminal authentication requires a host process capability');
-      const transport = this._transportConfig;
-      if (!transport || transport.type !== 'stdio') {
-        throw new Error('Terminal authentication requires a stdio agent transport');
-      }
-      const rawEnv = (authMethod as { env?: Record<string, string> | Array<{ name: string; value: string }> }).env;
-      const methodEnv = Array.isArray(rawEnv)
-        ? rawEnv.reduce<Record<string, string>>((result, item) => {
-          result[item.name] = item.value;
-          return result;
-        }, {})
-        : rawEnv ?? {};
-      await this.terminalAuthFactory({
-        command: transport.command,
-        args: [...(transport.args ?? []), ...((authMethod as { args?: string[] }).args ?? [])],
-        env: { ...transport.env, ...methodEnv },
-      });
-      return {};
-    }
     return this.requireAdapter().login(methodId);
   }
 
@@ -501,20 +387,13 @@ export class AcpClient {
     return this.connection.current;
   }
 
-  async reconnectWithEnv(additionalEnv: Record<string, string>): Promise<InitializeResult> {
+  async reconnectWithEnv(_additionalEnv: Record<string, string>): Promise<InitializeResult> {
     if (!this._transportConfig) throw new Error('Not connected');
     this.disconnect();
     // Reset status so connect() allows reconnection
     this._status = 'disconnected';
 
-    // Merge additional env vars into transport config
-    const config = { ...this._transportConfig };
-    if (config.type === 'stdio') {
-      config.env = { ...config.env, ...additionalEnv };
-    }
-    this._transportConfig = config;
-
-    await this.connect(config, this.protocolPreference);
+    await this.connect(this._transportConfig, this.protocolPreference);
     return this.initialize(this._clientInfo);
   }
 }

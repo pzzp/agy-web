@@ -1,14 +1,11 @@
 import { createContext, useContext, type ReactNode } from 'react';
 import type {
   PlatformStorage,
-  UpdaterState,
   PlatformKind,
   PlatformOS,
   FileTreeNode,
   FileTreeWatchCallbacks,
   FileTreeWatcher,
-  StdioTransportOptions,
-  AcpTransport,
   HostFileSystem,
   HostDialogs,
   HostTerminal,
@@ -16,19 +13,6 @@ import type {
   HostRequestContext,
   Skill,
 } from '@acp-components/core';
-
-/**
- * Auto-updater handle. Hosts that ship a native updater (e.g. Tauri's updater
- * plugin) implement this; others omit `Platform.updater` entirely.
- */
-export interface Updater {
-  /** Current updater state (poll-style snapshot). */
-  state(): UpdaterState;
-  /** Check for an available update. */
-  check(): Promise<void>;
-  /** Download and install an available update (may trigger a restart). */
-  install(): Promise<void>;
-}
 
 /**
  * File-system slice — shared by the file tree, FileViewer, and ACP v1
@@ -122,40 +106,7 @@ export interface Clipboard {
  */
 export type OpenExternalEditor = (path: string, line?: number | null) => void;
 
-/**
- * Process / subprocess slice. A desktop host that can spawn an agent child
- * process (Tauri Rust backend, Electron main, Node, …) provides a stdio
- * transport factory here; a web host that cannot spawn omits it entirely.
- *
- * This is the bridge that lets a `{ type: 'stdio' }` `AgentConfig.transport`
- * actually connect: `AcpProvider` resolves `platform.process.createStdioTransport`
- * and injects it into `createAcpProvider`, which hands it to each `AcpClient`,
- * where `createTransport` consults it for stdio configs. When omitted, stdio
- * configs fail fast at connect time — the `AgentsPanel` picker filters `stdio`
- * out for `platform === 'web'` so users never build an un-connectable config.
- *
- * `Platform` provides the *spawn capability*; *which* agent to spawn (command /
- * args / env) is still plain data on `AgentConfig.transport`. The two concerns
- * stay orthogonal, consistent with how `fs.readDirectory` (capability) is
- * separate from the workspace `cwd` (data) it is called with.
- */
-export interface PlatformProcess {
-  /**
-   * Build a concrete `AcpTransport` for a stdio spawn config. The returned
-   * transport owns the host-native subprocess lifecycle (spawn, stdin/stdout
-   * piping, close/error handlers) and adapts it to the ACP `Stream` shape.
-   * Called once per `AcpClient.connect()` for `{ type: 'stdio' }` configs.
-   */
-  createStdioTransport(options: StdioTransportOptions): AcpTransport;
-  /** Run ACP terminal authentication in a host-owned interactive process. */
-  runTerminalAuth?(options: {
-    command: string;
-    args?: string[];
-    env?: Record<string, string>;
-  }): Promise<void>;
-}
-
-/** ACP v1 client-owned terminals. V2 terminals remain agent-owned. */
+/** ACP v1 client-owned terminals. */
 export interface PlatformTerminal {
   create(options: HostTerminalOptions, context: HostRequestContext): Promise<HostTerminal>;
 }
@@ -241,10 +192,6 @@ export interface PlatformSystem {
    * initial `getLocale` snapshot only.
    */
   onLocaleChanged?(handler: (locale: string | undefined) => void): () => void;
-  /** Restart the host application. */
-  restart?(): Promise<void>;
-  /** Export debug logs to an out-of-band destination. */
-  exportLogs?(): Promise<void>;
 }
 
 /**
@@ -703,17 +650,8 @@ export interface Platform {
   storage(name?: string): PlatformStorage;
   /** External-editor delegate. When set, file opening is delegated to the host. */
   openExternalEditor?: OpenExternalEditor;
-  /** Auto-updater handle. Optional. */
-  updater?: Updater;
-  /** System / lifecycle capabilities (locale, restart, …). Optional. */
+  /** System / lifecycle capabilities (locale). Optional. */
   system?: PlatformSystem;
-  /**
-   * Process / subprocess slice. Optional — a web host that cannot spawn a
-   * child process omits it; a desktop host provides `createStdioTransport` so
-   * `{ type: 'stdio' }` agent configs can connect. Callers (the provider)
-   * guard with `?.`.
-   */
-  process?: PlatformProcess;
   /** Optional terminal lifecycle implementation for ACP v1 agent requests. */
   terminal?: PlatformTerminal;
   /** Native menu bar integration. Optional - web hosts omit it. */

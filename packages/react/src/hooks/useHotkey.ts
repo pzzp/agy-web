@@ -205,7 +205,6 @@ export function useHotkeys(bindings: HotkeyBinding[]): void {
     return () => {
       for (const fn of unregisters) fn();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [depsKey, os]);
 }
 
