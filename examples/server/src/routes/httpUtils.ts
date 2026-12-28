@@ -1,7 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { PersistentAcpBridge } from '../bridge.js';
 import type { BrowserBridge } from '../browserBridge.js';
 import { isBrowserExtensionOrigin } from '../browserBridge.js';
@@ -640,94 +639,6 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     notifyDismissSubagent,
     reloadAgent,
   };
-}
-
-// ── Node IncomingMessage / ServerResponse ↔ Web Request / Response adapter ───
-
-export function nodeReqToWebRequest(
-  req: IncomingMessage,
-  url: URL,
-  signal: AbortSignal,
-): Request {
-  const headers = new Headers();
-  for (const [key, value] of Object.entries(req.headers)) {
-    if (value === undefined) continue;
-    if (Array.isArray(value)) {
-      for (const v of value) headers.append(key, v);
-    } else {
-      headers.set(key, value);
-    }
-  }
-  const method = req.method ?? 'GET';
-  const hasBody = method !== 'GET' && method !== 'HEAD';
-  const init: RequestInit & { duplex?: 'half' } = {
-    method,
-    headers,
-    signal,
-    ...(hasBody ? { body: Readable.toWeb(req) as unknown as BodyInit, duplex: 'half' } : {}),
-  };
-  return new Request(url.toString(), init);
-}
-
-export async function sendWebResponseToNode(
-  webRes: Response,
-  res: ServerResponse,
-  headOnly = false,
-): Promise<void> {
-  if (res.writableEnded || res.destroyed) return;
-  const headers: Record<string, string | string[]> = {};
-  webRes.headers.forEach((value, key) => {
-    const existing = headers[key];
-    if (existing === undefined) {
-      headers[key] = value;
-    } else if (Array.isArray(existing)) {
-      existing.push(value);
-    } else {
-      headers[key] = [existing, value];
-    }
-  });
-  if (webRes.status === 413) {
-    headers.connection = 'close';
-  }
-  res.writeHead(webRes.status, headers);
-
-  if (headOnly || !webRes.body) {
-    res.end();
-    return;
-  }
-
-  const reader = webRes.body.getReader();
-  const onClose = () => {
-    void reader.cancel().catch(() => {});
-  };
-  res.once('close', onClose);
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (res.destroyed || res.writableEnded) {
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      if (value && value.byteLength > 0) {
-        const ok = res.write(value);
-        if (!ok) {
-          await new Promise<void>((resolveDrain) => {
-            res.once('drain', resolveDrain);
-            res.once('close', resolveDrain);
-          });
-        }
-      }
-    }
-  } catch {
-    // Client aborted mid-stream
-  } finally {
-    res.off('close', onClose);
-    reader.releaseLock();
-    if (!res.writableEnded && !res.destroyed) {
-      res.end();
-    }
-  }
 }
 
 export interface ApiRouteContext {

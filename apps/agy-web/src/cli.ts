@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, watch as fsWatch } from 'node:fs';
-import { open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -107,9 +108,17 @@ function flagBool(flags: Record<string, string | boolean>, ...names: string[]): 
   return names.some((n) => flags[n] === true);
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '0.0.0.0', '::', '[::]']);
+
 function getSelfSpawn(subArgs: string[]): { cmd: string; args: string[] } {
   const entry = process.argv[1] ?? '';
-  if (entry.startsWith('/$bunfs/') || entry.startsWith('B:\\~BUN\\') || !entry) {
+  if (
+    getBuildInfo().compiled ||
+    entry.startsWith('/$bunfs/') ||
+    entry.startsWith('B:\\~BUN\\') ||
+    entry.startsWith('B:/~BUN/') ||
+    !entry
+  ) {
     return { cmd: process.execPath, args: subArgs };
   }
   return { cmd: process.execPath, args: [entry, ...subArgs] };
@@ -126,6 +135,7 @@ interface PidRecord {
   host: string;
   port: number;
   startedAt: string;
+  authToken?: string;
 }
 
 async function readPidRecord(name: string): Promise<PidRecord | null> {
@@ -138,6 +148,9 @@ async function readPidRecord(name: string): Promise<PidRecord | null> {
         host: typeof parsed.host === 'string' ? parsed.host : '127.0.0.1',
         port: typeof parsed.port === 'number' ? parsed.port : 0,
         startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : '',
+        ...(typeof parsed.authToken === 'string' && parsed.authToken
+          ? { authToken: parsed.authToken }
+          : {}),
       };
     }
   } catch {}
@@ -145,7 +158,14 @@ async function readPidRecord(name: string): Promise<PidRecord | null> {
 }
 
 async function writePidRecord(name: string, rec: PidRecord): Promise<void> {
-  await writeFile(stateFilePath(name), JSON.stringify(rec, null, 2) + '\n', 'utf-8');
+  const target = stateFilePath(name);
+  await writeFile(target, JSON.stringify(rec, null, 2) + '\n', {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+  if (process.platform !== 'win32') {
+    await chmod(target, 0o600).catch(() => {});
+  }
 }
 
 async function removePidRecord(name: string): Promise<void> {
@@ -180,12 +200,19 @@ async function stopPid(name: string, label: string): Promise<boolean> {
     return false;
   }
 
-  // Try cross-platform graceful loopback shutdown first (works cleanly on Windows & POSIX).
+  // Try cross-platform graceful shutdown first (works cleanly on Windows & POSIX).
   if (rec.port > 0) {
     ensureLoopbackNoProxyInProcess();
     try {
+      const headers: Record<string, string> = {};
+      const token =
+        rec.authToken ||
+        process.env.AGY_WEB_AUTH_TOKEN?.trim() ||
+        (await loadAgyWebConfig()).authToken?.trim();
+      if (token) headers.Authorization = `Bearer ${token}`;
       await fetch(`${probeBaseUrl(rec.host, rec.port)}/internal/shutdown`, {
         method: 'POST',
+        headers,
         signal: AbortSignal.timeout(1500),
       });
     } catch {
@@ -232,12 +259,18 @@ async function stopPid(name: string, label: string): Promise<boolean> {
   return true;
 }
 
-async function waitForHealth(url: string, timeoutMs = 15_000): Promise<Record<string, unknown> | null> {
+async function waitForHealth(
+  url: string,
+  timeoutMs = 15_000,
+  authToken?: string,
+): Promise<Record<string, unknown> | null> {
   ensureLoopbackNoProxyInProcess();
+  const headers: Record<string, string> = {};
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const resp = await fetch(url, { signal: AbortSignal.timeout(1500) });
+      const resp = await fetch(url, { headers, signal: AbortSignal.timeout(1500) });
       if (resp.ok) {
         return (await resp.json()) as Record<string, unknown>;
       }
@@ -247,7 +280,11 @@ async function waitForHealth(url: string, timeoutMs = 15_000): Promise<Record<st
   return null;
 }
 
-function spawnDetached(subArgs: string[], logFile: string): number {
+function spawnDetached(
+  subArgs: string[],
+  logFile: string,
+  envOverrides?: Record<string, string>,
+): number {
   const { cmd, args } = getSelfSpawn(subArgs);
   const fd = openSync(logFile, 'a');
   try {
@@ -255,7 +292,7 @@ function spawnDetached(subArgs: string[], logFile: string): number {
       detached: true,
       windowsHide: true,
       stdio: ['ignore', fd, fd],
-      env: process.env,
+      env: envOverrides ? { ...process.env, ...envOverrides } : process.env,
     });
     child.unref();
     if (!child.pid) throw new Error(`Failed to spawn ${cmd} ${args.join(' ')}`);
@@ -318,7 +355,8 @@ async function resolveRuntimeParams(flags: Record<string, string | boolean>) {
   const daemonPort =
     flagInt(flags, 'daemon-port') ??
     (parseInt(process.env.AGY_WEB_DAEMON_PORT ?? '', 10) || cfg.daemonPort || 31006);
-  const agyBin = resolveAgyBinary(flagString(flags, 'agy', 'agy-bin') ?? cfg.agyBin);
+  const explicitAgyBin = flagString(flags, 'agy', 'agy-bin');
+  const agyBin = resolveAgyBinary(explicitAgyBin ?? cfg.agyBin);
   const cwd = flagString(flags, 'cwd') || process.env.AGY_WEB_CWD?.trim() || cfg.cwd || homedir();
   const proxyRaw = flagString(flags, 'proxy');
   const proxy = proxyRaw ? validateProxyUrl(proxyRaw) : undefined;
@@ -326,7 +364,21 @@ async function resolveRuntimeParams(flags: Record<string, string | boolean>) {
   const token = flagString(flags, 'token');
   const noAuth = flagBool(flags, 'no-auth');
   const staticDir = flagString(flags, 'static-dir');
-  return { cfg, host, port, daemonHost, daemonPort, agyBin, cwd, proxy, noProxy, token, noAuth, staticDir };
+  return {
+    cfg,
+    host,
+    port,
+    daemonHost,
+    daemonPort,
+    explicitAgyBin,
+    agyBin,
+    cwd,
+    proxy,
+    noProxy,
+    token,
+    noAuth,
+    staticDir,
+  };
 }
 
 async function handleStart(flags: Record<string, string | boolean>): Promise<void> {
@@ -335,14 +387,32 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
   const daemonUrl = probeBaseUrl(params.daemonHost, params.daemonPort);
   const webProbeUrl = probeBaseUrl(params.host, params.port);
 
+  // Resolve effective auth token up-front so CLI health/shutdown probes work
+  // seamlessly when binding to a specific LAN/Tailscale IP (auto-auth mode).
+  let effectiveAuthToken: string | undefined;
+  if (!params.noAuth && process.env.AGY_WEB_NO_AUTH !== '1') {
+    const configured =
+      params.token?.trim() ||
+      process.env.AGY_WEB_AUTH_TOKEN?.trim() ||
+      params.cfg.authToken?.trim() ||
+      '';
+    if (configured) {
+      effectiveAuthToken = configured;
+    } else if (!LOOPBACK_HOSTS.has(params.host.trim())) {
+      effectiveAuthToken = randomBytes(24).toString('hex');
+    }
+  }
+  const webEnvOverrides = effectiveAuthToken
+    ? { AGY_WEB_AUTH_TOKEN: effectiveAuthToken }
+    : undefined;
+
   const commonDaemonArgs = [
     'serve-daemon',
     '--daemon-host',
     params.daemonHost,
     '--daemon-port',
     String(params.daemonPort),
-    '--agy',
-    params.agyBin,
+    ...(params.explicitAgyBin ? ['--agy', params.explicitAgyBin] : []),
     '--cwd',
     params.cwd,
     ...(params.proxy ? ['--proxy', params.proxy] : []),
@@ -356,13 +426,11 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     String(params.port),
     '--daemon-url',
     daemonUrl,
-    '--agy',
-    params.agyBin,
+    ...(params.explicitAgyBin ? ['--agy', params.explicitAgyBin] : []),
     '--cwd',
     params.cwd,
     ...(params.proxy ? ['--proxy', params.proxy] : []),
     ...(params.noProxy ? ['--no-proxy', params.noProxy] : []),
-    ...(params.token ? ['--token', params.token] : []),
     ...(params.noAuth ? ['--no-auth'] : []),
     ...(params.staticDir ? ['--static-dir', params.staticDir] : []),
   ];
@@ -380,41 +448,89 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
       }
       throw new Error(`agy-web-daemon failed to become healthy on ${daemonUrl}`);
     }
-    const webChild = spawn(wCmd, wArgs, { stdio: 'inherit', env: process.env });
-    let cleanedUp = false;
-    const cleanup = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      void fetch(`${webProbeUrl}/internal/shutdown`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(1000),
-      }).catch(() => {});
-      void fetch(`${daemonUrl}/internal/shutdown`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(1000),
-      }).catch(() => {});
-      if (process.platform === 'win32') {
-        setTimeout(() => {
+    const webChild = spawn(wCmd, wArgs, {
+      stdio: 'inherit',
+      env: webEnvOverrides ? { ...process.env, ...webEnvOverrides } : process.env,
+    });
+    const waitChildExit = (child: ReturnType<typeof spawn>, timeoutMs: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.off('exit', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        child.once('exit', finish);
+      });
+
+    let cleanupPromise: Promise<void> | null = null;
+    const cleanup = (): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise;
+      cleanupPromise = (async () => {
+        const webHeaders: Record<string, string> = {};
+        if (effectiveAuthToken) webHeaders.Authorization = `Bearer ${effectiveAuthToken}`;
+        await Promise.allSettled([
+          fetch(`${webProbeUrl}/internal/shutdown`, {
+            method: 'POST',
+            headers: webHeaders,
+            signal: AbortSignal.timeout(1200),
+          }),
+          fetch(`${daemonUrl}/internal/shutdown`, {
+            method: 'POST',
+            signal: AbortSignal.timeout(1200),
+          }),
+        ]);
+        if (process.platform !== 'win32') {
+          if (webChild.exitCode === null) {
+            try { webChild.kill('SIGTERM'); } catch {}
+          }
+          if (daemonChild.exitCode === null) {
+            try { daemonChild.kill('SIGTERM'); } catch {}
+          }
+        }
+        await Promise.all([
+          waitChildExit(webChild, 2500),
+          waitChildExit(daemonChild, 2500),
+        ]);
+        if (process.platform === 'win32') {
           if (webChild.pid && webChild.exitCode === null) {
             spawnSync('taskkill', ['/PID', String(webChild.pid), '/T', '/F'], { windowsHide: true });
           }
           if (daemonChild.pid && daemonChild.exitCode === null) {
             spawnSync('taskkill', ['/PID', String(daemonChild.pid), '/T', '/F'], { windowsHide: true });
           }
-        }, 800).unref();
-      } else {
-        try { webChild.kill('SIGTERM'); } catch {}
-        try { daemonChild.kill('SIGTERM'); } catch {}
-      }
+        } else {
+          if (webChild.exitCode === null) {
+            try { webChild.kill('SIGKILL'); } catch {}
+          }
+          if (daemonChild.exitCode === null) {
+            try { daemonChild.kill('SIGKILL'); } catch {}
+          }
+        }
+      })();
+      return cleanupPromise;
     };
-    process.on('SIGINT', cleanup);
-    process.on('SIGTERM', cleanup);
-    await new Promise<void>((resolve) => {
-      webChild.on('exit', () => {
-        cleanup();
-        resolve();
+    const onSignal = () => {
+      void cleanup();
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    try {
+      await new Promise<void>((resolve) => {
+        webChild.once('exit', () => resolve());
       });
-    });
+      await cleanup();
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+    }
     return;
   }
 
@@ -453,20 +569,24 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
   }
 
   const webLog = stateFilePath('web.log');
-  const webPid = spawnDetached(commonWebArgs, webLog);
+  const webPid = spawnDetached(commonWebArgs, webLog, webEnvOverrides);
   await writePidRecord('web.pid', {
     pid: webPid,
     host: params.host,
     port: params.port,
     startedAt: new Date().toISOString(),
+    ...(effectiveAuthToken ? { authToken: effectiveAuthToken } : {}),
   });
-  const health = await waitForHealth(`${webProbeUrl}/api/health`, 15_000);
+  const health = await waitForHealth(`${webProbeUrl}/api/health`, 15_000, effectiveAuthToken);
   if (!health) {
     await stopPid('web.pid', 'agy-web');
     throw new Error(`agy-web failed to start (check ${webLog})`);
   }
   console.log(`[agy-web] started agy-web (pid ${webPid})`);
   console.log(`[agy-web] open: ${webProbeUrl}`);
+  if (effectiveAuthToken) {
+    console.log(`[agy-web] auth token: ${effectiveAuthToken}`);
+  }
 }
 
 async function handleStatus(flags: Record<string, string | boolean>): Promise<void> {
@@ -479,8 +599,13 @@ async function handleStatus(flags: Record<string, string | boolean>): Promise<vo
   const webHost = webRec?.host || params.host;
   const daemonPort = daemonRec?.port || params.daemonPort;
   const daemonHost = daemonRec?.host || params.daemonHost;
+  const webToken =
+    webRec?.authToken ||
+    params.token?.trim() ||
+    process.env.AGY_WEB_AUTH_TOKEN?.trim() ||
+    params.cfg.authToken?.trim();
 
-  const webHealth = await waitForHealth(`${probeBaseUrl(webHost, webPort)}/api/health`, 1000);
+  const webHealth = await waitForHealth(`${probeBaseUrl(webHost, webPort)}/api/health`, 1000, webToken);
   const daemonHealth = await waitForHealth(`${probeBaseUrl(daemonHost, daemonPort)}/healthz`, 1000);
 
   console.log(`AGY Web v${formatBuildVersion()}`);
@@ -656,9 +781,10 @@ async function handleInstallAgy(flags: Record<string, string | boolean>): Promis
 async function handleDoctor(flags: Record<string, string | boolean>): Promise<void> {
   const params = await resolveRuntimeParams(flags);
   const proxySummary = getEffectiveProxySummary(params.cfg, params.proxy);
-  const installed = findInstalledAgyBinary(params.agyBin);
+  const configuredAgyBin = params.explicitAgyBin ?? params.cfg.agyBin;
+  const installed = findInstalledAgyBinary(configuredAgyBin);
   const boot = await getAgyBootstrapStatus({
-    agyBin: params.agyBin,
+    agyBin: configuredAgyBin,
     proxy: params.proxy,
     noProxy: params.noProxy,
   });

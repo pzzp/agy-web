@@ -91,8 +91,10 @@ export async function loadFileTree(cwd: string): Promise<void> {
   store.setError(cwd, null);
   try {
     const nodes = await readDir(cwd);
+    if (!fileTreeStore.getState().workspaces.has(cwd)) return;
     store.setRootNodes(cwd, nodes);
   } catch (err) {
+    if (!fileTreeStore.getState().workspaces.has(cwd)) return;
     store.setLoading(cwd, false);
     store.setError(cwd, err instanceof Error ? err.message : 'Failed to load file tree');
   }
@@ -120,9 +122,10 @@ export async function expandDirectory(cwd: string, path: string): Promise<void> 
   _pendingExpands.add(expandKey);
   try {
     const children = await readDir(path);
-    // Re-check: another operation may have replaced children while we awaited
+    // Re-check: workspace may have been removed or children replaced while awaiting
     const currentWs = fileTreeStore.getState().workspaces.get(cwd);
-    const currentNode = currentWs ? findNodeByPath(currentWs.rootNodes, path) : null;
+    if (!currentWs) return;
+    const currentNode = findNodeByPath(currentWs.rootNodes, path);
     if (!currentNode?.loaded) {
       store.replaceChildren(cwd, path, children);
     }
@@ -157,8 +160,10 @@ export async function refreshFileTree(cwd: string): Promise<void> {
     const nodes = await readDir(cwd);
     // Recursively refresh all expanded subdirectories
     const refreshed = await refreshExpanded(readDir, nodes, expandedPaths);
+    if (!fileTreeStore.getState().workspaces.has(cwd)) return;
     store.setRootNodes(cwd, refreshed);
   } catch (err) {
+    if (!fileTreeStore.getState().workspaces.has(cwd)) return;
     store.setLoading(cwd, false);
     store.setError(cwd, err instanceof Error ? err.message : 'Failed to refresh file tree');
   }
@@ -172,8 +177,10 @@ export async function refreshNode(cwd: string, path: string): Promise<void> {
   if (!ws) return;
   try {
     const children = await readDir(path);
+    if (!fileTreeStore.getState().workspaces.has(cwd)) return;
     store.replaceChildren(cwd, path, children);
   } catch (err) {
+    if (!fileTreeStore.getState().workspaces.has(cwd)) return;
     const message = err instanceof Error ? err.message : String(err);
     store.setError(cwd, `Failed to refresh "${path}": ${message}`);
   }
@@ -192,21 +199,24 @@ export async function revealFileInTree(cwd: string, targetPath: string): Promise
   const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
   const normCwd = cwd === '/' ? '/' : cwd.replace(/[/\\]+$/, '');
   const normTarget = targetPath.replace(/[/\\]+$/, '');
+  const slashCwd = normCwd.replace(/\\/g, '/');
+  const slashTarget = normTarget.replace(/\\/g, '/');
 
   let rel: string;
-  if (normCwd === '/') {
-    if (!normTarget.startsWith('/')) return false;
-    rel = normTarget.slice(1);
-  } else if (normTarget.startsWith(`${normCwd}/`) || normTarget.startsWith(`${normCwd}\\`)) {
-    rel = normTarget.slice(normCwd.length + 1);
+  if (slashCwd === '/') {
+    if (!slashTarget.startsWith('/')) return false;
+    rel = slashTarget.slice(1);
+  } else if (slashTarget.startsWith(`${slashCwd}/`)) {
+    rel = slashTarget.slice(slashCwd.length + 1);
   } else {
     return false;
   }
 
-  const segments = rel.split(/[/\\]+/).filter(Boolean);
+  const segments = rel.split('/').filter(Boolean);
   if (segments.length === 0) return false;
 
-  if (fileTreeStore.getState().workspaces.get(cwd)?.rootNodes.length === 0) {
+  const latestBeforeLoad = fileTreeStore.getState().workspaces.get(cwd);
+  if (latestBeforeLoad && !latestBeforeLoad.loaded) {
     await loadFileTree(cwd);
   }
 

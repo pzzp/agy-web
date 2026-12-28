@@ -585,8 +585,8 @@ interface RawChildProc {
 
 /**
  * Windows direct-child process lookup via `Get-CimInstance Win32_Process`.
- * Returns `children` with `cmdText` so Windows gets the same zero-zombie
- * OS process liveness and exact PID tree termination as Linux `/proc`.
+ * Returns `children` with `cmdText` (WMI does not expose cross-process env vars,
+ * so `liveTask` is null and Windows liveness / unique-target termination match on `cmdText`).
  */
 async function scanWindowsDirectChildren(
   preferredAgentPid?: number | null,
@@ -1949,14 +1949,56 @@ function matchesTaskCommand(procCmd: string, targetCmd: string): number {
 }
 
 /**
+ * On Windows, WMI `Win32_Process` does not expose per-session env vars cleanly.
+ * Allow killing a direct child of `agy acp` only when:
+ * 1. `targetCommand` strongly matches (`score >= 65`) exactly ONE eligible child; and
+ * 2. No other session's active non-schedule tracked task also strongly matches that child.
+ */
+export function selectWindowsKillTarget<T extends { cmdText: string; liveTask: LiveAgyTask | null }>(
+  sessionId: string,
+  targetCommand: string,
+  eligible: readonly T[],
+  trackedTasks?: readonly TrackedAcpTask[],
+): { target?: T; ambiguous: boolean } {
+  const trimmed = targetCommand.trim();
+  if (!trimmed) return { ambiguous: eligible.length > 0 };
+  const matches: Array<{ child: T; score: number }> = [];
+  for (const c of eligible) {
+    const score = matchesTaskCommand(c.liveTask?.commandLine || c.cmdText, trimmed);
+    if (score >= 65) matches.push({ child: c, score });
+  }
+  if (matches.length === 0) {
+    return { ambiguous: false };
+  }
+  if (matches.length > 1) {
+    return { ambiguous: true };
+  }
+  const candidate = matches[0].child;
+  if (trackedTasks && trackedTasks.length > 0) {
+    for (const t of trackedTasks) {
+      if (t.sessionId === sessionId || t.isSchedule) continue;
+      const otherCmd = (t.commandLine || t.summary || '').trim();
+      if (otherCmd && matchesTaskCommand(candidate.cmdText, otherCmd) >= 65) {
+        return { ambiguous: true };
+      }
+    }
+  }
+  return { target: candidate, ambiguous: false };
+}
+
+/**
  * Safely terminate a running background or foreground `run_command` task directly by
- * matching `(sessionId, taskId | toolCallId)` from `/proc/<pid>/environ`, with command-line
- * matching only as fallback when environ metadata is absent.
+ * matching `(sessionId, taskId | toolCallId)` from `/proc/<pid>/environ` on Linux,
+ * or by unambiguous unique command match among direct `agy acp` children on Windows.
  */
 export async function killSessionTask(
   sessionId: string,
   taskId: string,
-  options?: { commandLine?: string; preferredAgentPid?: number | null },
+  options?: {
+    commandLine?: string;
+    preferredAgentPid?: number | null;
+    trackedTasks?: readonly TrackedAcpTask[];
+  },
 ): Promise<KillTaskResult> {
   if (!isSafeSessionId(sessionId)) {
     return { ok: false, killedPids: [], message: 'Invalid sessionId' };
@@ -1996,10 +2038,16 @@ export async function killSessionTask(
   );
 
   // 2. Session-scoped commandLine fallback when taskId was synthesized (e.g. inline-command).
-  // Strictly require verified OS-level session ownership (`c.liveTask?.sessionId === sessionId`)
-  // so fuzzy command matching can never kill another session's child process.
+  // On Linux, require verified OS-level session ownership (`c.liveTask?.sessionId === sessionId`).
+  // On Windows, allow termination only when `targetCommand` uniquely matches one direct child
+  // of `agy acp` with no conflicting sibling session task.
   const targetCommand = (options?.commandLine || taskInfo?.commandLine || taskInfo?.summary || '').trim();
-  if (!target && targetCommand) {
+  let windowsAmbiguous = false;
+  if (!target && process.platform === 'win32') {
+    const winSel = selectWindowsKillTarget(sessionId, targetCommand, eligible, options?.trackedTasks);
+    target = winSel.target;
+    windowsAmbiguous = winSel.ambiguous;
+  } else if (!target && targetCommand) {
     const scored: Array<{ child: RawChildProc; score: number }> = [];
     for (const c of eligible) {
       if (!c.liveTask || c.liveTask.sessionId !== sessionId) continue;
@@ -2012,11 +2060,11 @@ export async function killSessionTask(
   }
 
   if (!target) {
-    if (process.platform === 'win32' && eligible.length > 0) {
+    if (process.platform === 'win32' && windowsAmbiguous) {
       return {
         ok: false,
         killedPids: [],
-        message: 'Cannot verify per-session process ownership on Windows; refusing ambiguous kill',
+        message: 'Ambiguous Windows child process match; refusing to kill',
       };
     }
     return {

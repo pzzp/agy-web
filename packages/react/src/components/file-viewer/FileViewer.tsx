@@ -200,7 +200,7 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
     const path = targetPath ?? activePathRef.current;
     if (!path || !platform?.fs?.readFileContent) return;
     if (fileViewerStore.getState().dirtyContents?.[path] !== undefined) {
-      const filename = path.split('/').pop() || path;
+      const filename = path.replace(/\\/g, '/').split('/').pop() || path;
       const msg = isZh
         ? `文件 "${filename}" 有未保存的改动，重新加载将丢弃这些修改，确定继续吗？`
         : `Discard unsaved changes to "${filename}" and reload from disk?`;
@@ -254,7 +254,7 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
       const openList = storeState.openFiles;
       for (const f of openList) {
         if (isImagePath(f.path) || isPdfPath(f.path) || isVideoPath(f.path) || isAudioPath(f.path)) continue;
-        if (changedFile && f.path !== changedFile) continue;
+        if (changedFile && normalizeSlashes(f.path) !== normalizeSlashes(changedFile)) continue;
         if (!changedFile && detail?.path) {
           const normDir = normalizeSlashes(detail.path);
           const normFile = normalizeSlashes(f.path);
@@ -367,9 +367,11 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
     return () => { cancelled = true; };
   }, []);
 
-  // Create Monaco editor instance
+  const hasViewerBody = openFiles.length > 0 || Boolean(activeDiff || diffLoading || diffError);
+
+  // Create Monaco editor instance whenever Monaco is loaded and the viewer body is mounted.
   useEffect(() => {
-    if (!monaco || !editorContainerRef.current) return;
+    if (!monaco || !hasViewerBody || !editorContainerRef.current) return;
     const modelsMap = modelsMapRef.current;
     const viewStates = viewStatesRef.current;
 
@@ -436,13 +438,14 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
       emptyModelRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monaco]);
+  }, [monaco, hasViewerBody]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({ readOnly: !canWrite });
   }, [canWrite]);
 
-  // Dispose cached Monaco models and view states only when their tabs are closed.
+  // Dispose cached Monaco models, view states, and per-tab UI state when tabs close
+  // (covers single close, Close All, and workspace/session switches).
   useEffect(() => {
     const openPaths = new Set(openFiles.map((f) => f.path));
     for (const [path, model] of modelsMapRef.current.entries()) {
@@ -458,6 +461,38 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
         viewStatesRef.current.delete(path);
       }
     }
+    for (const key of Object.keys(fsReadSeqRef.current)) {
+      if (!openPaths.has(key)) {
+        delete fsReadSeqRef.current[key];
+      }
+    }
+    setLanguageOverrides((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (openPaths.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setMarkdownSourceMode((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (openPaths.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setCsvSourceMode((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (openPaths.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
   }, [openFiles]);
 
   // Create/manage Monaco DiffEditor when viewing a Git Diff.

@@ -86,15 +86,19 @@ function filterTreeNodes(nodes: FileTreeNode[], query: string): FileTreeNode[] {
 }
 
 function normalizePath(p: string): string {
+  if (/^[A-Za-z]:[/\\]+$/.test(p)) return p.slice(0, 3);
   const trimmed = p.replace(/[/\\]+$/, '');
-  return trimmed || (p.startsWith('/') ? '/' : '');
+  return trimmed || (p.startsWith('/') ? '/' : p.startsWith('\\') ? '\\' : '');
 }
 
 function getParentDirectory(filePath: string, fallbackRoot: string): string {
   const norm = normalizePath(filePath);
   const slash = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
   if (slash <= 0) return fallbackRoot;
-  const parent = norm.slice(0, slash);
+  let parent = norm.slice(0, slash);
+  if (/^[A-Za-z]:$/.test(parent)) {
+    parent += norm[slash];
+  }
   const normRoot = normalizePath(fallbackRoot);
   if (normRoot && parent.length < normRoot.length) {
     return fallbackRoot;
@@ -525,9 +529,10 @@ export function FileTree({
     if (normTarget === normRoot) {
       return isZh ? '释放以上传到工作区根目录' : 'Drop to upload into workspace root';
     }
-    const rel = normTarget.startsWith(normRoot + '/')
-      ? normTarget.slice(normRoot.length + 1)
-      : normTarget;
+    const rel =
+      normTarget.startsWith(normRoot + '/') || normTarget.startsWith(normRoot + '\\')
+        ? normTarget.slice(normRoot.length + 1)
+        : normTarget;
     return isZh ? `释放以上传到 ${rel}/` : `Drop to upload into ${rel}/`;
   }, [dropTargetDir, workspaceCwd, isZh]);
 

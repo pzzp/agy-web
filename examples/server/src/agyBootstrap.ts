@@ -296,19 +296,40 @@ async function downloadFileWithSha512(
 
   const totalBytes = Number.parseInt(resp.headers.get('content-length') ?? '0', 10) || 0;
   const out = createWriteStream(destPath);
+  let writeErr: Error | null = null;
+  out.on('error', (err) => {
+    writeErr = err;
+  });
   const reader = resp.body.getReader();
   let downloaded = 0;
   let lastEmit = 0;
 
   try {
     while (true) {
+      if (writeErr) throw writeErr;
       const { value, done } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
+      if (writeErr) throw writeErr;
       const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       hash.update(buf);
       if (!out.write(buf)) {
-        await new Promise<void>((resolve) => out.once('drain', resolve));
+        await new Promise<void>((resolve, reject) => {
+          if (writeErr) {
+            reject(writeErr);
+            return;
+          }
+          const onDrain = () => {
+            out.off('error', onErr);
+            resolve();
+          };
+          const onErr = (err: Error) => {
+            out.off('drain', onDrain);
+            reject(err);
+          };
+          out.once('drain', onDrain);
+          out.once('error', onErr);
+        });
       }
       downloaded += buf.byteLength;
       const now = Date.now();
@@ -317,9 +338,13 @@ async function downloadFileWithSha512(
         onProgress(downloaded, totalBytes);
       }
     }
+    if (writeErr) throw writeErr;
     await new Promise<void>((resolve, reject) => {
-      out.end(() => resolve());
-      out.on('error', reject);
+      out.once('error', reject);
+      out.end(() => {
+        out.off('error', reject);
+        resolve();
+      });
     });
   } catch (err) {
     out.destroy();

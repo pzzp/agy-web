@@ -184,20 +184,22 @@ public static class AgyConPty {
 
         var inThread = new Thread(() => {
             try {
-                string line;
-                while ((line = Console.In.ReadLine()) != null) {
-                    string kind = ParseJsonString(line, "type");
-                    if (kind == "input") {
-                        string data = ParseJsonString(line, "data");
-                        if (!string.IsNullOrEmpty(data)) {
-                            byte[] bytes = Encoding.UTF8.GetBytes(data);
-                            writer.Write(bytes, 0, bytes.Length);
-                            writer.Flush();
+                using (var stdinReader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false))) {
+                    string line;
+                    while ((line = stdinReader.ReadLine()) != null) {
+                        string kind = ParseJsonString(line, "type");
+                        if (kind == "input") {
+                            string data = ParseJsonString(line, "data");
+                            if (!string.IsNullOrEmpty(data)) {
+                                byte[] bytes = Encoding.UTF8.GetBytes(data);
+                                writer.Write(bytes, 0, bytes.Length);
+                                writer.Flush();
+                            }
+                        } else if (kind == "resize") {
+                            short cols = (short)Math.Max(10, Math.Min(500, ParseJsonInt(line, "cols", 100)));
+                            short rows = (short)Math.Max(4, Math.Min(200, ParseJsonInt(line, "rows", 28)));
+                            ResizePseudoConsole(hPC, new COORD { X = cols, Y = rows });
                         }
-                    } else if (kind == "resize") {
-                        short cols = (short)Math.Max(10, Math.Min(500, ParseJsonInt(line, "cols", 100)));
-                        short rows = (short)Math.Max(4, Math.Min(200, ParseJsonInt(line, "rows", 28)));
-                        ResizePseudoConsole(hPC, new COORD { X = cols, Y = rows });
                     }
                 }
             } catch {}

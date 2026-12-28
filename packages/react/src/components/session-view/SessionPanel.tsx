@@ -226,7 +226,7 @@ function FilesTabBody({ cwd, sessionId, onNavigate }: FilesTabBodyProps) {
         const relTarget =
           cleanTarget === normCwd
             ? (isZh ? '工作区根目录' : 'workspace root')
-            : cleanTarget.startsWith(`${normCwd}/`)
+            : cleanTarget.startsWith(`${normCwd}/`) || cleanTarget.startsWith(`${normCwd}\\`)
               ? cleanTarget.slice(normCwd.length + 1)
               : cleanTarget;
         showToast({
@@ -251,7 +251,9 @@ function FilesTabBody({ cwd, sessionId, onNavigate }: FilesTabBodyProps) {
   const handleCreateFolder = async () => {
     const name = newFolderName.trim().replace(/^[/\\]+|[/\\]+$/g, '');
     if (!cwd || !createDirectory || !name) return;
-    const fullPath = `${cwd.replace(/[/\\]+$/, '')}/${name}`;
+    const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
+    const base = cwd === '/' || /^[A-Za-z]:[/\\]$/.test(cwd) ? cwd : cwd.replace(/[/\\]+$/, '');
+    const fullPath = base.endsWith('/') || base.endsWith('\\') ? `${base}${name}` : `${base}${sep}${name}`;
     try {
       await createDirectory(fullPath);
       setNewFolderName('');

@@ -947,7 +947,9 @@ export function ChatComposer({
     if (draggedPath) {
       const normalizedCwd = workspaceCwd ? workspaceCwd.replace(/[/\\]+$/, '') : '';
       const rel =
-        normalizedCwd && draggedPath.startsWith(normalizedCwd + '/')
+        normalizedCwd &&
+        (draggedPath.startsWith(normalizedCwd + '/') ||
+          draggedPath.startsWith(normalizedCwd + '\\'))
           ? draggedPath.slice(normalizedCwd.length + 1)
           : draggedPath;
       const ta = textareaRef.current;

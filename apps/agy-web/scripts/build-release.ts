@@ -148,8 +148,8 @@ function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer
     local.writeUInt16LE(20, 4); // Version needed: 2.0
     local.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
     local.writeUInt16LE(8, 8); // Compression: Deflate
-    local.writeUInt16LE(0, 10); // Mod time
-    local.writeUInt16LE(0, 12); // Mod date
+    local.writeUInt16LE(0, 10); // Mod time (00:00:00)
+    local.writeUInt16LE(0x0021, 12); // Mod date (1980-01-01, valid MS-DOS minimum)
     local.writeUInt32LE(checksum, 14);
     local.writeUInt32LE(compressed.length, 18);
     local.writeUInt32LE(entry.data.length, 22);
@@ -164,7 +164,7 @@ function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer
     central.writeUInt16LE(0x0800, 8); // UTF-8 filename flag
     central.writeUInt16LE(8, 10); // Compression: Deflate
     central.writeUInt16LE(0, 12);
-    central.writeUInt16LE(0, 14);
+    central.writeUInt16LE(0x0021, 14);
     central.writeUInt32LE(checksum, 16);
     central.writeUInt32LE(compressed.length, 20);
     central.writeUInt32LE(entry.data.length, 24);

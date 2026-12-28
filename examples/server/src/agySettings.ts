@@ -158,17 +158,25 @@ async function runAgySubcommand(
   }
 }
 
-function stripTerminalControlChars(raw: string): string {
-  // Strip ANSI escape sequences and carriage-return spinner frames
+export function stripTerminalControlChars(raw: string): string {
+  // Strip ANSI escape sequences and carriage-return spinner frames without
+  // wiping Windows CRLF (`\r\n`) line endings.
   // eslint-disable-next-line no-control-regex
-  const noAnsi = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  const noAnsi = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r\n/g, '\n');
   return noAnsi
     .split('\n')
-    .map((line) => (line.includes('\r') ? line.split('\r').pop() ?? '' : line))
+    .map((line) => {
+      if (!line.includes('\r')) return line;
+      const frames = line.split('\r');
+      for (let i = frames.length - 1; i >= 0; i--) {
+        if (frames[i].length > 0) return frames[i];
+      }
+      return '';
+    })
     .join('\n');
 }
 
-function parseUsageOutput(raw: string): AgyUsageRow[] {
+export function parseUsageOutput(raw: string): AgyUsageRow[] {
   const cleaned = stripTerminalControlChars(raw);
   const rows: AgyUsageRow[] = [];
   for (const line of cleaned.split(/\r?\n/)) {

@@ -520,7 +520,16 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
       }
 
       if (url.pathname === '/internal/shutdown' && req.method === 'POST') {
-        if (!isLoopbackDirect(req, remoteAddr)) {
+        const authHeader = req.headers.get('authorization') ?? '';
+        const hasValidCliBearer =
+          Boolean(requiredAuthToken) &&
+          !req.headers.get('origin') &&
+          !req.headers.get('x-forwarded-for') &&
+          !req.headers.get('x-real-ip') &&
+          !req.headers.get('forwarded') &&
+          authHeader.startsWith('Bearer ') &&
+          tokensEqual(authHeader.slice(7).trim(), requiredAuthToken!);
+        if (!isLoopbackDirect(req, remoteAddr) && !hasValidCliBearer) {
           return jsonRes({ error: 'Loopback only' }, 403);
         }
         setTimeout(shutdown, 30);

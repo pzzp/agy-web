@@ -233,12 +233,15 @@ export async function handleSessionsRoutes(
       if (!taskId && !commandLine) {
         return jsonRes({ ok: false, error: 'Missing taskId or commandLine' }, 400);
       }
-      const health = await ctx.daemon.queryHealth();
+      const state = await ctx.daemon.queryActiveSessionState();
       const result = await killSessionTask(sid, taskId || 'inline-command', {
         commandLine,
-        preferredAgentPid: health.agentPid,
+        preferredAgentPid: state.agentPid,
+        trackedTasks: state.trackedTasks,
       });
-      ctx.daemon.notifyActivityRefresh(taskId ? { sessionId: sid, taskId } : undefined);
+      ctx.daemon.notifyActivityRefresh(
+        result.ok && taskId ? { sessionId: sid, taskId } : undefined,
+      );
       return jsonRes(result, 200, true);
     } catch (err) {
       return errorRes(err, 'Failed to kill task');
