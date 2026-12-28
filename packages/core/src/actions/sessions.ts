@@ -1,10 +1,10 @@
-import type { AvailableCommand, Message, SessionId, SessionConfigOption, TurnIndexEntry } from '../types';
+import type { AvailableCommand, Message, SessionId, SessionConfigOption, ToolCallState, TurnIndexEntry } from '../types';
 import type { AcpClient } from '../client/AcpClient';
 import { acpStore, findWorkspaceBySession } from '../store/acpStore';
 import { sessionStore } from '../store/sessionStore';
 import type { SessionMeta } from '../types';
 import { flushQueuedPromptIfIdle } from './prompt';
-import { materializeUpdatesToMessages } from '../utils/replayUpdates';
+import { applyToolCallPatchesToMessages, materializeUpdatesToMessages } from '../utils/replayUpdates';
 
 /** Number of latest rounds fetched synchronously for fast first paint. */
 export const INITIAL_TAIL_ROUNDS = 4;
@@ -736,6 +736,8 @@ export async function fetchHistoricalRounds(
     new Set(indices.filter((n) => Number.isInteger(n) && n >= 0)),
   ).sort((a, b) => a - b);
 
+  const orphanToolCallUpdates = new Map<string, Partial<ToolCallState>>();
+
   for (let offset = 0; offset < uniqueSorted.length; offset += MAX_FETCH_ROUNDS_BATCH) {
     const batch = uniqueSorted.slice(offset, offset + MAX_FETCH_ROUNDS_BATCH);
     const res = await client.extMethod('_acp/session/get_rounds', {
@@ -749,10 +751,39 @@ export async function fetchHistoricalRounds(
       if (!item || typeof item !== 'object') continue;
       const rec = item as { index?: unknown; updates?: unknown };
       if (typeof rec.index !== 'number' || !Array.isArray(rec.updates)) continue;
-      const msgs = materializeUpdatesToMessages(rec.updates, `hist-r${rec.index}`);
+      const msgs = materializeUpdatesToMessages(rec.updates, `hist-r${rec.index}`, {
+        orphanToolCallUpdates,
+      });
       result.set(rec.index, msgs);
     }
   }
+
+  // Reconcile cross-round `tool_call_update` completions back onto earlier rounds
+  // fetched in this batch (e.g. a background command started in round N and completed
+  // in round N+1), plus any already-received orphan updates stored in `sessionStore`
+  // from newer tail rounds, and forward still-unresolved updates to `sessionStore`
+  // so they heal even earlier rounds once loaded.
+  const storeOrphans = sessionStore.getState().sessions.get(sessionId)?.orphanedToolCallUpdates;
+  if (orphanToolCallUpdates.size > 0 || (storeOrphans && storeOrphans.size > 0)) {
+    const patchesForBatch = new Map<string, Partial<ToolCallState>>(storeOrphans ?? []);
+    for (const [id, patch] of orphanToolCallUpdates) {
+      patchesForBatch.set(id, patch);
+    }
+    for (const [idx, msgs] of result) {
+      const patched = applyToolCallPatchesToMessages(msgs, patchesForBatch);
+      if (patched !== msgs) {
+        result.set(idx, patched);
+      }
+      if (patchesForBatch.size === 0) break;
+    }
+    const store = sessionStore.getState();
+    for (const [toolCallId, patch] of orphanToolCallUpdates) {
+      if (patchesForBatch.has(toolCallId)) {
+        store.updateToolCall(sessionId, toolCallId, patch);
+      }
+    }
+  }
+
   return result;
 }
 

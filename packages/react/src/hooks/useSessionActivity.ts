@@ -224,6 +224,9 @@ export function mergeSessionTasks(
     });
   };
 
+  const matchesFinishedHostId = (id: string): boolean =>
+    finishedHost.some((ht) => ht.taskId === id || (ht.toolCallId && ht.toolCallId === id));
+
   const localRunning: MergedSessionTask[] = [];
   const seenLocal = new Set<string>();
 
@@ -239,7 +242,12 @@ export function mergeSessionTasks(
       tc.title ||
       input?.CommandLine?.slice(0, 90) ||
       fallbackLabel;
-    if (matchesRunningHost(tc.toolCallId, label, input?.CommandLine)) continue;
+    if (
+      matchesRunningHost(tc.toolCallId, label, input?.CommandLine) ||
+      matchesFinishedHostId(tc.toolCallId)
+    ) {
+      continue;
+    }
     seenLocal.add(tc.toolCallId);
     localRunning.push({
       id: tc.toolCallId,

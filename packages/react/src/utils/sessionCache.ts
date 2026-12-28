@@ -16,7 +16,7 @@ const DB_NAME = 'acp-session-cache-v1';
 const DB_VERSION = 2;
 const STORE_NAME = 'snapshots';
 const ROUNDS_STORE_NAME = 'rounds';
-const SNAPSHOT_SCHEMA_VERSION = 1;
+const SNAPSHOT_SCHEMA_VERSION = 2;
 const ROUND_SCHEMA_VERSION = 1;
 
 /** Maximum number of recently active sessions retained in IndexedDB (LRU). */
@@ -173,6 +173,18 @@ function roundCacheKey(sessionId: SessionId, roundIndex: number): string {
   return `${sessionId}:${roundIndex}`;
 }
 
+function hasUnsettledToolCall(messages: readonly Message[]): boolean {
+  for (const msg of messages) {
+    for (const part of msg.parts) {
+      if (part.type !== 'tool_calls') continue;
+      for (const tc of part.toolCalls) {
+        if (tc.status === 'in_progress' || tc.status === 'pending') return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isValidCachedRound(value: unknown): value is CachedRoundRecord {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
@@ -210,7 +222,12 @@ export async function getCachedRounds(
       }),
     );
     for (const { idx, rec } of reads) {
-      if (isValidCachedRound(rec) && rec.sessionId === sessionId && rec.roundIndex === idx) {
+      if (
+        isValidCachedRound(rec) &&
+        rec.sessionId === sessionId &&
+        rec.roundIndex === idx &&
+        !hasUnsettledToolCall(rec.messages)
+      ) {
         hits.set(idx, rec.messages);
       }
     }
@@ -232,7 +249,14 @@ export async function putCachedRounds(
   const now = Date.now();
   const records: CachedRoundRecord[] = [];
   for (const r of rounds) {
-    if (!Number.isInteger(r.index) || r.index < 0 || r.messages.length === 0) continue;
+    if (
+      !Number.isInteger(r.index) ||
+      r.index < 0 ||
+      r.messages.length === 0 ||
+      hasUnsettledToolCall(r.messages)
+    ) {
+      continue;
+    }
     const record: CachedRoundRecord = {
       key: roundCacheKey(sessionId, r.index),
       version: ROUND_SCHEMA_VERSION,

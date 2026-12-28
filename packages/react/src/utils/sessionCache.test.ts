@@ -264,4 +264,34 @@ describe('sessionCache (IndexedDB snapshot persistence)', () => {
     await clearSessionSnapshots();
     expect((await getCachedRounds('sess-other', [0])).size).toBe(0);
   });
+
+  it('never caches historical rounds that still contain unsettled in_progress tool calls', async () => {
+    const unsettledRound: Message = {
+      id: 'r507-a',
+      role: 'agent',
+      timestamp: 0,
+      parts: [
+        {
+          type: 'tool_calls',
+          toolCalls: [
+            {
+              toolCallId: 'call_507',
+              title: 'Build LLVM',
+              kind: 'execute',
+              status: 'in_progress',
+              content: [],
+            },
+          ],
+        },
+      ],
+    };
+    await putCachedRounds('sess-unsettled', [
+      { index: 507, messages: [unsettledRound] },
+      { index: 506, messages: [makeMessage('r506-u', 'Settled round')] },
+    ]);
+
+    const hits = await getCachedRounds('sess-unsettled', [506, 507]);
+    expect(hits.has(506)).toBe(true);
+    expect(hits.has(507)).toBe(false);
+  });
 });

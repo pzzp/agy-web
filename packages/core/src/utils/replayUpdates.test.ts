@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { materializeUpdatesToMessages } from './replayUpdates';
+import { sessionStore } from '../store/sessionStore';
+import { fetchHistoricalRounds } from '../actions/sessions';
+import type { AcpClient } from '../client/AcpClient';
+import { applyToolCallPatchesToMessages, materializeUpdatesToMessages } from './replayUpdates';
 
 describe('materializeUpdatesToMessages', () => {
   it('reconstructs user image+text, thought, merged agent text, tool call updates, and notices', () => {
@@ -119,5 +122,120 @@ describe('materializeUpdatesToMessages', () => {
     expect(messages[0].role).toBe('user');
     expect(messages[1].role).toBe('user');
     expect(messages[0].id).not.toBe(messages[1].id);
+  });
+
+  it('reconciles cross-round tool_call_update completions across tail loads and historical round batches', async () => {
+    const sid = 'sess-cross-round-tc';
+    sessionStore.getState().resetSessionForReload(sid);
+    sessionStore.getState().setWindowedHistoryMeta(sid, { turnIndex: [], loadedFromRound: 508 });
+
+    // Simulate tail round 508 arriving FIRST with a `tool_call_update` completing a command
+    // that was launched in round 507 (not yet loaded).
+    sessionStore.getState().updateToolCall(sid, 'call_507', { status: 'completed' });
+
+    const mockClient = {
+      initialization: { _meta: { acpBridge: { windowedHistory: true } } },
+      extMethod: async (_method: string, params: { indices: number[] }) => ({
+        ok: true,
+        totalRounds: 512,
+        rounds: params.indices.map((index) => {
+          if (index === 502) {
+            return {
+              index: 502,
+              updates: [
+                { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Build 1' } },
+                {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'call_502',
+                  kind: 'execute',
+                  name: 'run_command',
+                  title: 'ninja build',
+                  status: 'in_progress',
+                },
+              ],
+            };
+          }
+          if (index === 503) {
+            return {
+              index: 503,
+              updates: [
+                { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Follow up' } },
+                {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'call_502',
+                  status: 'completed',
+                },
+              ],
+            };
+          }
+          if (index === 507) {
+            return {
+              index: 507,
+              updates: [
+                { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Build 2' } },
+                {
+                  sessionUpdate: 'tool_call',
+                  toolCallId: 'call_507',
+                  kind: 'execute',
+                  name: 'run_command',
+                  title: 'ninja rebuild',
+                  status: 'in_progress',
+                },
+              ],
+            };
+          }
+          return { index, updates: [] };
+        }),
+      }),
+    } as unknown as AcpClient;
+
+    const fetched = await fetchHistoricalRounds(mockClient, sid, [502, 503, 507]);
+    const r502Tool = fetched.get(502)?.[1]?.parts[0];
+    const r507Tool = fetched.get(507)?.[1]?.parts[0];
+    expect(r502Tool?.type === 'tool_calls' && r502Tool.toolCalls[0].status).toBe('completed');
+    expect(r507Tool?.type === 'tool_calls' && r507Tool.toolCalls[0].status).toBe('completed');
+
+    // Also verify `prependHistoricalMessages` heals an unpatched round 507 using `orphanedToolCallUpdates`
+    const unpatched507 = materializeUpdatesToMessages(
+      [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Build 2' } },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_507',
+          kind: 'execute',
+          name: 'run_command',
+          title: 'ninja rebuild',
+          status: 'in_progress',
+        },
+      ],
+      'hist-r507-raw',
+    );
+    const r502Msgs = fetched.get(502) ?? [];
+    sessionStore.getState().prependHistoricalMessages(sid, [...r502Msgs, ...unpatched507], 502);
+    const data = sessionStore.getState().sessions.get(sid)!;
+    expect(data.pendingToolCalls.get('call_502')?.status).toBe('completed');
+    expect(data.pendingToolCalls.get('call_507')?.status).toBe('completed');
+    expect(data.orphanedToolCallUpdates.size).toBe(0);
+
+    // Sanity check helper export directly
+    const patches = new Map([['call_x', { status: 'failed' as const }]]);
+    const patched = applyToolCallPatchesToMessages(
+      [
+        {
+          id: 'm1',
+          role: 'agent',
+          timestamp: 0,
+          parts: [
+            {
+              type: 'tool_calls',
+              toolCalls: [{ toolCallId: 'call_x', title: 'cmd', kind: 'execute', status: 'in_progress', content: [] }],
+            },
+          ],
+        },
+      ],
+      patches,
+    );
+    expect(patched[0].parts[0].type === 'tool_calls' && patched[0].parts[0].toolCalls[0].status).toBe('failed');
+    expect(patches.size).toBe(0);
   });
 });

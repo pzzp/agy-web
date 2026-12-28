@@ -28,6 +28,70 @@ function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
   };
 }
 
+export function mergeToolCallPatch(
+  base: Partial<ToolCallState>,
+  patch: Partial<ToolCallState>,
+): Partial<ToolCallState> {
+  return {
+    ...base,
+    ...patch,
+    ...('content' in patch ? { content: patch.content ?? [] } : {}),
+    ...('locations' in patch ? { locations: patch.locations ?? [] } : {}),
+  };
+}
+
+/**
+ * Apply pending out-of-order `tool_call_update` patches onto any matching
+ * `tool_calls` parts inside `messages`, consuming applied entries from `patches`.
+ */
+export function applyToolCallPatchesToMessages(
+  messages: readonly Message[],
+  patches: Map<string, Partial<ToolCallState>>,
+): Message[] {
+  if (patches.size === 0 || messages.length === 0) return messages as Message[];
+  const applied = new Set<string>();
+  let anyMsgChanged = false;
+  const nextMessages = messages.map((msg) => {
+    let msgChanged = false;
+    const nextParts = msg.parts.map((part) => {
+      if (part.type !== 'tool_calls') return part;
+      let partChanged = false;
+      const nextToolCalls = part.toolCalls.map((tc) => {
+        const patch = patches.get(tc.toolCallId);
+        if (!patch) return tc;
+        partChanged = true;
+        applied.add(tc.toolCallId);
+        return {
+          ...tc,
+          ...patch,
+          content: 'content' in patch ? (patch.content ?? []) : tc.content,
+          locations: 'locations' in patch ? (patch.locations ?? []) : tc.locations,
+          expanded: tc.expanded,
+        };
+      });
+      if (!partChanged) return part;
+      msgChanged = true;
+      return { ...part, toolCalls: nextToolCalls };
+    });
+    if (!msgChanged) return msg;
+    anyMsgChanged = true;
+    return { ...msg, parts: nextParts };
+  });
+  for (const id of applied) {
+    patches.delete(id);
+  }
+  return anyMsgChanged ? nextMessages : (messages as Message[]);
+}
+
+export interface MaterializeUpdatesOptions {
+  /**
+   * Optional collector for `tool_call_update` patches whose creating `tool_call`
+   * occurred in an earlier round outside `rawUpdates` (e.g., background commands
+   * that finish in a later round after a user steer/message).
+   */
+  orphanToolCallUpdates?: Map<string, Partial<ToolCallState>>;
+}
+
 /**
  * Materialize an ordered list of raw ACP v1 `session/update` payloads (for one
  * or more completed historical rounds) into frontend `Message[]`, reusing the
@@ -36,6 +100,7 @@ function toolCallPatch(update: ToolCallUpdate): Partial<ToolCallState> {
 export function materializeUpdatesToMessages(
   rawUpdates: readonly unknown[],
   idPrefix: string,
+  options?: MaterializeUpdatesOptions,
 ): Message[] {
   const messages: Message[] = [];
   const toolCalls = new Map<string, ToolCallState>();
@@ -184,6 +249,12 @@ export function materializeUpdatesToMessages(
               timestamp: 0,
             });
           }
+        } else if (options?.orphanToolCallUpdates) {
+          const prev = options.orphanToolCallUpdates.get(toolCallId);
+          options.orphanToolCallUpdates.set(
+            toolCallId,
+            prev ? mergeToolCallPatch(prev, patch) : { ...patch },
+          );
         }
         break;
       }

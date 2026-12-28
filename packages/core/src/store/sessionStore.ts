@@ -3,6 +3,7 @@ import type { AgentTerminalState, Message, ToolCallState, PermissionRequest, Que
 import type { SessionId, ContentBlock, StopReason, PlanEntry, UsageUpdate, SessionConfigOption, AvailableCommand, ToolCallContent,
   ForegroundActivity, Subagent, SessionEvent, SessionSyncCursor, TurnIndexEntry } from '../types';
 import { generateId } from '../utils/id';
+import { applyToolCallPatchesToMessages, mergeToolCallPatch } from '../utils/replayUpdates';
 import { mergeMetadata } from '../protocol/metadata';
 
 export interface SessionData {
@@ -23,6 +24,12 @@ export interface SessionData {
   protocolUpdates: Map<string, SessionEvent>;
   submissions: Map<string, PromptSubmission>;
   pendingToolCalls: Map<string, ToolCallState>;
+  /**
+   * `tool_call_update` patches received before their creating `tool_call` (e.g.
+   * when tail-first history loads a later round before the earlier round that
+   * launched a background command). Reconciled automatically on prepend/upsert.
+   */
+  orphanedToolCallUpdates: Map<string, Partial<ToolCallState>>;
   pendingPermissions: PermissionRequest[];
   plan: PlanEntry[];
   usage: UsageUpdate | null;
@@ -134,6 +141,7 @@ function createSessionData(): SessionData {
     protocolUpdates: new Map(),
     submissions: new Map(),
     pendingToolCalls: new Map(),
+    orphanedToolCallUpdates: new Map(),
     pendingPermissions: [],
     plan: [],
     usage: null,
@@ -623,8 +631,22 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       const next = new Map(s.sessions);
       const toolCalls = new Map(data.pendingToolCalls);
       const existing = toolCalls.get(tc.toolCallId);
+      const orphanPatch = data.orphanedToolCallUpdates.get(tc.toolCallId);
+      let orphanedToolCallUpdates = data.orphanedToolCallUpdates;
+      let mergedTc = existing ? { ...existing, ...tc, expanded: existing.expanded } : tc;
+      if (orphanPatch) {
+        orphanedToolCallUpdates = new Map(data.orphanedToolCallUpdates);
+        orphanedToolCallUpdates.delete(tc.toolCallId);
+        mergedTc = {
+          ...mergedTc,
+          ...orphanPatch,
+          content: 'content' in orphanPatch ? (orphanPatch.content ?? []) : mergedTc.content,
+          locations: 'locations' in orphanPatch ? (orphanPatch.locations ?? []) : mergedTc.locations,
+          expanded: mergedTc.expanded,
+        };
+      }
       // Preserve UI-only expanded state (agent never sends it)
-      toolCalls.set(tc.toolCallId, existing ? { ...existing, ...tc, expanded: existing.expanded } : tc);
+      toolCalls.set(tc.toolCallId, mergedTc);
 
       const lastMsg = data.messages[data.messages.length - 1];
       let messages: Message[];
@@ -638,7 +660,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
           if (idx >= 0) {
             const updatedTcs = [...tcs];
             // Preserve UI-only expanded state (agent never sends it)
-            updatedTcs[idx] = { ...updatedTcs[idx], ...tc, expanded: updatedTcs[idx].expanded };
+            updatedTcs[idx] = { ...updatedTcs[idx], ...mergedTc, expanded: updatedTcs[idx].expanded };
             messages = [
               ...data.messages.slice(0, -1),
               { ...lastMsg, parts: [...parts.slice(0, -1), { ...last, toolCalls: updatedTcs }] },
@@ -646,13 +668,13 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
           } else {
             messages = [
               ...data.messages.slice(0, -1),
-              { ...lastMsg, parts: [...parts.slice(0, -1), { ...last, toolCalls: [...tcs, tc] }] },
+              { ...lastMsg, parts: [...parts.slice(0, -1), { ...last, toolCalls: [...tcs, mergedTc] }] },
             ];
           }
         } else {
           messages = [
             ...data.messages.slice(0, -1),
-            { ...lastMsg, parts: [...parts, { type: 'tool_calls' as const, toolCalls: [tc] }] },
+            { ...lastMsg, parts: [...parts, { type: 'tool_calls' as const, toolCalls: [mergedTc] }] },
           ];
         }
       } else {
@@ -661,13 +683,13 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
           {
             id: generateId('msg'),
             role: 'agent',
-            parts: [{ type: 'tool_calls' as const, toolCalls: [tc] }],
+            parts: [{ type: 'tool_calls' as const, toolCalls: [mergedTc] }],
             timestamp: Date.now(),
           },
         ];
       }
 
-      next.set(sessionId, { ...data, pendingToolCalls: toolCalls, messages });
+      next.set(sessionId, { ...data, pendingToolCalls: toolCalls, orphanedToolCallUpdates, messages });
       return { sessions: next };
     }),
 
@@ -676,7 +698,19 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       const data = s.sessions.get(sessionId);
       if (!data) return s;
       const existing = data.pendingToolCalls.get(id);
-      if (!existing) return s;
+      if (!existing) {
+        // Only buffer out-of-order updates while earlier historical rounds are still
+        // unloaded (or tail history is actively replaying); avoid triggering store
+        // churn or retaining stray unknown IDs once full history is loaded.
+        if (data.isLoadingHistory || data.loadedFromRound > 0) {
+          const prevOrphan = data.orphanedToolCallUpdates.get(id);
+          data.orphanedToolCallUpdates.set(
+            id,
+            prevOrphan ? mergeToolCallPatch(prevOrphan, update) : { ...update },
+          );
+        }
+        return s;
+      }
       const toolCalls = new Map(data.pendingToolCalls);
 
       const updated = {
@@ -914,7 +948,16 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       if (targetFrom >= data.loadedFromRound) return s;
 
       const existingIds = new Set(data.messages.map((m) => m.id));
-      const uniqueNew = messages.filter((m) => !existingIds.has(m.id));
+      let uniqueNew = messages.filter((m) => !existingIds.has(m.id));
+      let orphanedToolCallUpdates = data.orphanedToolCallUpdates;
+      if (uniqueNew.length > 0 && data.orphanedToolCallUpdates.size > 0) {
+        const remaining = new Map(data.orphanedToolCallUpdates);
+        const patched = applyToolCallPatchesToMessages(uniqueNew, remaining);
+        if (patched !== uniqueNew) {
+          uniqueNew = patched;
+          orphanedToolCallUpdates = remaining;
+        }
+      }
       let pendingToolCalls = data.pendingToolCalls;
       for (const msg of uniqueNew) {
         for (const part of msg.parts) {
@@ -936,6 +979,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
         ...data,
         messages: uniqueNew.length > 0 ? [...uniqueNew, ...data.messages] : data.messages,
         pendingToolCalls,
+        orphanedToolCallUpdates,
         loadedFromRound: targetFrom,
       });
       return { sessions: next };
