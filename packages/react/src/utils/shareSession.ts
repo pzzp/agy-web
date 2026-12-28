@@ -1,6 +1,6 @@
 import { isUserVisibleContent } from '@acp-components/core';
 import type { ContentBlock, Message, MessagePart, ToolCallState } from '@acp-components/core';
-import { parseFileLink } from './fileLink';
+import { parseFileLink, safeDecode } from './fileLink';
 import type {
   HostSessionShareSnapshot,
   HostSharedImageAttachment,
@@ -124,9 +124,10 @@ export function buildAgentBubbleSegments(
 
 function extractBasename(rawPath: string): string {
   const parsed = parseFileLink(rawPath);
-  const path = parsed?.path ?? rawPath.replace(/#.*$/, '').replace(/\?.*$/, '');
-  const parts = path.split(/[/\\]+/).filter(Boolean);
-  return parts[parts.length - 1] || path;
+  const raw = (parsed?.path ?? rawPath).replace(/#.*$/, '').replace(/\?.*$/, '');
+  const decoded = parsed ? raw : safeDecode(raw);
+  const parts = decoded.split(/[/\\]+/).filter(Boolean);
+  return parts[parts.length - 1] || decoded;
 }
 
 function extractLineSuffix(rawUrl: string): string {

@@ -26,7 +26,6 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 let loadedPath: string | null = null;
 let cachedMap: PersistedSessionConfigMap | null = null;
-let loadPromise: Promise<PersistedSessionConfigMap> | null = null;
 
 function getStorePaths(): { readPath: string; writePath: string } {
   return resolveDataFilePath('session-config.json', [
@@ -39,7 +38,6 @@ function getStorePaths(): { readPath: string; writePath: string } {
 export function resetSessionConfigStoreCacheForTests(): void {
   loadedPath = null;
   cachedMap = null;
-  loadPromise = null;
 }
 
 function sanitizeOptionsMap(raw: unknown): Record<string, SessionConfigValue> {
@@ -83,38 +81,44 @@ function sanitizeMap(raw: unknown): PersistedSessionConfigMap {
   return out;
 }
 
-async function ensureLoaded(): Promise<PersistedSessionConfigMap> {
+async function loadMapFromDisk(readPath: string, strict: boolean): Promise<PersistedSessionConfigMap | null> {
+  try {
+    const raw = await readFile(readPath, 'utf-8');
+    const parsed = sanitizeMap(JSON.parse(raw));
+    return parsed;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return Object.create(null);
+    }
+    if (strict) {
+      throw err;
+    }
+    console.warn(`[agy-web] failed to load session config store ${readPath}:`, err);
+    return null;
+  }
+}
+
+async function ensureLoaded(strict = false): Promise<PersistedSessionConfigMap | null> {
   const { readPath, writePath } = getStorePaths();
   if (cachedMap && loadedPath === writePath) return cachedMap;
-  if (loadPromise && loadedPath === writePath) return loadPromise;
-
-  loadedPath = writePath;
-  loadPromise = (async () => {
-    try {
-      const raw = await readFile(readPath, 'utf-8');
-      const parsed = sanitizeMap(JSON.parse(raw));
-      cachedMap = parsed;
-      return parsed;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        console.warn(`[agy-web] failed to load session config store ${readPath}:`, err);
-      }
-      cachedMap = Object.create(null);
-      return cachedMap!;
-    } finally {
-      loadPromise = null;
-    }
-  })();
-
-  return loadPromise;
+  const parsed = await loadMapFromDisk(readPath, strict);
+  if (parsed !== null) {
+    loadedPath = writePath;
+    cachedMap = parsed;
+  }
+  return parsed;
 }
 
 export async function getSavedSessionConfig(
   sessionId: string,
 ): Promise<PersistedSessionConfig | undefined> {
   if (!sessionId || FORBIDDEN_KEYS.has(sessionId)) return undefined;
-  const map = await ensureLoaded();
-  return Object.prototype.hasOwnProperty.call(map, sessionId) ? map[sessionId] : undefined;
+  const storePath = getStorePaths().writePath;
+  return serializeFileWrite(storePath, async () => {
+    const map = await ensureLoaded(false);
+    if (!map) return undefined;
+    return Object.prototype.hasOwnProperty.call(map, sessionId) ? map[sessionId] : undefined;
+  });
 }
 
 function optionsMapsEqual(
@@ -142,7 +146,7 @@ export async function saveSessionConfig(
 
   const storePath = getStorePaths().writePath;
   await serializeFileWrite(storePath, async () => {
-    const map = await ensureLoaded();
+    const map = (await ensureLoaded(true))!;
     const prev = Object.prototype.hasOwnProperty.call(map, sid) ? map[sid] : undefined;
     const mergedOptions: Record<string, SessionConfigValue> = {
       ...(prev?.options ?? {}),
@@ -175,7 +179,7 @@ export async function deleteSavedSessionConfig(sessionId: string): Promise<void>
   if (!sid || FORBIDDEN_KEYS.has(sid)) return;
   const storePath = getStorePaths().writePath;
   await serializeFileWrite(storePath, async () => {
-    const map = await ensureLoaded();
+    const map = (await ensureLoaded(true))!;
     if (!Object.prototype.hasOwnProperty.call(map, sid)) return;
     const nextMap: PersistedSessionConfigMap = Object.assign(Object.create(null), map);
     delete nextMap[sid];

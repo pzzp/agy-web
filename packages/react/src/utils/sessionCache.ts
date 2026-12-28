@@ -1,6 +1,12 @@
 import { useEffect } from 'react';
-import { flushSessionChunkBatcher, sessionStore } from '@acp-components/core';
+import {
+  fetchHistoricalRounds,
+  flushSessionChunkBatcher,
+  reconcileRoundToolCallPatches,
+  sessionStore,
+} from '@acp-components/core';
 import type {
+  AcpClient,
   AvailableCommand,
   Message,
   PlanEntry,
@@ -98,8 +104,13 @@ function openCacheDb(): Promise<IDBDatabase | null> {
           roundStore.createIndex(IDX_SESSION_ID, 'sessionId', { unique: false });
         }
       };
+      let blocked = false;
       req.onsuccess = () => {
         const db = req.result;
+        if (blocked) {
+          db.close();
+          return;
+        }
         db.onversionchange = () => {
           db.close();
           dbPromise = null;
@@ -112,6 +123,8 @@ function openCacheDb(): Promise<IDBDatabase | null> {
         resolve(null);
       };
       req.onblocked = () => {
+        blocked = true;
+        dbPromise = null;
         resolve(null);
       };
     } catch {
@@ -167,58 +180,45 @@ function txDone(tx: IDBTransaction): Promise<void> {
 }
 
 /**
- * Evict the oldest entries from an object store using a key-only cursor on
- * `by_savedAt` so large snapshot/round payloads are never deserialized.
+ * Schedule eviction of the oldest entries from an object store using a key-only
+ * cursor on `by_savedAt` chained synchronously inside IDB callbacks so the
+ * `readwrite` transaction never yields to a microtask and auto-commits under
+ * WebKit/Safari W3C IDB semantics.
  */
-async function evictOldestByIndex(
+function scheduleEvictOldestByIndex(
   store: IDBObjectStore,
   maxEntries: number,
   protectedKeys: ReadonlySet<string>,
-): Promise<void> {
-  const total = await requestToPromise(store.count());
-  let toEvict = total - maxEntries;
-  if (toEvict <= 0) return;
-
-  await new Promise<void>((resolve, reject) => {
-    const req = store.index(IDX_SAVED_AT).openKeyCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor || toEvict <= 0) {
-        resolve();
-        return;
-      }
+): void {
+  const countReq = store.count();
+  countReq.onsuccess = () => {
+    let toEvict = countReq.result - maxEntries;
+    if (toEvict <= 0) return;
+    const cursorReq = store.index(IDX_SAVED_AT).openKeyCursor();
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor || toEvict <= 0) return;
       const pk = String(cursor.primaryKey);
       if (!protectedKeys.has(pk)) {
         store.delete(cursor.primaryKey);
         toEvict--;
       }
-      if (toEvict <= 0) {
-        resolve();
-        return;
-      }
-      cursor.continue();
+      if (toEvict > 0) cursor.continue();
     };
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor failed'));
-  });
+  };
 }
 
-async function deleteBySessionIdIndex(
+function scheduleDeleteBySessionIdIndex(
   store: IDBObjectStore,
   sessionId: SessionId,
-): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const req = store.index(IDX_SESSION_ID).openKeyCursor(sessionId);
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) {
-        resolve();
-        return;
-      }
-      store.delete(cursor.primaryKey);
-      cursor.continue();
-    };
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor failed'));
-  });
+): void {
+  const req = store.index(IDX_SESSION_ID).openKeyCursor(sessionId);
+  req.onsuccess = () => {
+    const cursor = req.result;
+    if (!cursor) return;
+    store.delete(cursor.primaryKey);
+    cursor.continue();
+  };
 }
 
 export async function loadSessionSnapshot(
@@ -367,18 +367,84 @@ export async function putCachedRounds(
   if (!db || !db.objectStoreNames.contains(ROUNDS_STORE_NAME)) return;
   try {
     const tx = db.transaction(ROUNDS_STORE_NAME, 'readwrite');
-    const done = txDone(tx);
     const store = tx.objectStore(ROUNDS_STORE_NAME);
     const freshKeys = new Set<string>();
     for (const rec of records) {
       freshKeys.add(rec.key);
       store.put(rec);
     }
-    await evictOldestByIndex(store, MAX_CACHED_ROUNDS, freshKeys);
-    await done;
+    scheduleEvictOldestByIndex(store, MAX_CACHED_ROUNDS, freshKeys);
+    await txDone(tx);
   } catch {
     // Best-effort cache write
   }
+}
+
+export interface ResolvedHistoricalRounds {
+  cached: Map<number, Message[]>;
+  orphanUpdatesByRound: Map<number, Array<[string, Partial<ToolCallState>]>>;
+  batchUnresolvedOrphans: Map<string, Partial<ToolCallState>> | undefined;
+}
+
+/**
+ * Resolve requested historical rounds from IndexedDB + ACP RPC, always reconcile
+ * cross-round `tool_call_update` patches (even on 100% cache hits), and persist
+ * newly fetched rounds back into IndexedDB.
+ */
+export async function fetchAndCacheSessionRounds(
+  sessionId: SessionId,
+  wanted: number[],
+  client: AcpClient | null | undefined,
+): Promise<ResolvedHistoricalRounds | null> {
+  const orphanUpdatesByRound = new Map<
+    number,
+    Array<[string, Partial<ToolCallState>]>
+  >();
+  const cached = await getCachedRounds(sessionId, wanted, { orphanUpdatesByRound });
+  const missing = wanted.filter((idx) => !cached.has(idx));
+
+  let fetchedIndices: number[] = [];
+  if (missing.length > 0) {
+    if (!client) return null;
+    const fetched = await fetchHistoricalRounds(client, sessionId, missing, {
+      orphanUpdatesByRound,
+    });
+    if (fetched.size > 0) {
+      fetchedIndices = Array.from(fetched.keys());
+      for (const [idx, msgs] of fetched) {
+        cached.set(idx, msgs);
+      }
+    }
+  }
+
+  const storeOrphans = sessionStore.getState().sessions.get(sessionId)?.orphanedToolCallUpdates;
+  const batchUnresolvedOrphans =
+    orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)
+      ? reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans)
+      : undefined;
+
+  if (fetchedIndices.length > 0) {
+    const toCache: Array<{
+      index: number;
+      messages: Message[];
+      orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
+    }> = [];
+    for (const idx of fetchedIndices) {
+      const msgs = cached.get(idx);
+      if (!msgs) continue;
+      const orphans = orphanUpdatesByRound.get(idx);
+      toCache.push({
+        index: idx,
+        messages: msgs,
+        ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
+      });
+    }
+    if (toCache.length > 0) {
+      void putCachedRounds(sessionId, toCache);
+    }
+  }
+
+  return { cached, orphanUpdatesByRound, batchUnresolvedOrphans };
 }
 
 export async function deleteSessionSnapshot(sessionId: SessionId): Promise<void> {
@@ -387,19 +453,17 @@ export async function deleteSessionSnapshot(sessionId: SessionId): Promise<void>
   if (!db) return;
   try {
     const tx = db.transaction(STORE_NAME, 'readwrite');
-    const done = txDone(tx);
     tx.objectStore(STORE_NAME).delete(sessionId);
-    await done;
+    await txDone(tx);
   } catch {
     // Best-effort cleanup
   }
   if (db.objectStoreNames.contains(ROUNDS_STORE_NAME)) {
     try {
       const tx = db.transaction(ROUNDS_STORE_NAME, 'readwrite');
-      const done = txDone(tx);
       const store = tx.objectStore(ROUNDS_STORE_NAME);
-      await deleteBySessionIdIndex(store, sessionId);
-      await done;
+      scheduleDeleteBySessionIdIndex(store, sessionId);
+      await txDone(tx);
     } catch {
       // Best-effort cleanup
     }
@@ -411,18 +475,16 @@ export async function clearSessionSnapshots(): Promise<void> {
   if (!db) return;
   try {
     const tx = db.transaction(STORE_NAME, 'readwrite');
-    const done = txDone(tx);
     tx.objectStore(STORE_NAME).clear();
-    await done;
+    await txDone(tx);
   } catch {
     // Best-effort cleanup
   }
   if (db.objectStoreNames.contains(ROUNDS_STORE_NAME)) {
     try {
       const tx = db.transaction(ROUNDS_STORE_NAME, 'readwrite');
-      const done = txDone(tx);
       tx.objectStore(ROUNDS_STORE_NAME).clear();
-      await done;
+      await txDone(tx);
     } catch {
       // Best-effort cleanup
     }
@@ -490,11 +552,10 @@ export async function saveSessionSnapshot(
 
   try {
     const tx = db.transaction(STORE_NAME, 'readwrite');
-    const done = txDone(tx);
     const store = tx.objectStore(STORE_NAME);
     store.put(record);
-    await evictOldestByIndex(store, MAX_CACHED_SESSIONS, new Set([sessionId]));
-    await done;
+    scheduleEvictOldestByIndex(store, MAX_CACHED_SESSIONS, new Set([sessionId]));
+    await txDone(tx);
     return true;
   } catch {
     return false;

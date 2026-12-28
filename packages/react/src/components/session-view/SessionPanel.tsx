@@ -511,32 +511,35 @@ function ChangesTabBody({
     refreshSeqRef.current += 1;
     commitsSeqRef.current += 1;
     commitFilesSeqRef.current = {};
+    setStatus(null);
     setReviewedSet(new Set());
     setCommitMsg('');
     setCommitOpen(false);
+    setCommitting(false);
     setExpandedCommit(null);
     setCommitFiles({});
     setConfirmRevert(null);
+    setReverting(null);
     setCommits([]);
   }, [cwd]);
 
   useEffect(() => {
+    if (!active) {
+      dirtyWhileInactiveRef.current = true;
+      return;
+    }
+    dirtyWhileInactiveRef.current = false;
     void refresh();
-  }, [refresh]);
-
-  useEffect(() => {
-    if (scope === 'commits') {
-      void refreshCommits();
-    }
-  }, [scope, refreshCommits]);
-
-  useEffect(() => {
-    if (!active) return;
-    if (dirtyWhileInactiveRef.current) {
-      dirtyWhileInactiveRef.current = false;
-      void refresh();
-    }
   }, [active, refresh]);
+
+  useEffect(() => {
+    if (scope !== 'commits') return;
+    if (!active) {
+      dirtyWhileInactiveRef.current = true;
+      return;
+    }
+    void refreshCommits();
+  }, [scope, active, refreshCommits]);
 
   // Auto-refresh on fs-changed events (debounced 500ms) and when streaming finishes.
   // Skip background git status calls while the Changes tab is hidden; mark dirty
@@ -649,48 +652,59 @@ function ChangesTabBody({
   };
 
   const handleStageToggle = async (file: HostGitChangedFile) => {
-    if (!cwd || !git) return;
+    const capturedCwd = cwd;
+    if (!capturedCwd || !git) return;
     const shouldUnstage = scope === 'staged' || (file.staged && !file.unstaged);
     try {
       if (shouldUnstage) {
-        await git.unstageFile?.(cwd, file.relPath);
+        await git.unstageFile?.(capturedCwd, file.relPath);
       } else {
-        await git.stageFile?.(cwd, file.relPath);
+        await git.stageFile?.(capturedCwd, file.relPath);
       }
+      if (cwdRef.current !== capturedCwd) return;
       await refresh();
     } catch (err) {
+      if (cwdRef.current !== capturedCwd) return;
       showToast({ kind: 'error', message: err instanceof Error ? err.message : 'Git action failed' });
     }
   };
 
   const handleStageAll = async () => {
-    if (!cwd || !git?.stageAll) return;
+    const capturedCwd = cwd;
+    if (!capturedCwd || !git?.stageAll) return;
     try {
-      await git.stageAll(cwd);
+      await git.stageAll(capturedCwd);
+      if (cwdRef.current !== capturedCwd) return;
       await refresh();
       showToast({ kind: 'success', message: isZh ? '已暂存全部改动' : 'Staged all changes' });
     } catch (err) {
+      if (cwdRef.current !== capturedCwd) return;
       showToast({ kind: 'error', message: err instanceof Error ? err.message : 'Stage all failed' });
     }
   };
 
   const handleUnstageAll = async () => {
-    if (!cwd || !git?.unstageAll) return;
+    const capturedCwd = cwd;
+    if (!capturedCwd || !git?.unstageAll) return;
     try {
-      await git.unstageAll(cwd);
+      await git.unstageAll(capturedCwd);
+      if (cwdRef.current !== capturedCwd) return;
       await refresh();
       showToast({ kind: 'info', message: isZh ? '已取消暂存全部改动' : 'Unstaged all changes' });
     } catch (err) {
+      if (cwdRef.current !== capturedCwd) return;
       showToast({ kind: 'error', message: err instanceof Error ? err.message : 'Unstage all failed' });
     }
   };
 
   const handleCommit = async () => {
+    const capturedCwd = cwd;
     const msg = commitMsg.trim();
-    if (!cwd || !git?.commit || !msg) return;
+    if (!capturedCwd || !git?.commit || !msg) return;
     setCommitting(true);
     try {
-      const res = await git.commit(cwd, msg);
+      const res = await git.commit(capturedCwd, msg);
+      if (cwdRef.current !== capturedCwd) return;
       if (res.ok) {
         setCommitMsg('');
         setCommitOpen(false);
@@ -701,9 +715,12 @@ function ChangesTabBody({
         showToast({ kind: 'error', message: res.output || 'Commit failed' });
       }
     } catch (err) {
+      if (cwdRef.current !== capturedCwd) return;
       showToast({ kind: 'error', message: err instanceof Error ? err.message : 'Commit failed' });
     } finally {
-      setCommitting(false);
+      if (cwdRef.current === capturedCwd) {
+        setCommitting(false);
+      }
     }
   };
 
@@ -1055,9 +1072,11 @@ function formatBytes(bytes?: number): string {
 
 function ArtifactsTabBody({
   sessionId,
+  active,
   onNavigate,
 }: {
   sessionId?: SessionId | null;
+  active: boolean;
   onNavigate?: (path: string, line?: number | null) => void;
 }) {
   const { i18n } = useI18n();
@@ -1071,6 +1090,9 @@ function ArtifactsTabBody({
   const refreshSeqRef = useRef(0);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const dirtyWhileInactiveRef = useRef(false);
 
   useEffect(() => {
     refreshSeqRef.current += 1;
@@ -1098,13 +1120,22 @@ function ArtifactsTabBody({
   }, [sessionId, getArtifacts]);
 
   useEffect(() => {
+    if (!active) {
+      dirtyWhileInactiveRef.current = true;
+      return;
+    }
+    dirtyWhileInactiveRef.current = false;
     void refresh();
-  }, [refresh]);
+  }, [active, refresh]);
 
   const prevStreamingRef = useRef(isStreaming);
   useEffect(() => {
     if (prevStreamingRef.current && !isStreaming) {
-      void refresh();
+      if (activeRef.current) {
+        void refresh();
+      } else {
+        dirtyWhileInactiveRef.current = true;
+      }
     }
     prevStreamingRef.current = isStreaming;
   }, [isStreaming, refresh]);
@@ -1494,7 +1525,7 @@ export function SessionPanel({
       builtins.push({
         id: SESSION_VIEW_TAB_FILES,
         label: t('sessionView.tabFiles'),
-        content: <FilesTabBody cwd={cwd} sessionId={sessionId} onNavigate={resolvedNavigate} />,
+        content: null,
       });
     }
     if (hasGit) {
@@ -1510,7 +1541,7 @@ export function SessionPanel({
         id: SESSION_VIEW_TAB_ARTIFACTS,
         label: isZh ? '产物' : 'Artifacts',
         icon: <InboxOutlined />,
-        content: <ArtifactsTabBody sessionId={sessionId} onNavigate={resolvedNavigate} />,
+        content: null,
       });
     }
     if (hasSearch) {
@@ -1522,7 +1553,7 @@ export function SessionPanel({
       });
     }
     return [...builtins, ...(tabs ?? [])];
-  }, [showFilesTab, hasGit, hasArtifacts, hasSearch, isZh, tabs, cwd, sessionId, resolvedNavigate, t]);
+  }, [showFilesTab, hasGit, hasArtifacts, hasSearch, isZh, tabs, t]);
 
   useEffect(() => {
     if (allTabs.length === 0) return;
@@ -1681,9 +1712,17 @@ export function SessionPanel({
             .map((tab) => {
               const isTabActive = tab.id === activeId;
               const body =
-                tab.id === SESSION_VIEW_TAB_CHANGES ? (
+                tab.id === SESSION_VIEW_TAB_FILES ? (
+                  <FilesTabBody cwd={cwd} sessionId={sessionId} onNavigate={resolvedNavigate} />
+                ) : tab.id === SESSION_VIEW_TAB_CHANGES ? (
                   <ChangesTabBody
                     cwd={cwd}
+                    sessionId={sessionId}
+                    active={isTabActive}
+                    onNavigate={resolvedNavigate}
+                  />
+                ) : tab.id === SESSION_VIEW_TAB_ARTIFACTS ? (
+                  <ArtifactsTabBody
                     sessionId={sessionId}
                     active={isTabActive}
                     onNavigate={resolvedNavigate}

@@ -280,8 +280,8 @@ export function mergeNoProxyList(...lists: Array<string | undefined>): string {
 }
 
 /** Ensure loopback daemon traffic in the current process never routes through a proxy. */
-export function ensureLoopbackNoProxyInProcess(extraNoProxy?: string): void {
-  const merged = mergeNoProxyList(process.env.NO_PROXY, process.env.no_proxy, extraNoProxy);
+export function ensureLoopbackNoProxyInProcess(): void {
+  const merged = mergeNoProxyList(process.env.NO_PROXY, process.env.no_proxy);
   process.env.NO_PROXY = merged;
   process.env.no_proxy = merged;
 }

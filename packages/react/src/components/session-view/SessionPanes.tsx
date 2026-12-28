@@ -1499,8 +1499,13 @@ const Pane = memo(function Pane({
               className={styles.acpSplitPaneBtn}
               onClick={(e) => {
                 e.stopPropagation();
+                const viewedTitle =
+                  effectiveSubagentPath.length > 0
+                    ? subagentLevels[effectiveSubagentPath.length - 1]?.selectedItem?.label ||
+                      sessionTitle
+                    : sessionTitle;
                 void exportFullSessionToMarkdown(viewedSessionId, {
-                  title: sessionTitle,
+                  title: viewedTitle,
                   cwd: workspaceCwd,
                   agentId,
                   getClient,

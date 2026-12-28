@@ -439,6 +439,9 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     return cachedCwds;
   }
 
+  let embeddedEffectiveProxy = opts.effectiveProxy;
+  let embeddedProxySource = opts.proxySource;
+
   async function queryHealth(): Promise<DaemonHealthSummary> {
     if (daemonHttpUrl) {
       try {
@@ -477,8 +480,8 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
       reachable: true,
       agentPid: localBridge?.getAgentPid() ?? null,
       agentStartedAtMs: localBridge?.getAgentStartedAtMs() ?? null,
-      proxy: opts.effectiveProxy,
-      proxySource: opts.proxySource,
+      proxy: embeddedEffectiveProxy,
+      proxySource: embeddedProxySource,
       version: opts.buildInfo.version,
       commit: opts.buildInfo.commit,
       buildDate: opts.buildInfo.buildDate,
@@ -609,13 +612,21 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     }
     const latestCfg = await loadAgyWebConfig();
     const latestProxy = getEffectiveProxySummary(latestCfg, opts.proxyOption);
+    const nextProxy = opts.proxyOption?.trim()
+      ? latestProxy.effectiveProxy || undefined
+      : patch?.proxy !== undefined
+        ? patch.proxy || undefined
+        : latestProxy.effectiveProxy || undefined;
+    embeddedEffectiveProxy = nextProxy ?? '';
+    embeddedProxySource = opts.proxyOption?.trim()
+      ? 'cli'
+      : nextProxy
+        ? latestProxy.source
+        : 'none';
     localBridge?.reloadAgent({
       command: opts.getAgyBin(),
-      proxy:
-        patch?.proxy !== undefined
-          ? patch.proxy || undefined
-          : latestProxy.effectiveProxy || undefined,
-      noProxy: patch?.noProxy ?? opts.noProxyOption ?? latestProxy.noProxy,
+      proxy: nextProxy,
+      noProxy: opts.noProxyOption ?? patch?.noProxy ?? latestProxy.noProxy,
     });
     return true;
   }

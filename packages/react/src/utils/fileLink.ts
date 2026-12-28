@@ -3,7 +3,7 @@ export interface ParsedFileLink {
   line?: number | null;
 }
 
-function safeDecode(value: string): string {
+export function safeDecode(value: string): string {
   try {
     return decodeURIComponent(value);
   } catch {

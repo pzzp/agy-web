@@ -73,7 +73,6 @@ import {
   acpStore,
   dequeuePrompt,
   dequeuePromptsFrom,
-  fetchHistoricalRounds,
   fileViewerStore,
   findWorkspaceBySession,
   reconcileRoundToolCallPatches,
@@ -81,8 +80,7 @@ import {
   sessionStore,
   setSessionConfigOption,
 } from '@acp-components/core';
-import type { ToolCallState } from '@acp-components/core';
-import { getCachedRounds, putCachedRounds } from '../../utils/sessionCache';
+import { fetchAndCacheSessionRounds } from '../../utils/sessionCache';
 import {
   createDraftSession,
   discardDraftSession,
@@ -968,70 +966,12 @@ export function ChatView({
   }, [rounds, serverTurnIndex, loadedFromRound]);
 
   /**
-   * Resolve a list of round indices from local IndexedDB + backend RPC,
-   * reconcile cross-round `tool_call_update` patches, and persist newly fetched
-   * rounds back to IndexedDB. Shared by `warmRoundsCache` and `loadRoundRange`.
+   * Resolve a list of round indices from local IndexedDB + backend RPC via the
+   * shared round loader. Shared by `warmRoundsCache` and `loadRoundRange`.
    */
   const fetchAndCacheRounds = useCallback(
-    async (
-      sid: string,
-      wanted: number[],
-    ): Promise<{
-      cached: Map<number, Message[]>;
-      orphanUpdatesByRound: Map<number, Array<[string, Partial<ToolCallState>]>>;
-      batchUnresolvedOrphans: Map<string, Partial<ToolCallState>> | undefined;
-    } | null> => {
-      const orphanUpdatesByRound = new Map<
-        number,
-        Array<[string, Partial<ToolCallState>]>
-      >();
-      const cached = await getCachedRounds(sid, wanted, { orphanUpdatesByRound });
-      const missing = wanted.filter((idx) => !cached.has(idx));
-
-      let fetchedIndices: number[] = [];
-      if (missing.length > 0) {
-        const client = agent ? getClient(agent.id) : null;
-        if (!client) return null;
-        const fetched = await fetchHistoricalRounds(client, sid, missing, {
-          orphanUpdatesByRound,
-        });
-        if (fetched.size > 0) {
-          fetchedIndices = Array.from(fetched.keys());
-          for (const [idx, msgs] of fetched) {
-            cached.set(idx, msgs);
-          }
-        }
-      }
-
-      const storeOrphans = sessionStore.getState().sessions.get(sid)?.orphanedToolCallUpdates;
-      const batchUnresolvedOrphans =
-        orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)
-          ? reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans)
-          : undefined;
-
-      if (fetchedIndices.length > 0) {
-        const toCache: Array<{
-          index: number;
-          messages: Message[];
-          orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
-        }> = [];
-        for (const idx of fetchedIndices) {
-          const msgs = cached.get(idx);
-          if (!msgs) continue;
-          const orphans = orphanUpdatesByRound.get(idx);
-          toCache.push({
-            index: idx,
-            messages: msgs,
-            ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
-          });
-        }
-        if (toCache.length > 0) {
-          void putCachedRounds(sid, toCache);
-        }
-      }
-
-      return { cached, orphanUpdatesByRound, batchUnresolvedOrphans };
-    },
+    (sid: string, wanted: number[]) =>
+      fetchAndCacheSessionRounds(sid, wanted, agent ? getClient(agent.id) : null),
     [agent, getClient],
   );
 

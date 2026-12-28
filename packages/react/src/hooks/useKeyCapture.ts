@@ -173,10 +173,11 @@ export function useKeyCapture(opts: UseKeyCaptureOptions): {
   useEffect(() => {
     if (!capturing) return;
     const onKey = (e: KeyboardEvent) => {
-      // Swallow everything while recording so the app never reacts to the
-      // keys being pressed as part of a combo.
+      // Swallow everything at window capture phase before document-level
+      // hotkey listeners run so rebinding never triggers global actions.
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
 
       const o = optsRef.current;
       if (e.key === 'Escape') {
@@ -200,8 +201,8 @@ export function useKeyCapture(opts: UseKeyCaptureOptions): {
       setCapturing(false);
       o.onCapture?.({ spec, conflictWith });
     };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [capturing]);
 
   return { capturing, start, cancel };

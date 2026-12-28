@@ -185,7 +185,7 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
 
   const proxyInfo = getEffectiveProxySummary(cfg, opts.proxy);
   const effectiveNoProxy = opts.noProxy ?? proxyInfo.noProxy;
-  ensureLoopbackNoProxyInProcess(effectiveNoProxy);
+  ensureLoopbackNoProxyInProcess();
 
   const explicitStaticDir =
     opts.staticDir?.trim() ||
@@ -395,10 +395,22 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     return false;
   }
 
+  const PUBLIC_SHARE_PAGE_RE = /^\/share\/[A-Za-z0-9_-]{8,64}\/?$/;
+  const PUBLIC_SHARE_SNAPSHOT_RE = /^\/share\/[A-Za-z0-9_-]{8,64}\/snapshot\.json$/;
+  const PUBLIC_SHARE_ASSET_RE = /^\/share\/assets\/[^/]+\.[A-Za-z0-9]{1,12}$/;
+
+  function isPublicSharePath(pathname: string): boolean {
+    return (
+      PUBLIC_SHARE_PAGE_RE.test(pathname) ||
+      PUBLIC_SHARE_SNAPSHOT_RE.test(pathname) ||
+      PUBLIC_SHARE_ASSET_RE.test(pathname)
+    );
+  }
+
   function isRequestAuthenticated(req: Request, remoteAddr: string, pathname: string): boolean {
     if (!requiredAuthToken) return true;
-    // Public read-only share routes (/share/<id>, /share/<id>/snapshot.json, /share/assets/*)
-    if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/share/')) {
+    // Public read-only share routes (/share/<id>, /share/<id>/snapshot.json, /share/assets/<file.ext>)
+    if ((req.method === 'GET' || req.method === 'HEAD') && isPublicSharePath(pathname)) {
       return true;
     }
     // Non-browser local CLI health/shutdown/bridge RPC calls on loopback
@@ -520,42 +532,50 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
 
       if (req.method === 'GET' || req.method === 'HEAD') {
         // Public share routes: canonicalize trailing slash, serve shared assets under /share/assets/*,
-        // and serve the SPA shell for existing /share/<shareId> links.
-        if (url.pathname.startsWith('/share/assets/')) {
-          const assetResp = await serveStatic(req, url.pathname.slice('/share'.length));
-          if (assetResp) return assetResp;
-          return jsonRes({ error: 'Not found' }, 404);
-        }
-        const shareTrailingMatch = url.pathname.match(/^\/share\/([^/]+)\/$/);
-        if (shareTrailingMatch) {
-          return new Response(null, {
-            status: 301,
-            headers: { Location: `../${shareTrailingMatch[1]}` },
-          });
-        }
-        const sharePageMatch = url.pathname.match(/^\/share\/([^/]+)$/);
-        if (sharePageMatch) {
-          const share = await getPublicSessionShare(sharePageMatch[1]);
-          if (!share) {
-            return new Response(
-              '<!doctype html><meta charset="utf-8"><title>Page Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Page not found</h2><p>This shared link does not exist or is no longer available.</p></body>',
-              { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } },
-            );
+        // and serve the SPA shell for existing /share/<shareId> links. Never let unknown /share/* paths
+        // fall through to the authenticated workbench SPA index.html.
+        if (url.pathname === '/share' || url.pathname.startsWith('/share/')) {
+          if (url.pathname.startsWith('/share/assets/')) {
+            const relAsset = url.pathname.slice('/share'.length);
+            if (!extname(relAsset)) {
+              return jsonRes({ error: 'Not found' }, 404);
+            }
+            const assetResp = await serveStatic(req, relAsset);
+            if (assetResp) return assetResp;
+            return jsonRes({ error: 'Not found' }, 404);
           }
-          const embeddedIndex = useEmbeddedStatic ? EMBEDDED_ASSETS.get('/index.html') : undefined;
-          const rawHtml = embeddedIndex
-            ? await Bun.file(embeddedIndex).text()
-            : await readFile(join(staticDir, 'index.html'), 'utf-8').catch(() => null);
-          if (rawHtml !== null) {
-            const html = renderShareShellHtml(rawHtml, share.title);
-            return new Response(req.method === 'HEAD' ? null : html, {
-              status: 200,
-              headers: {
-                'Content-Type': 'text/html; charset=utf-8',
-                'Cache-Control': 'no-cache',
-              },
+          const shareTrailingMatch = url.pathname.match(/^\/share\/([^/]+)\/$/);
+          if (shareTrailingMatch) {
+            return new Response(null, {
+              status: 301,
+              headers: { Location: `../${shareTrailingMatch[1]}` },
             });
           }
+          const sharePageMatch = url.pathname.match(/^\/share\/([^/]+)$/);
+          if (sharePageMatch) {
+            const share = await getPublicSessionShare(sharePageMatch[1]);
+            if (!share) {
+              return new Response(
+                '<!doctype html><meta charset="utf-8"><title>Page Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Page not found</h2><p>This shared link does not exist or is no longer available.</p></body>',
+                { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } },
+              );
+            }
+            const embeddedIndex = useEmbeddedStatic ? EMBEDDED_ASSETS.get('/index.html') : undefined;
+            const rawHtml = embeddedIndex
+              ? await Bun.file(embeddedIndex).text()
+              : await readFile(join(staticDir, 'index.html'), 'utf-8').catch(() => null);
+            if (rawHtml !== null) {
+              const html = renderShareShellHtml(rawHtml, share.title);
+              return new Response(req.method === 'HEAD' ? null : html, {
+                status: 200,
+                headers: {
+                  'Content-Type': 'text/html; charset=utf-8',
+                  'Cache-Control': 'no-cache',
+                },
+              });
+            }
+          }
+          return jsonRes({ error: 'Not found' }, 404);
         }
 
         const staticResp = await serveStatic(req, url.pathname);
@@ -658,9 +678,8 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     console.log(`[agy-web] embedded agent: ${agyBin} ${agyArgs.join(' ')} (cwd=${cwd})`);
   }
   if (requiredAuthToken) {
-    console.log(
-      `[agy-web] auth enabled — login URL: http://${host}:${server.port}/__login?t=${requiredAuthToken}`,
-    );
+    console.log(`[agy-web] auth enabled — open http://${host}:${server.port}/ and sign in with token:`);
+    console.log(`[agy-web] token: ${requiredAuthToken}`);
   }
 
   process.on('SIGINT', shutdown);

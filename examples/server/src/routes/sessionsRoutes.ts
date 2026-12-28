@@ -421,6 +421,7 @@ export async function handleSessionsRoutes(
         await inspectSessionRuntime(sid, state.activePromptIds.includes(sid), {
           agentPid: state.agentPid,
           agentStartedAtMs: state.agentStartedAtMs,
+          activePromptIds: new Set(state.activePromptIds),
           ...(state.trackedTasks ? { trackedTasks: state.trackedTasks } : {}),
         }),
         200,

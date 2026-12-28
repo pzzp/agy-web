@@ -650,15 +650,18 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
             }
           }
           if (entity === 'user' && messageId) {
-            const currentSess = sessionStore.getState().sessions.get(sessionId);
-            const alreadyPresent = Boolean(
-              currentSess &&
-                (currentSess.messages.some((m) => m.role === 'user' && m.id === messageId) ||
-                  currentSess.pendingSteers.some((st) => st.id === messageId)),
-            );
-            if (alreadyPresent) {
-              // Idempotent echo of a locally created optimistic user message / pending steer.
-              break;
+            const isActivelyAssembling = lastMsgIdBySession.get(sessionId)?.user === messageId;
+            if (!isActivelyAssembling) {
+              const currentSess = sessionStore.getState().sessions.get(sessionId);
+              const alreadyPresent = Boolean(
+                currentSess &&
+                  (currentSess.messages.some((m) => m.role === 'user' && m.id === messageId) ||
+                    currentSess.pendingSteers.some((st) => st.id === messageId)),
+              );
+              if (alreadyPresent) {
+                // Idempotent echo of a locally created optimistic user message / pending steer.
+                break;
+              }
             }
           }
           const id = resolveMsgId(sessionId, entity, messageId);

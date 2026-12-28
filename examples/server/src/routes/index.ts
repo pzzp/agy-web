@@ -2,7 +2,9 @@ import { handleAntigravityRoutes } from './antigravityRoutes.js';
 import { handleBrowserBridgeRoutes } from './browserBridgeRoutes.js';
 import { handleFilesAndGitRoutes } from './filesAndGitRoutes.js';
 import {
+  HttpError,
   checkApiCsrf,
+  errorRes,
   type ApiRouteContext,
   type RouteHandler,
 } from './httpUtils.js';
@@ -52,10 +54,17 @@ export function createApiHandler(
     const csrfError = checkApiCsrf(req, url.pathname, ctx.extraAllowedOrigins);
     if (csrfError) return csrfError;
 
-    for (const handler of DOMAIN_HANDLERS) {
-      const response = await handler(req, url, remoteAddr, ctx);
-      if (response) return response;
+    try {
+      for (const handler of DOMAIN_HANDLERS) {
+        const response = await handler(req, url, remoteAddr, ctx);
+        if (response) return response;
+      }
+      return null;
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return errorRes(err, err.message);
+      }
+      throw err;
     }
-    return null;
   };
 }

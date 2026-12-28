@@ -52,9 +52,9 @@ function dispatchKeyDown(e: KeyboardEvent): void {
   const snapshot = registry.slice();
   for (const entry of snapshot) {
     if (!entry.options.enabled) continue;
+    if (!matchShortcut(e, entry.parsed, entry.os)) continue;
     if (!entry.options.allowInInput && isInputTarget(e)) continue;
     if (entry.options.when && !entry.options.when(e)) continue;
-    if (!matchShortcut(e, entry.parsed, entry.os)) continue;
     if (entry.options.preventDefault) e.preventDefault();
     entry.handler(e);
     return; // first match wins

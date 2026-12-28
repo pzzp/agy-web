@@ -87,12 +87,20 @@ function getSnapshotPath(shareId: string): string {
   return join(getSharesDir(), `${shareId}.json`);
 }
 
+const ALLOWED_RASTER_IMAGE_MIME_RE =
+  /^image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/i;
+const ALLOWED_RASTER_IMAGE_DATA_URL_RE =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,/i;
+
 function sanitizeImage(raw: unknown): SharedImageAttachment | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const mimeType = typeof obj.mimeType === 'string' ? obj.mimeType.trim() : '';
   const dataUrl = typeof obj.dataUrl === 'string' ? obj.dataUrl.trim() : '';
-  if (!mimeType.startsWith('image/') || !dataUrl.startsWith('data:image/')) {
+  if (
+    !ALLOWED_RASTER_IMAGE_MIME_RE.test(mimeType) ||
+    !ALLOWED_RASTER_IMAGE_DATA_URL_RE.test(dataUrl)
+  ) {
     return null;
   }
   const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 200) : undefined;
@@ -176,36 +184,42 @@ function sanitizeSelectedBlockIds(raw: unknown): string[] | undefined {
 
 async function readIndexFile(): Promise<SessionShareSummary[]> {
   const indexPath = getIndexPath();
+  let raw: string;
   try {
-    const raw = await readFile(indexPath, 'utf-8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const out: SessionShareSummary[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Partial<SessionShareSummary>;
-      if (
-        typeof rec.shareId === 'string' &&
-        isValidShareId(rec.shareId) &&
-        typeof rec.sessionId === 'string' &&
-        typeof rec.title === 'string' &&
-        typeof rec.createdAt === 'string' &&
-        typeof rec.messageCount === 'number'
-      ) {
-        out.push({
-          shareId: rec.shareId,
-          sessionId: rec.sessionId,
-          title: rec.title,
-          createdAt: rec.createdAt,
-          ...(typeof rec.updatedAt === 'string' ? { updatedAt: rec.updatedAt } : {}),
-          messageCount: rec.messageCount,
-        });
-      }
+    raw = await readFile(indexPath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return [];
     }
-    return out;
-  } catch {
-    return [];
+    throw err;
   }
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) {
+    throw new SyntaxError('Expected JSON array in session shares index');
+  }
+  const out: SessionShareSummary[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<SessionShareSummary>;
+    if (
+      typeof rec.shareId === 'string' &&
+      isValidShareId(rec.shareId) &&
+      typeof rec.sessionId === 'string' &&
+      typeof rec.title === 'string' &&
+      typeof rec.createdAt === 'string' &&
+      typeof rec.messageCount === 'number'
+    ) {
+      out.push({
+        shareId: rec.shareId,
+        sessionId: rec.sessionId,
+        title: rec.title,
+        createdAt: rec.createdAt,
+        ...(typeof rec.updatedAt === 'string' ? { updatedAt: rec.updatedAt } : {}),
+        messageCount: rec.messageCount,
+      });
+    }
+  }
+  return out;
 }
 
 export async function createSessionShare(

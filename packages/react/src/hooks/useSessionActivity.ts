@@ -1,7 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
-import { sessionStore, subscribeHostActivity } from '@acp-components/core';
+import { acpStore, sessionStore, subscribeHostActivity } from '@acp-components/core';
 import type { AgentTerminalState, Message, ToolCallState } from '@acp-components/core';
 import type {
   HostSessionActivity,
@@ -367,6 +367,9 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     }),
   );
   const idsKey = sessionIds.join(',');
+  // Persists across `idsKey` updates while the WS connection remains healthy;
+  // automatically resets to `false` whenever all registered agents disconnect.
+  const pushActiveRef = useRef(false);
 
   useEffect(() => {
     if (sessionIds.length === 0) {
@@ -378,10 +381,32 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     let tickCount = 0;
     let inFlight = false;
     let reqSeq = 0;
-    let lastPushAt = 0;
-    const PUSH_FRESH_MS = 20_000;
-    const isPushFresh = () => lastPushAt > 0 && Date.now() - lastPushAt < PUSH_FRESH_MS;
     const staleStreamingMisses = new Map<string, number>();
+
+    const hasHealthyConnection = () => {
+      const agents = acpStore.getState().agents;
+      if (agents.size === 0) return true;
+      for (const agent of agents.values()) {
+        if (agent.status === 'connected') return true;
+      }
+      return false;
+    };
+
+    const isPushActive = () => pushActiveRef.current && hasHealthyConnection();
+
+    const unsubAgents = acpStore.subscribe((state) => {
+      if (state.agents.size === 0) return;
+      let anyConnected = false;
+      for (const agent of state.agents.values()) {
+        if (agent.status === 'connected') {
+          anyConnected = true;
+          break;
+        }
+      }
+      if (!anyConnected) {
+        pushActiveRef.current = false;
+      }
+    });
 
     const reconcileStaleStreaming = (active: Record<string, HostSessionActivity>) => {
       const sessState = sessionStore.getState();
@@ -414,11 +439,12 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     };
 
     // Consume event-driven `_acp/activity_update` pushes over WebSocket directly.
-    // While fresh push updates are flowing, redundant 4s HTTP polling is suppressed;
-    // if pushes go silent (e.g. WS disconnect/reconnect), HTTP polling resumes automatically.
+    // Bridge only emits `_acp/activity_update` on initial connect and state changes
+    // (no periodic heartbeats), so once push is confirmed on a healthy WS connection,
+    // HTTP polling stays suppressed until the WS connection drops.
     const unsubPush = subscribeHostActivity((pushed) => {
       if (cancelled) return;
-      lastPushAt = Date.now();
+      pushActiveRef.current = hasHealthyConnection();
       const prevMap = sessionActivityStore.getState().bySession;
       const changedRuntimeIds: string[] = [];
       const allKeys = new Set([...Object.keys(prevMap), ...Object.keys(pushed)]);
@@ -445,11 +471,12 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       return () => {
         cancelled = true;
         unsubPush();
+        unsubAgents();
       };
     }
 
     const poll = async () => {
-      if (inFlight || isPushFresh()) return;
+      if (inFlight || isPushActive()) return;
       // Poll every 4s when visible, and every 12s when hidden so background
       // task/subagent completions still trigger desktop notifications.
       if (typeof document !== 'undefined' && document.hidden && tickCount % 3 !== 0) {
@@ -462,7 +489,7 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       const startEpoch = sessionActivityStore.getState().epoch;
       try {
         const active = await fetcher(sessionIds);
-        if (cancelled || mySeq !== reqSeq || isPushFresh()) return;
+        if (cancelled || mySeq !== reqSeq || isPushActive()) return;
         // Skip overwriting if a local runtime/kill mutation landed while this poll was in flight.
         if (sessionActivityStore.getState().epoch !== startEpoch) return;
         sessionActivityStore.getState().replaceAll(active);
@@ -482,6 +509,7 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       cancelled = true;
       reqSeq += 1;
       unsubPush();
+      unsubAgents();
       window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

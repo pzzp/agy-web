@@ -1,14 +1,13 @@
 import {
   acpStore,
-  fetchHistoricalRounds,
   findWorkspaceBySession,
   isUserVisibleContent,
   loadSession as coreLoadSession,
   reconcileRoundToolCallPatches,
   sessionStore,
 } from '@acp-components/core';
-import type { AcpClient, Message, SessionId, ToolCallState } from '@acp-components/core';
-import { getCachedRounds, putCachedRounds } from './sessionCache';
+import type { AcpClient, Message, SessionId } from '@acp-components/core';
+import { fetchAndCacheSessionRounds } from './sessionCache';
 
 export function buildSessionMarkdown(sessionId: SessionId, title?: string | null): string {
   const data = sessionStore.getState().sessions.get(sessionId);
@@ -120,40 +119,19 @@ export async function exportFullSessionToMarkdown(
   const afterLoad = sessionStore.getState().sessions.get(sessionId);
   if (afterLoad && afterLoad.loadedFromRound > 0) {
     if (options.loadEarlierRounds) {
-      await options.loadEarlierRounds();
-    } else if (client) {
+      const loadedAll = await options.loadEarlierRounds();
+      if (loadedAll === false) {
+        throw new Error('Failed to load earlier session rounds');
+      }
+    } else {
       const currentFrom = afterLoad.loadedFromRound;
       const wanted: number[] = [];
       for (let i = 0; i < currentFrom; i++) wanted.push(i);
-      const orphanUpdatesByRound = new Map<number, Array<[string, Partial<ToolCallState>]>>();
-      const cached = await getCachedRounds(sessionId, wanted, { orphanUpdatesByRound });
-      const missing = wanted.filter((idx) => !cached.has(idx));
-      if (missing.length > 0) {
-        const fetched = await fetchHistoricalRounds(client, sessionId, missing, {
-          orphanUpdatesByRound,
-        });
-        for (const [idx, msgs] of fetched) cached.set(idx, msgs);
-        const storeOrphans = sessionStore.getState().sessions.get(sessionId)?.orphanedToolCallUpdates;
-        if (orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)) {
-          reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans);
-        }
-        const toCache: Array<{
-          index: number;
-          messages: Message[];
-          orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
-        }> = [];
-        for (const idx of fetched.keys()) {
-          const msgs = cached.get(idx);
-          if (!msgs) continue;
-          const orphans = orphanUpdatesByRound.get(idx);
-          toCache.push({
-            index: idx,
-            messages: msgs,
-            ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
-          });
-        }
-        if (toCache.length > 0) void putCachedRounds(sessionId, toCache);
+      const resolved = await fetchAndCacheSessionRounds(sessionId, wanted, client);
+      if (!resolved) {
+        throw new Error('Client unavailable to load earlier session rounds');
       }
+      const { cached, orphanUpdatesByRound, batchUnresolvedOrphans } = resolved;
       let effectiveTarget = currentFrom;
       for (let i = currentFrom - 1; i >= 0; i--) {
         if (!cached.has(i)) break;
@@ -165,14 +143,26 @@ export async function exportFullSessionToMarkdown(
           const msgs = cached.get(i);
           if (msgs) toPrepend.push(...msgs);
         }
+        let unresolvedOrphans = batchUnresolvedOrphans;
+        if (effectiveTarget > 0 && orphanUpdatesByRound.size > 0) {
+          const prependedRounds = new Map<number, Message[]>();
+          for (let i = effectiveTarget; i < currentFrom; i++) {
+            const msgs = cached.get(i);
+            if (msgs) prependedRounds.set(i, msgs);
+          }
+          unresolvedOrphans = reconcileRoundToolCallPatches(prependedRounds, orphanUpdatesByRound);
+        }
         sessionStore
           .getState()
-          .prependHistoricalMessages(sessionId, toPrepend, effectiveTarget);
+          .prependHistoricalMessages(sessionId, toPrepend, effectiveTarget, unresolvedOrphans);
       }
     }
   }
 
   const finalData = sessionStore.getState().sessions.get(sessionId);
+  if (finalData && finalData.loadedFromRound > 0) {
+    throw new Error('Session history is incomplete; refusing to export truncated markdown');
+  }
   if (!finalData || finalData.messages.length === 0) {
     return false;
   }

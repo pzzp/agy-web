@@ -65,11 +65,17 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
     cfg.cwd ||
     homedir();
 
+  if (!LOOPBACK_HOSTS.has(host) && process.env.AGY_WEB_ALLOW_REMOTE_DAEMON !== '1') {
+    throw new Error(
+      `Refusing to bind unauthenticated agy-web-daemon to non-loopback host "${host}" (set AGY_WEB_ALLOW_REMOTE_DAEMON=1 to override)`,
+    );
+  }
+
   const proxyInfo = getEffectiveProxySummary(cfg, opts.proxy);
   let currentProxy = proxyInfo.effectiveProxy || undefined;
   let currentProxySource = proxyInfo.source;
   let currentNoProxy = opts.noProxy ?? proxyInfo.noProxy;
-  ensureLoopbackNoProxyInProcess(currentNoProxy);
+  ensureLoopbackNoProxyInProcess();
 
   const bridge = new PersistentAcpBridge({
     command: currentAgyBin,
@@ -108,8 +114,19 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
       ) {
         return jsonResponse({ error: 'Forbidden' }, 403);
       }
-      if (LOOPBACK_HOSTS.has(host) && !isLoopbackDirect(req, remote)) {
-        return jsonResponse({ error: 'Loopback only' }, 403);
+      if (LOOPBACK_HOSTS.has(host)) {
+        if (!isLoopbackDirect(req, remote)) {
+          return jsonResponse({ error: 'Loopback only' }, 403);
+        }
+        const hostHeader = (req.headers.get('host') ?? '').trim().toLowerCase();
+        if (hostHeader) {
+          const hostname = hostHeader.startsWith('[')
+            ? hostHeader.slice(1, hostHeader.indexOf(']'))
+            : hostHeader.replace(/:\d+$/, '');
+          if (!LOOPBACK_HOSTS.has(hostname)) {
+            return jsonResponse({ error: 'Forbidden host' }, 403);
+          }
+        }
       }
 
       if ((url.pathname === '/ws' || url.pathname === '/') && req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
@@ -153,7 +170,11 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
           const nextBin = resolveAgyBinary(opts.agyBin ?? latestCfg.agyBin);
           let nextProxy: string | undefined;
           let nextProxySource = latestProxy.source;
-          if (typeof body.proxy === 'string') {
+          if (opts.proxy?.trim()) {
+            // CLI `--proxy` flag always takes precedence over HTTP body/config reloads.
+            nextProxy = validateProxyUrl(opts.proxy);
+            nextProxySource = 'cli';
+          } else if (typeof body.proxy === 'string') {
             const raw = body.proxy.trim();
             nextProxy = raw ? validateProxyUrl(raw) : undefined;
             nextProxySource = raw ? latestProxy.source : 'none';
@@ -161,14 +182,15 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
             nextProxy = latestProxy.effectiveProxy || undefined;
           }
           const nextNoProxy =
-            typeof body.noProxy === 'string' && body.noProxy.trim()
+            opts.noProxy ??
+            (typeof body.noProxy === 'string' && body.noProxy.trim()
               ? body.noProxy.trim()
-              : opts.noProxy ?? latestProxy.noProxy;
+              : latestProxy.noProxy);
           currentAgyBin = nextBin;
           currentProxy = nextProxy;
           currentProxySource = nextProxySource;
           currentNoProxy = nextNoProxy;
-          ensureLoopbackNoProxyInProcess(currentNoProxy);
+          ensureLoopbackNoProxyInProcess();
           bridge.reloadAgent({
             command: currentAgyBin,
             proxy: currentProxy,

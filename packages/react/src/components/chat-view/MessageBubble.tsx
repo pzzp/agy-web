@@ -20,7 +20,7 @@ import { openImageLightbox } from '../../hooks/useImageLightbox';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import type { WorkDetailsMode } from '../../hooks/useWorkbenchUi';
 import { useI18n } from '../../i18n';
-import { parseFileLink } from '../../utils/fileLink';
+import { parseFileLink, safeDecode } from '../../utils/fileLink';
 import {
   buildAgentBubbleSegments,
   getToolCallShareBlockId,
@@ -145,8 +145,8 @@ function renderContent(
       );
     case 'resource': {
       const res = content as { resource: { uri: string; text?: string; mimeType?: string } };
-      const rawName = res.resource.uri.split('/').pop() || res.resource.uri;
-      const fileName = decodeURIComponent(rawName);
+      const rawName = res.resource.uri.split(/[/\\]/).pop() || res.resource.uri;
+      const fileName = safeDecode(rawName);
       const parsed = onNavigateFile ? parseFileLink(res.resource.uri, cwd) : null;
       const target =
         parsed && isViewableInFileViewer(parsed.path, res.resource.mimeType) ? parsed : null;

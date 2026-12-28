@@ -1010,12 +1010,27 @@ export interface WebPlatformOptions {
   enableFs?: boolean;
 }
 
+function detectBrowserOs(): Platform['os'] {
+  if (typeof navigator === 'undefined') return undefined;
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const raw = (
+    nav.userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    ''
+  ).toLowerCase();
+  if (raw.includes('mac') || raw.includes('iphone') || raw.includes('ipad')) return 'macos';
+  if (raw.includes('win')) return 'windows';
+  if (raw.includes('linux')) return 'linux';
+  return undefined;
+}
+
 export function createWebPlatform({ enableFs = false }: WebPlatformOptions = {}): Platform {
   const workspacesStorage = enableFs ? createServerWorkspacesStorage() : null;
 
   return {
     platform: 'web',
-    os: undefined,
+    os: detectBrowserOs(),
 
     ...(enableFs
       ? {

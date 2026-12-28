@@ -87,22 +87,43 @@ function sanitize(raw: unknown): SessionPrefsData {
   return { pinned, order, archived, titles };
 }
 
-async function backupCorruptPrefsFile(storePath: string, parseErr: unknown): Promise<void> {
-  const backupPath = `${storePath}.corrupt.${Date.now()}`;
-  console.warn(
-    `[acp-server] corrupt session prefs file at ${storePath}; backing up to ${backupPath}:`,
-    parseErr,
-  );
-  await serializeFileWrite(storePath, async () => {
+async function backupCorruptPrefsFile(
+  storePath: string,
+  parseErr: unknown,
+): Promise<SessionPrefsData> {
+  const emptyPrefs: SessionPrefsData = { pinned: [], order: [], archived: [], titles: {} };
+  return serializeFileWrite(storePath, async () => {
+    // Re-read under the write lock so a concurrent valid save is never
+    // mistakenly renamed to `.corrupt.<ts>` due to a stale lock-free read.
+    try {
+      const freshRaw = await readFile(storePath, 'utf-8');
+      const freshParsed = JSON.parse(freshRaw) as unknown;
+      if (freshParsed && typeof freshParsed === 'object' && !Array.isArray(freshParsed)) {
+        return sanitize(freshParsed);
+      }
+    } catch (recheckErr) {
+      if ((recheckErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return emptyPrefs;
+      }
+      // Confirmed still corrupt under the lock; proceed to backup.
+    }
+
+    const backupPath = `${storePath}.corrupt.${Date.now()}`;
+    console.warn(
+      `[acp-server] corrupt session prefs file at ${storePath}; backing up to ${backupPath}:`,
+      parseErr,
+    );
     try {
       await rename(storePath, backupPath);
     } catch (renameErr) {
       try {
         await copyFile(storePath, backupPath);
+        await writeJsonAtomic(storePath, emptyPrefs);
       } catch {
         throw parseErr instanceof Error ? parseErr : renameErr;
       }
     }
+    return emptyPrefs;
   });
 }
 
@@ -125,8 +146,7 @@ async function readStoreUnlocked(storePath: string): Promise<SessionPrefsData> {
     }
   } catch (err) {
     if (err instanceof SyntaxError) {
-      await backupCorruptPrefsFile(storePath, err);
-      return { pinned: [], order: [], archived: [], titles: {} };
+      return backupCorruptPrefsFile(storePath, err);
     }
     throw err;
   }

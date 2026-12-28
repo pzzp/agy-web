@@ -64,6 +64,7 @@ export interface RuntimeAuthorityContext {
   liveTasks?: readonly LiveAgyTask[];
   trackedTasks?: readonly TrackedAcpTask[];
   touchedSessionIds?: ReadonlySet<string>;
+  activePromptIds?: ReadonlySet<string>;
 }
 
 export interface KillTaskResult {
@@ -814,6 +815,7 @@ async function loadCachedSubagentDescriptors(sessionId: string): Promise<{
     const jsonNames = new Set(names.filter((n) => n.endsWith('.json')));
     const prevEntries = dirCache?.dirPath === subagentsDir ? dirCache.entries : new Map<string, CachedSubagentDescriptor>();
     const nextEntries = new Map<string, CachedSubagentDescriptor>();
+    let hadIncomplete = false;
 
     await Promise.all(
       Array.from(jsonNames).map(async (name) => {
@@ -828,7 +830,10 @@ async function loadCachedSubagentDescriptors(sessionId: string): Promise<{
           const raw = await readFile(fullPath, 'utf-8');
           const meta = JSON.parse(raw) as SubagentDescriptorFile;
           const childId = typeof meta.conversationId === 'string' ? meta.conversationId.trim() : '';
-          if (!childId || !isSafeSubagentId(childId)) return;
+          if (!childId || !isSafeSubagentId(childId)) {
+            hadIncomplete = true;
+            return;
+          }
           const role =
             meta.subagentDescriptor?.role?.trim() ||
             meta.subagentDescriptor?.typeName?.trim() ||
@@ -865,14 +870,16 @@ async function loadCachedSubagentDescriptors(sessionId: string): Promise<{
               : {}),
           });
         } catch {
-          // Ignore malformed/unreadable descriptor
+          // Descriptor may be mid-write; force a rescan on the next poll instead
+          // of caching dirMtimeMs and hiding this subagent permanently.
+          hadIncomplete = true;
         }
       }),
     );
 
     dirCache = {
       dirPath: subagentsDir,
-      dirMtimeMs: dirStat.mtimeMs,
+      dirMtimeMs: hadIncomplete ? -1 : dirStat.mtimeMs,
       entries: nextEntries,
       lastAccess: Date.now(),
     };
@@ -904,6 +911,7 @@ async function inspectSessionSubagents(
   liveTaskSessions: ReadonlySet<string>,
   agentStartedAtMs: number | null,
   agentPid?: number | null,
+  activePromptIds?: ReadonlySet<string>,
 ): Promise<SessionSubagentInfo[]> {
   if (!isSafeSessionId(sessionId)) return [];
   syncDismissScope(agentPid);
@@ -942,7 +950,7 @@ async function inspectSessionSubagents(
         status = 'completed';
       } else if (dismissedSubagents.has(`${sessionId}:${desc.childId}`)) {
         status = 'completed';
-      } else if (liveTaskSessions.has(desc.childId)) {
+      } else if (liveTaskSessions.has(desc.childId) || activePromptIds?.has(desc.childId)) {
         status = 'running';
       } else if (
         cutoff !== null &&
@@ -1652,6 +1660,7 @@ export async function inspectSessionRuntime(
     liveTaskSessions,
     auth.agentStartedAtMs,
     auth.agentPid,
+    authority?.activePromptIds,
   );
 
   // Merge live kernel tasks (authoritative for running shell tasks) with historical transcript tasks.
@@ -1901,6 +1910,7 @@ export async function inspectSessionsActivity(
         liveTaskSessions,
         auth.agentStartedAtMs,
         auth.agentPid,
+        activePromptIds,
       );
       const runningSubagents = subagents.filter((s) => s.status === 'running').length;
       const activePrompt = activePromptIds.has(sid);
@@ -2422,8 +2432,9 @@ export async function readSessionInternalEventFullContent(
 
   const needle = `"step_index":${stepIndex}`;
   const needleSpaced = `"step_index": ${stepIndex}`;
+  const stream = createReadStream(targetPath, { encoding: 'utf-8' });
   const rl = createInterface({
-    input: createReadStream(targetPath, { encoding: 'utf-8' }),
+    input: stream,
     crlfDelay: Infinity,
   });
 
@@ -2447,6 +2458,7 @@ export async function readSessionInternalEventFullContent(
     }
   } finally {
     rl.close();
+    stream.destroy();
   }
   return null;
 }
