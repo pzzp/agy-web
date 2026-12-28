@@ -123,6 +123,7 @@ function openDb(): Promise<IDBDatabase | null> {
         finish(db);
       };
       req.onerror = () => {
+        if (settled) return;
         idbDisabled = true;
         dbPromise = null;
         finish(null);

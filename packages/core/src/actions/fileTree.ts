@@ -3,6 +3,7 @@ import {
   fileTreeStore,
   findNodeByPath,
   getWorkspaceTreeGeneration,
+  isSameFsPath,
 } from '../store/fileTreeStore';
 import type { FileTreeNode, DirectoryReadHandler } from '../types';
 
@@ -161,19 +162,23 @@ export async function expandDirectory(cwd: string, path: string): Promise<void> 
     return;
   }
 
-  // Concurrency guard — skip if already loading
-  const expandKey = `${cwd}::${canonicalFsPath(targetPath)}`;
+  // Concurrency guard scoped by workspace generation and tree revision so
+  // refreshes or workspace remove+recreate never block or receive stale writes.
+  const gen = getWorkspaceTreeGeneration(cwd);
+  const treeSeq = _treeOpSeq.get(cwd) ?? 0;
+  const expandKey = `${gen}::${treeSeq}::${cwd}::${canonicalFsPath(targetPath)}`;
   if (_pendingExpands.has(expandKey)) return;
 
+  const nodeSeq = bumpNodeOpSeq(cwd, targetPath);
   store.updateNode(cwd, targetPath, { expanded: true });
   _pendingExpands.add(expandKey);
   try {
     const children = await readDir(targetPath);
-    // Re-check: workspace may have been removed or children replaced while awaiting
+    if (!isLatestNodeOp(cwd, targetPath, nodeSeq, treeSeq, gen)) return;
     const currentWs = fileTreeStore.getState().workspaces.get(cwd);
     if (!currentWs) return;
     const currentNode = findNodeByPath(currentWs.rootNodes, targetPath);
-    if (!currentNode?.loaded) {
+    if (currentNode && !currentNode.loaded) {
       store.replaceChildren(cwd, targetPath, children);
     }
   } catch {
@@ -226,7 +231,7 @@ export async function refreshNode(cwd: string, path: string): Promise<void> {
   const ws = store.workspaces.get(cwd);
   if (!ws) return;
   const gen = getWorkspaceTreeGeneration(cwd);
-  const treeSeq = _treeOpSeq.get(cwd) ?? 0;
+  const treeSeq = isSameFsPath(path, cwd) ? bumpTreeOpSeq(cwd) : (_treeOpSeq.get(cwd) ?? 0);
   const nodeSeq = bumpNodeOpSeq(cwd, path);
   try {
     const children = await readDir(path);

@@ -1499,6 +1499,7 @@ export class PersistentAcpBridge {
     }
 
     ws.on('message', (raw) => {
+      if (!this.clients.has(ws)) return;
       this.lastActiveWs = ws;
       const text =
         typeof raw === 'string'

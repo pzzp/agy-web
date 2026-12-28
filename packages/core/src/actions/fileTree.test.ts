@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fileTreeStore, findNodeByPath } from '../store/fileTreeStore';
-import { loadFileTree, refreshFileTree, refreshNode, revealFileInTree } from './fileTree';
+import { expandDirectory, loadFileTree, refreshFileTree, refreshNode, revealFileInTree } from './fileTree';
 
 describe('revealFileInTree', () => {
   beforeEach(() => {
@@ -93,5 +93,46 @@ describe('revealFileInTree', () => {
     await oldNodeRefresh;
 
     expect(fileTreeStore.getState().workspaces.get('/repo')!.rootNodes).toEqual([]);
+  });
+
+  it('discards stale expandDirectory responses after refreshFileTree and does not block re-created workspaces', async () => {
+    const dirResolvers: Array<(nodes: Array<{ name: string; path: string; kind: 'file' | 'directory' }>) => void> = [];
+    const readDir = vi.fn((dir: string) => {
+      if (dir === '/repo') {
+        return Promise.resolve([{ name: 'src', path: '/repo/src', kind: 'directory' as const }]);
+      }
+      return new Promise<Array<{ name: string; path: string; kind: 'file' | 'directory' }>>((resolve) => {
+        dirResolvers.push(resolve);
+      });
+    });
+
+    fileTreeStore.getState().initWorkspace('/repo', readDir);
+    await loadFileTree('/repo');
+
+    // Start expanding /repo/src, then refreshFileTree supersedes it
+    const staleExpand = expandDirectory('/repo', '/repo/src');
+    await refreshFileTree('/repo');
+
+    // Stale expand finishes after refreshFileTree -> must NOT write old children into refreshed tree
+    dirResolvers[0]([{ name: 'stale.ts', path: '/repo/src/stale.ts', kind: 'file' }]);
+    await staleExpand;
+    const afterRefresh = findNodeByPath(fileTreeStore.getState().workspaces.get('/repo')!.rootNodes, '/repo/src');
+    expect(afterRefresh?.loaded).toBeFalsy();
+
+    // Workspace remove + recreate while expand is in flight must not block new expand
+    const preRemoveExpand = expandDirectory('/repo', '/repo/src');
+    fileTreeStore.getState().removeWorkspace('/repo');
+    fileTreeStore.getState().initWorkspace('/repo', readDir);
+    await loadFileTree('/repo');
+
+    const freshExpand = expandDirectory('/repo', '/repo/src');
+    expect(dirResolvers).toHaveLength(3);
+    dirResolvers[2]([{ name: 'fresh.ts', path: '/repo/src/fresh.ts', kind: 'file' }]);
+    await freshExpand;
+    dirResolvers[1]([{ name: 'zombie.ts', path: '/repo/src/zombie.ts', kind: 'file' }]);
+    await preRemoveExpand;
+
+    const finalSrc = findNodeByPath(fileTreeStore.getState().workspaces.get('/repo')!.rootNodes, '/repo/src');
+    expect(finalSrc?.children?.map((c) => c.name)).toEqual(['fresh.ts']);
   });
 });

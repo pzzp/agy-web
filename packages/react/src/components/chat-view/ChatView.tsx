@@ -984,19 +984,22 @@ export function ChatView({
       };
     };
 
-    const totalCount = Math.max(serverTurnIndex.length, loadedFromRound + rounds.length);
+    const lastServerIdx =
+      rounds.length > 0 ? rounds[rounds.length - 1].serverIndex : loadedFromRound - 1;
+    const totalCount = Math.max(serverTurnIndex.length, lastServerIdx + 1);
     if (totalCount < 2) return [];
 
-    if (serverTurnIndex.length === 0 && loadedFromRound === 0) {
-      return rounds.map((r, idx) => buildLocalEntry(r, idx));
+    const roundByServerIdx = new Map<number, Round>();
+    for (const r of rounds) {
+      roundByServerIdx.set(r.serverIndex, r);
     }
 
     const merged: TurnNavigatorEntry[] = [];
     for (let i = 0; i < totalCount; i++) {
       const serverEntry = serverTurnIndex[i];
-      const localIdx = i - loadedFromRound;
-      if (localIdx >= 0 && localIdx < rounds.length) {
-        const localEntry = buildLocalEntry(rounds[localIdx], i);
+      const localRound = roundByServerIdx.get(i);
+      if (localRound) {
+        const localEntry = buildLocalEntry(localRound, i);
         merged.push({
           index: i,
           userPreview: localEntry.userPreview || serverEntry?.userPreview || '',
@@ -1459,8 +1462,8 @@ export function ChatView({
     if (pending.roundIdx < loadedFromRound) return;
     if (
       hiddenRoundCount > 0 &&
-      visibleRounds.length > 0 &&
-      pending.roundIdx < visibleRounds[0].serverIndex
+      rounds[hiddenRoundCount - 1] !== undefined &&
+      rounds[hiddenRoundCount - 1].serverIndex >= pending.roundIdx
     ) {
       return;
     }
@@ -1550,6 +1553,7 @@ export function ChatView({
     sessionId,
     loadedFromRound,
     hiddenRoundCount,
+    rounds,
     visibleRounds,
     cancelActiveJump,
   ]);
@@ -3344,11 +3348,11 @@ export function ChatView({
                 const localStart = range.startIndex - firstItemIndex;
                 if (!isJumpingRef.current) {
                   const topRound = findTopVisibleRoundIndex(scrollerElRef.current);
-                  const maxIdx = Math.max(0, loadedFromRound + rounds.length - 1);
-                  const fallbackStart = Math.max(
+                  const clampedLocal = Math.max(
                     0,
-                    Math.min(maxIdx, totalEarlierRounds + Math.max(0, localStart)),
+                    Math.min(visibleRounds.length - 1, Math.max(0, localStart)),
                   );
+                  const fallbackStart = visibleRounds[clampedLocal]?.serverIndex ?? 0;
                   const nextActive = topRound ?? fallbackStart;
                   setActiveTurnIdx((prev) => (prev === nextActive ? prev : nextActive));
                 }

@@ -722,6 +722,11 @@ export async function loadTailSession(
         typeof res.loadedFromRound === 'number' && res.loadedFromRound >= 0
           ? res.loadedFromRound
           : 0;
+
+      // Flush buffered 16ms text chunks BEFORE stamping `loadedFromRound` indices
+      // so every tail text message is present in `sessionStore` and receives its
+      // explicit server `roundIndex`.
+      flushSessionChunkBatcher(sessionId);
       sessionStore.getState().setWindowedHistoryMeta(sessionId, {
         turnIndex: rawTurnIndex,
         loadedFromRound,
@@ -738,7 +743,6 @@ export async function loadTailSession(
       }
 
       acpStore.getState().updateSession(sessionId, { loaded: true });
-      flushSessionChunkBatcher(sessionId);
       sessionStore.getState().setIsLoadingHistory(sessionId, false);
       succeeded = true;
       flushQueuedPromptIfIdle(client, sessionId);
@@ -803,11 +807,12 @@ export async function fetchHistoricalRounds(
       if (!item || typeof item !== 'object') continue;
       const rec = item as { index?: unknown; updates?: unknown };
       if (typeof rec.index !== 'number' || !Array.isArray(rec.updates)) continue;
+      const roundIndex = rec.index;
       const roundOrphans = new Map<string, Partial<ToolCallState>>();
-      const msgs = materializeUpdatesToMessages(rec.updates, `hist-r${rec.index}`, {
+      const msgs = materializeUpdatesToMessages(rec.updates, `hist-r${roundIndex}`, {
         orphanToolCallUpdates: roundOrphans,
-      });
-      result.set(rec.index, msgs);
+      }).map((m) => ({ ...m, roundIndex }));
+      result.set(roundIndex, msgs);
       if (roundOrphans.size > 0) {
         const entries = Array.from(roundOrphans.entries());
         perRoundOrphans.set(rec.index, entries);

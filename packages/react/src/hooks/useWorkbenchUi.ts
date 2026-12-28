@@ -889,7 +889,10 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       } else {
         nextMounted = nextMounted.map((k) => (k === fromKey ? toKey : k));
       }
-      terminalSessionLruOrder.set(toKey, prevLru ?? ++terminalSessionLruSeq);
+      terminalSessionLruOrder.set(
+        toKey,
+        Math.max(prevLru ?? 0, terminalSessionLruOrder.get(toKey) ?? 0) || ++terminalSessionLruSeq,
+      );
     }
     set({
       sessionTerminals: nextMap,

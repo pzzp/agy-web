@@ -112,7 +112,7 @@ function flagBool(flags: Record<string, string | boolean>, ...names: string[]): 
 function ensureProbeNoProxy(url: string): void {
   let host = '';
   try {
-    host = new URL(url).hostname;
+    host = new URL(url).hostname.replace(/^\[|\]$/g, '');
   } catch {
     // Ignore malformed URL
   }

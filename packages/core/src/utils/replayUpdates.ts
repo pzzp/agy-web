@@ -480,15 +480,22 @@ export function materializeUpdatesToMessages(
             prev ? mergeToolCallPatch(prev, patch) : { ...patch },
           );
         }
-        const stepPlan = extractStepsPlan(mergedToolCall ?? update.toolCall);
-        if (stepPlan && !plansEqual(lastPlan, stepPlan)) {
-          lastPlan = stepPlan;
-          messages = upsertPlanInMessages(
-            messages,
-            { type: 'plan', plan: stepPlan },
-            () => nextId('plan'),
-            0,
-          );
+        const shouldExtractPlan =
+          update.create ||
+          update.toolCall.rawInput !== undefined ||
+          !existing ||
+          !extractStepsPlan(existing);
+        if (shouldExtractPlan) {
+          const stepPlan = extractStepsPlan(mergedToolCall ?? update.toolCall);
+          if (stepPlan && !plansEqual(lastPlan, stepPlan)) {
+            lastPlan = stepPlan;
+            messages = upsertPlanInMessages(
+              messages,
+              { type: 'plan', plan: stepPlan },
+              () => nextId('plan'),
+              0,
+            );
+          }
         }
         break;
       }

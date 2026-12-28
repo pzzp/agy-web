@@ -822,13 +822,14 @@ export function normalizeWorkspacePath(cwd: string): string {
   const trimmed = cwd.trim();
   if (!trimmed) return '';
   if (trimmed === '/') return '/';
-  if (/^[A-Za-z]:[/\\]+$/.test(trimmed)) {
-    return `${trimmed.slice(0, 2).toUpperCase()}${trimmed[2]}`;
+  if (/^[A-Za-z]:[/\\]*$/.test(trimmed)) {
+    return `${trimmed.slice(0, 2).toUpperCase()}/`;
   }
   const withoutTrailing = trimmed.replace(/[/\\]+$/, '');
   if (!withoutTrailing) return '/';
-  if (/^[A-Za-z]:$/.test(withoutTrailing)) return `${withoutTrailing.toUpperCase()}\\`;
-  return withoutTrailing;
+  return /^[a-z]:/.test(withoutTrailing)
+    ? `${withoutTrailing[0].toUpperCase()}${withoutTrailing.slice(1)}`
+    : withoutTrailing;
 }
 
 function normalizeWorkspacePathList(paths: string[]): string[] {

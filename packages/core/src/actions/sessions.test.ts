@@ -971,6 +971,8 @@ describe('windowed history (loadTailSession / fetchHistoricalRounds)', () => {
       indices: [0, 1],
     });
     expect(fetched.size).toBe(2);
+    expect(fetched.get(0)?.every((m) => m.roundIndex === 0)).toBe(true);
+    expect(fetched.get(1)?.every((m) => m.roundIndex === 1)).toBe(true);
 
     const prependMsgs = [...(fetched.get(0) ?? []), ...(fetched.get(1) ?? [])];
     sessionStore.getState().prependHistoricalMessages(sid, prependMsgs, 0);

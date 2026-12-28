@@ -736,14 +736,21 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
         if (update.patchMetadata && patch._meta !== undefined) patch._meta = mergeMetadata(existing?._meta, patch._meta);
         if (existing || !update.create) store.updateToolCall(sessionId, toolCallId, patch);
         else store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
-        const mergedToolCall =
-          sessionStore.getState().sessions.get(sessionId)?.pendingToolCalls.get(toolCallId) ??
-          update.toolCall;
-        const stepPlan = extractStepsPlan(mergedToolCall);
-        if (stepPlan) {
-          const prevPlan = sessionStore.getState().sessions.get(sessionId)?.plan ?? [];
-          if (!plansEqual(prevPlan, stepPlan)) {
-            store.setPlan(sessionId, stepPlan);
+        const shouldExtractPlan =
+          update.create ||
+          update.toolCall.rawInput !== undefined ||
+          !existing ||
+          !extractStepsPlan(existing);
+        if (shouldExtractPlan) {
+          const mergedToolCall =
+            sessionStore.getState().sessions.get(sessionId)?.pendingToolCalls.get(toolCallId) ??
+            update.toolCall;
+          const stepPlan = extractStepsPlan(mergedToolCall);
+          if (stepPlan) {
+            const prevPlan = sessionStore.getState().sessions.get(sessionId)?.plan ?? [];
+            if (!plansEqual(prevPlan, stepPlan)) {
+              store.setPlan(sessionId, stepPlan);
+            }
           }
         }
         break;

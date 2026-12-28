@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import {
+  dismissSessionSubagent,
   inspectSessionInternalEvents,
   inspectSessionRuntime,
   inspectSessionsActivity,
@@ -542,8 +543,9 @@ test('authority dismissedSchedules/dismissedSubagents and activePromptIds overri
     assert.equal(subMap.get('sub-dism-0002'), 'completed');
     assert.equal(rt.tasks.some((t) => t.taskId === 'task-999'), false);
 
-    // When daemon authority is explicitly provided as empty sets (e.g. after agent restart),
-    // authority is sole source of truth and stale local sets do not override it.
+    // Populate module-local dismissed state via public API, then verify explicit empty
+    // daemon authority (e.g. after agent restart) remains sole source of truth.
+    await dismissSessionSubagent(parentId, 'sub-dism-0002', 99999);
     const rtAfterRestart = await inspectSessionRuntime(parentId, false, {
       agentPid: 99999,
       agentStartedAtMs,

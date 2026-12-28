@@ -12,7 +12,11 @@ import {
   isLoopbackDirect,
   serveNodeDiskFile,
 } from '../dist/routes/index.js';
-import { addServerWorkspace, loadServerWorkspaces } from '../dist/workspaces.js';
+import {
+  addServerWorkspace,
+  loadServerWorkspaces,
+  normalizeWorkspacePath,
+} from '../dist/workspaces.js';
 import { assertSafeRepoPath } from '../dist/gitService.js';
 
 function makeTestHandler(overrides = {}) {
@@ -312,4 +316,14 @@ test('assertSafeRepoPath allows nested files and rejects parent directory traver
   assert.equal(assertSafeRepoPath(root, 'src/app.ts'), join(root, 'src', 'app.ts'));
   assert.throws(() => assertSafeRepoPath(root, '../outside.txt'), /escapes git repository root/i);
   assert.throws(() => assertSafeRepoPath(root, '../../etc/passwd'), /escapes git repository root/i);
+});
+
+test('normalizeWorkspacePath maps Windows drive root variants to one canonical uppercase root', () => {
+  assert.equal(normalizeWorkspacePath('c:'), 'C:/');
+  assert.equal(normalizeWorkspacePath('C:/'), 'C:/');
+  assert.equal(normalizeWorkspacePath('c:\\'), 'C:/');
+  assert.equal(normalizeWorkspacePath('C:\\\\'), 'C:/');
+  assert.equal(normalizeWorkspacePath('c:\\Users\\alice\\'), 'C:\\Users\\alice');
+  assert.equal(normalizeWorkspacePath('/'), '/');
+  assert.equal(normalizeWorkspacePath('/workspace/repo///'), '/workspace/repo');
 });
