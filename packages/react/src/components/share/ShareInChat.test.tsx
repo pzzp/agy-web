@@ -168,6 +168,7 @@ describe('In-chat share selection & ShareViewer', () => {
           toolSummaries: [{ title: 'Read src/app.ts', status: 'completed' }],
         },
       ],
+      selectedBlockIds: ['user:u1', 'tg-a1-1', 'part:a1-2'],
     });
 
     // Public read-only URL appears inline in the bottom bar
@@ -201,5 +202,121 @@ describe('In-chat share selection & ShareViewer', () => {
     expect(screen.getByText(/index\.ts:10/)).toBeTruthy();
     expect(document.title).toBe('Architecture Review');
     expect(screen.queryByText(/AGY Web|锁定消息|静态快照|只读快照|locked message|Static snapshot|Read-only Snapshot/i)).toBeNull();
+  });
+
+  it('supports sharing a subagent transcript and updating an existing share in place with restored selections', async () => {
+    const subSid = 'subagent-sess-42';
+    sessionStore.getState().ensureSession(subSid);
+    sessionStore.getState().addMessage(subSid, {
+      id: 'u1',
+      role: 'user',
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Analyze scheduling latency' }] }],
+    });
+    sessionStore.getState().addMessage(subSid, {
+      id: 'a1',
+      role: 'agent',
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Initial latency breakdown.' }] }],
+    });
+    sessionStore.getState().addMessage(subSid, {
+      id: 'u2',
+      role: 'user',
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Explain the stall in detail' }] }],
+    });
+    sessionStore.getState().addMessage(subSid, {
+      id: 'a2',
+      role: 'agent',
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Detailed stall root cause.' }] }],
+    });
+
+    const existingId = 'SubShareUpdate12345678';
+    const getMock = vi.fn(async () => ({
+      version: 1 as const,
+      shareId: existingId,
+      sessionId: subSid,
+      title: 'Latency Report',
+      createdAt: '2026-12-28T03:00:00.000Z',
+      messageCount: 2,
+      messages: [
+        { id: 'user:u1', role: 'user' as const, text: 'Analyze scheduling latency' },
+        { id: 'part:a1-0', role: 'assistant' as const, text: 'Initial latency breakdown.' },
+      ],
+      selectedBlockIds: ['user:u1', 'part:a1-0'],
+    }));
+    const updateMock = vi.fn(async () => ({
+      shareId: existingId,
+      sessionId: subSid,
+      title: 'Latency Report',
+      createdAt: '2026-12-28T03:00:00.000Z',
+      updatedAt: '2026-12-28T04:00:00.000Z',
+      messageCount: 3,
+    }));
+    const listMock = vi.fn(async () => [
+      {
+        shareId: existingId,
+        sessionId: subSid,
+        title: 'Latency Report',
+        createdAt: '2026-12-28T03:00:00.000Z',
+        messageCount: 2,
+      },
+    ]);
+
+    const platform = makePlatform({
+      shares: {
+        create: vi.fn(),
+        get: getMock,
+        update: updateMock,
+        list: listMock,
+        remove: vi.fn(async () => true),
+      },
+    });
+
+    render(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={{ getClient: () => null, connectAgent: vi.fn(), disconnectAgent: vi.fn() }}>
+            <ChatView
+              sessionId={subSid}
+              sessionTitleOverride="Codebase Researcher"
+              readOnlySubagent={true}
+              showHeader={false}
+              showRuntimeBars={false}
+              shareMode={true}
+              editingShareId={existingId}
+            />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    await waitFor(() => expect(getMock).toHaveBeenCalledWith(existingId));
+
+    // Previous selection (u1 + a1) is restored, while follow-up round (u2 + a2) starts unchecked
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(4);
+    await waitFor(() => {
+      expect(checkboxes[0].getAttribute('aria-checked')).toBe('true');
+      expect(checkboxes[1].getAttribute('aria-checked')).toBe('true');
+      expect(checkboxes[2].getAttribute('aria-checked')).toBe('false');
+      expect(checkboxes[3].getAttribute('aria-checked')).toBe('false');
+    });
+
+    // User ticks the new clarification output (a2) and updates the existing share in place
+    fireEvent.click(checkboxes[3]);
+    fireEvent.click(screen.getByRole('button', { name: /更新分享/ }));
+
+    await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
+    expect(updateMock).toHaveBeenCalledWith(existingId, {
+      title: 'Latency Report',
+      messages: [
+        { id: 'user:u1', role: 'user', text: 'Analyze scheduling latency' },
+        {
+          id: 'part:a1-0',
+          role: 'assistant',
+          text: 'Initial latency breakdown.\n\nDetailed stall root cause.',
+        },
+      ],
+      selectedBlockIds: ['user:u1', 'part:a1-0', 'part:a2-0'],
+    });
+    expect(await screen.findByText('分享链接已更新')).toBeTruthy();
   });
 });

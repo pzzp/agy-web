@@ -2,8 +2,10 @@ import {
   createSessionShare,
   deleteSessionShare,
   getPublicSessionShare,
+  getSessionShareDetail,
   isValidShareId,
   listSessionShares,
+  updateSessionShare,
   type SharedMessage,
 } from '../sessionShares.js';
 import {
@@ -68,31 +70,68 @@ export async function handleSharesRoutes(
         sessionId?: unknown;
         title?: unknown;
         messages?: unknown;
+        selectedBlockIds?: unknown;
       };
       const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
       const title = typeof body.title === 'string' ? body.title : '';
       const messages = Array.isArray(body.messages) ? (body.messages as SharedMessage[]) : [];
+      const selectedBlockIds = Array.isArray(body.selectedBlockIds)
+        ? (body.selectedBlockIds as string[])
+        : undefined;
       if (!sessionId || messages.length === 0) {
         return jsonRes({ error: 'Expected { sessionId: string, title: string, messages: [...] }' }, 400);
       }
-      const share = await createSessionShare({ sessionId, title, messages });
+      const share = await createSessionShare({ sessionId, title, messages, selectedBlockIds });
       return jsonRes({ share }, 201, true);
     } catch (err) {
       return errorRes(err, 'Failed to create session share');
     }
   }
 
-  const deleteMatch = url.pathname.match(/^\/api\/shares\/([^/]+)$/);
-  if (deleteMatch && req.method === 'DELETE') {
-    try {
-      const shareId = decodeRouteParam(deleteMatch[1]);
-      if (!isValidShareId(shareId)) {
-        return jsonRes({ error: 'Invalid share id' }, 400);
+  const shareItemMatch = url.pathname.match(/^\/api\/shares\/([^/]+)$/);
+  if (shareItemMatch) {
+    const shareId = decodeRouteParam(shareItemMatch[1]);
+    if (!isValidShareId(shareId)) {
+      return jsonRes({ error: 'Invalid share id' }, 400);
+    }
+    if (req.method === 'GET') {
+      try {
+        const share = await getSessionShareDetail(shareId);
+        if (!share) return jsonRes({ error: 'Share not found' }, 404, true);
+        return jsonRes({ share }, 200, true);
+      } catch (err) {
+        return errorRes(err, 'Failed to read session share');
       }
-      const deleted = await deleteSessionShare(shareId);
-      return jsonRes({ ok: true, deleted }, 200, true);
-    } catch (err) {
-      return errorRes(err, 'Failed to delete session share');
+    }
+    if (req.method === 'PUT') {
+      try {
+        const body = ((await readJsonBody(req, MAX_SHARE_PAYLOAD_BYTES)) ?? {}) as {
+          title?: unknown;
+          messages?: unknown;
+          selectedBlockIds?: unknown;
+        };
+        const title = typeof body.title === 'string' ? body.title : undefined;
+        const messages = Array.isArray(body.messages) ? (body.messages as SharedMessage[]) : [];
+        const selectedBlockIds = Array.isArray(body.selectedBlockIds)
+          ? (body.selectedBlockIds as string[])
+          : undefined;
+        if (messages.length === 0) {
+          return jsonRes({ error: 'Expected { title?: string, messages: [...] }' }, 400);
+        }
+        const share = await updateSessionShare(shareId, { title, messages, selectedBlockIds });
+        if (!share) return jsonRes({ error: 'Share not found' }, 404, true);
+        return jsonRes({ share }, 200, true);
+      } catch (err) {
+        return errorRes(err, 'Failed to update session share');
+      }
+    }
+    if (req.method === 'DELETE') {
+      try {
+        const deleted = await deleteSessionShare(shareId);
+        return jsonRes({ ok: true, deleted }, 200, true);
+      } catch (err) {
+        return errorRes(err, 'Failed to delete session share');
+      }
     }
   }
 

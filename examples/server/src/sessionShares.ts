@@ -31,12 +31,15 @@ export interface SessionShareSummary {
   sessionId: string;
   title: string;
   createdAt: string;
+  updatedAt?: string;
   messageCount: number;
 }
 
 export interface SessionShareSnapshot extends SessionShareSummary {
   version: 1;
   messages: SharedMessage[];
+  /** Private UI selection state used to restore checkboxes when updating a share in place. */
+  selectedBlockIds?: string[];
 }
 
 export interface PublicSessionShareSnapshot {
@@ -44,6 +47,7 @@ export interface PublicSessionShareSnapshot {
   shareId: string;
   title: string;
   createdAt: string;
+  updatedAt?: string;
   messageCount: number;
   messages: SharedMessage[];
 }
@@ -52,6 +56,13 @@ export interface CreateSessionShareInput {
   sessionId: string;
   title: string;
   messages: SharedMessage[];
+  selectedBlockIds?: string[];
+}
+
+export interface UpdateSessionShareInput {
+  title?: string;
+  messages: SharedMessage[];
+  selectedBlockIds?: string[];
 }
 
 const SHARE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
@@ -148,6 +159,21 @@ function sanitizeMessages(raw: unknown): SharedMessage[] {
   return out;
 }
 
+function sanitizeSelectedBlockIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 160);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_MESSAGES_PER_SHARE * 4) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 async function readIndexFile(): Promise<SessionShareSummary[]> {
   const indexPath = getIndexPath();
   try {
@@ -171,6 +197,7 @@ async function readIndexFile(): Promise<SessionShareSummary[]> {
           sessionId: rec.sessionId,
           title: rec.title,
           createdAt: rec.createdAt,
+          ...(typeof rec.updatedAt === 'string' ? { updatedAt: rec.updatedAt } : {}),
           messageCount: rec.messageCount,
         });
       }
@@ -195,6 +222,7 @@ export async function createSessionShare(
   const title =
     (typeof input.title === 'string' ? input.title.trim() : '').slice(0, MAX_TITLE_CHARS) ||
     'Shared Conversation';
+  const selectedBlockIds = sanitizeSelectedBlockIds(input.selectedBlockIds);
 
   const shareId = randomBytes(18).toString('base64url');
   const createdAt = new Date().toISOString();
@@ -209,10 +237,84 @@ export async function createSessionShare(
     version: 1,
     ...summary,
     messages,
+    ...(selectedBlockIds ? { selectedBlockIds } : {}),
   };
 
   const dir = getSharesDir();
   await mkdir(dir, { recursive: true });
+  await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
+
+  const indexPath = getIndexPath();
+  await serializeFileWrite(indexPath, async () => {
+    const current = await readIndexFile();
+    const next = [summary, ...current.filter((item) => item.shareId !== shareId)];
+    await writeJsonAtomic(indexPath, next);
+  });
+
+  return summary;
+}
+
+export async function getSessionShareDetail(
+  shareId: string,
+): Promise<SessionShareSnapshot | null> {
+  if (!isValidShareId(shareId)) return null;
+  try {
+    const raw = await readFile(getSnapshotPath(shareId), 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<SessionShareSnapshot>;
+    if (!parsed || !Array.isArray(parsed.messages) || typeof parsed.sessionId !== 'string') {
+      return null;
+    }
+    const selectedBlockIds = sanitizeSelectedBlockIds(parsed.selectedBlockIds);
+    return {
+      version: 1,
+      shareId,
+      sessionId: parsed.sessionId,
+      title: typeof parsed.title === 'string' ? parsed.title : 'Shared Conversation',
+      createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
+      ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
+      messageCount:
+        typeof parsed.messageCount === 'number' ? parsed.messageCount : parsed.messages.length,
+      messages: parsed.messages,
+      ...(selectedBlockIds ? { selectedBlockIds } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function updateSessionShare(
+  shareId: string,
+  input: UpdateSessionShareInput,
+): Promise<SessionShareSummary | null> {
+  if (!isValidShareId(shareId)) return null;
+  const existing = await getSessionShareDetail(shareId);
+  if (!existing) return null;
+
+  const messages = sanitizeMessages(input.messages);
+  if (messages.length === 0) {
+    throw new Error('Select at least one message to share');
+  }
+  const title =
+    (typeof input.title === 'string' ? input.title.trim() : '').slice(0, MAX_TITLE_CHARS) ||
+    existing.title;
+  const selectedBlockIds = sanitizeSelectedBlockIds(input.selectedBlockIds);
+  const updatedAt = new Date().toISOString();
+
+  const summary: SessionShareSummary = {
+    shareId,
+    sessionId: existing.sessionId,
+    title,
+    createdAt: existing.createdAt,
+    updatedAt,
+    messageCount: messages.length,
+  };
+  const snapshot: SessionShareSnapshot = {
+    version: 1,
+    ...summary,
+    messages,
+    ...(selectedBlockIds ? { selectedBlockIds } : {}),
+  };
+
   await writeJsonAtomic(getSnapshotPath(shareId), snapshot);
 
   const indexPath = getIndexPath();
@@ -265,6 +367,7 @@ export async function getPublicSessionShare(
       shareId,
       title: typeof parsed.title === 'string' ? parsed.title : 'Shared Conversation',
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
+      ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
       messageCount:
         typeof parsed.messageCount === 'number' ? parsed.messageCount : parsed.messages.length,
       messages: parsed.messages,

@@ -155,12 +155,22 @@ export interface ChatViewProps {
   showRuntimeBars?: boolean;
   /** Optional workspace cwd fallback when viewing a subagent transcript. */
   workspaceCwdOverride?: string | null;
+  /** Optional title override when viewing a subagent transcript not listed in top-level workspaces. */
+  sessionTitleOverride?: string | null;
+  /** Optional agentId override when viewing a subagent transcript so historical round loading works identically. */
+  agentIdOverride?: string | null;
   /** True when inspecting a subagent transcript rather than a top-level session. */
   readOnlySubagent?: boolean;
   /** When true, activates in-place multi-select share mode inside the conversation. */
   shareMode?: boolean;
   /** Called when the user exits in-place share selection mode. */
   onExitShareMode?: () => void;
+  /** Optional existing shareId to update in place while shareMode is active. */
+  editingShareId?: string | null;
+  /** Called when switching between creating a new share and updating an existing share. */
+  onChangeEditingShareId?: (shareId: string | null) => void;
+  /** Notifies parent containers whenever this session's shares list changes. */
+  onSessionSharesChange?: (sessionId: SessionId, shares: HostSessionShareSummary[]) => void;
 }
 
 const INITIAL_VISIBLE_ROUNDS = 4;
@@ -412,9 +422,14 @@ export function ChatView({
   showHeader = true,
   showRuntimeBars = showHeader,
   workspaceCwdOverride,
+  sessionTitleOverride,
+  agentIdOverride,
   readOnlySubagent = false,
   shareMode = false,
   onExitShareMode,
+  editingShareId,
+  onChangeEditingShareId,
+  onSessionSharesChange,
 }: ChatViewProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n.language?.startsWith('zh');
@@ -493,6 +508,10 @@ export function ChatView({
   const { forkSession, branchSessionAtMessage, setActiveSession, createSession } = useSessions();
   const { agentSkills } = useSkills();
   const agent = useAcpStore((s) => {
+    if (agentIdOverride) {
+      const explicit = s.agents.get(agentIdOverride);
+      if (explicit) return explicit;
+    }
     if (!sessionId) return undefined;
     for (const [, ws] of s.workspaces) {
       const meta = ws.sessions.get(sessionId);
@@ -540,7 +559,7 @@ export function ChatView({
   const { openFile: openFileAction } = useFileViewer();
   // Host override takes precedence; otherwise route to the global file viewer.
   const navigateFile = onNavigateFile ?? openFileAction;
-  const sessionTitle = useAcpStore((s) => {
+  const storeSessionTitle = useAcpStore((s) => {
     if (!sessionId) return null;
     for (const ws of s.workspaces.values()) {
       const meta = ws.sessions.get(sessionId);
@@ -548,6 +567,7 @@ export function ChatView({
     }
     return null;
   });
+  const sessionTitle = sessionTitleOverride || storeSessionTitle;
   const storeWorkspaceCwd = useAcpStore((s) => {
     if (!sessionId) return null;
     for (const ws of s.workspaces.values()) {
@@ -2116,14 +2136,30 @@ export function ChatView({
   const [shareTitle, setShareTitle] = useState('');
   const [creatingShare, setCreatingShare] = useState(false);
   const [createdShare, setCreatedShare] = useState<HostSessionShareSummary | null>(null);
+  const [lastShareAction, setLastShareAction] = useState<'created' | 'updated'>('created');
   const [copiedShareId, setCopiedShareId] = useState<string | null>(null);
   const [existingShares, setExistingShares] = useState<HostSessionShareSummary[]>([]);
   const [loadingExistingShares, setLoadingExistingShares] = useState(false);
   const [existingSharesOpen, setExistingSharesOpen] = useState(false);
   const [deletingShareId, setDeletingShareId] = useState<string | null>(null);
+  const [internalEditingShareId, setInternalEditingShareId] = useState<string | null>(null);
+  const [loadingEditingShare, setLoadingEditingShare] = useState(false);
   const lastShareClickedIdRef = useRef<string | null>(null);
   const pendingSelectAllAfterLoadRef = useRef(false);
+  const pendingRestoreShareIdsRef = useRef<Set<string> | null>(null);
   const sharePopoverRef = useRef<HTMLDivElement>(null);
+
+  const activeEditingShareId =
+    editingShareId !== undefined ? editingShareId : internalEditingShareId;
+  const setActiveEditingShareId = useCallback(
+    (nextId: string | null) => {
+      if (onChangeEditingShareId) onChangeEditingShareId(nextId);
+      else setInternalEditingShareId(nextId);
+    },
+    [onChangeEditingShareId],
+  );
+  const onSessionSharesChangeRef = useRef(onSessionSharesChange);
+  onSessionSharesChangeRef.current = onSessionSharesChange;
 
   const shareBlocks = useMemo(() => {
     if (!shareMode) return [];
@@ -2153,6 +2189,8 @@ export function ChatView({
     () => new Set(shareBlocks.map((b) => b.id)),
     [shareBlocks],
   );
+  const shareSelectableIdsRef = useRef(shareSelectableIds);
+  shareSelectableIdsRef.current = shareSelectableIds;
   const shareBlockOrder = useMemo(() => shareBlocks.map((b) => b.id), [shareBlocks]);
   const defaultShareBlockIds = useMemo(
     () => collectDefaultSelectedBlockIds(shareBlocks),
@@ -2179,35 +2217,45 @@ export function ChatView({
     () => (shareMode ? buildSharedMessagesFromBlocks(shareBlocks, shareSelectedIds) : []),
     [shareMode, shareBlocks, shareSelectedIds],
   );
+  const orderedSelectedShareBlockIds = useMemo(
+    () => (shareMode ? shareBlocks.filter((b) => shareSelectedIds.has(b.id)).map((b) => b.id) : []),
+    [shareMode, shareBlocks, shareSelectedIds],
+  );
 
   const sessionTitleRef = useRef(sessionTitle);
   sessionTitleRef.current = sessionTitle;
+  const loadedFromRoundForShareRef = useRef(loadedFromRound);
+  loadedFromRoundForShareRef.current = loadedFromRound;
+  const loadRoundRangeRef = useRef(loadRoundRange);
+  loadRoundRangeRef.current = loadRoundRange;
 
-  // Initialize selection and load existing 1-to-many shares when entering share mode.
+  // Load existing 1-to-many shares when entering share mode (works for main sessions and subagents).
   useEffect(() => {
     if (!shareMode || !sessionId) {
       pendingSelectAllAfterLoadRef.current = false;
+      pendingRestoreShareIdsRef.current = null;
       setExistingSharesOpen(false);
+      setLoadingEditingShare(false);
+      if (editingShareId === undefined) {
+        setInternalEditingShareId(null);
+      }
       return;
     }
     let cancelled = false;
-    setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocksRef.current));
-    setShareTitle(
-      (sessionTitleRef.current || '').trim() || (isZh ? '共享会话' : 'Shared Conversation'),
-    );
     setCreatedShare(null);
     setCopiedShareId(null);
     setExistingSharesOpen(false);
     setQuoteSelection(null);
     lastShareClickedIdRef.current = null;
-    pendingSelectAllAfterLoadRef.current = false;
 
     if (platform?.shares) {
       setLoadingExistingShares(true);
       void platform.shares
         .list(sessionId)
         .then((list) => {
-          if (!cancelled) setExistingShares(list);
+          if (cancelled) return;
+          setExistingShares(list);
+          onSessionSharesChangeRef.current?.(sessionId, list);
         })
         .catch(() => {
           if (!cancelled) setExistingShares([]);
@@ -2222,14 +2270,91 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [shareMode, sessionId, isZh, platform]);
+  }, [shareMode, sessionId, editingShareId, platform]);
 
-  // Complete Select All once earlier rounds finish loading.
+  // Initialize selection either for a new share (default Select All) or for updating an existing share in place.
   useEffect(() => {
-    if (!shareMode || !pendingSelectAllAfterLoadRef.current) return;
+    if (!shareMode || !sessionId) return;
+    let cancelled = false;
+    setCreatedShare(null);
+    lastShareClickedIdRef.current = null;
+    pendingSelectAllAfterLoadRef.current = false;
+    pendingRestoreShareIdsRef.current = null;
+
+    if (!activeEditingShareId) {
+      setLoadingEditingShare(false);
+      setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocksRef.current));
+      setShareTitle(
+        (sessionTitleRef.current || '').trim() || (isZh ? '共享会话' : 'Shared Conversation'),
+      );
+      return;
+    }
+
+    if (!platform?.shares?.get) {
+      setLoadingEditingShare(false);
+      return;
+    }
+
+    setLoadingEditingShare(true);
+    void platform.shares
+      .get(activeEditingShareId)
+      .then((detail) => {
+        if (cancelled) return;
+        if (!detail) {
+          showToast({
+            kind: 'warning',
+            message: isZh ? '未找到要更新的分享链接' : 'Share link not found',
+          });
+          setActiveEditingShareId(null);
+          return;
+        }
+        setShareTitle(detail.title);
+        const restoredList =
+          detail.selectedBlockIds && detail.selectedBlockIds.length > 0
+            ? detail.selectedBlockIds
+            : detail.messages.map((m) => m.id);
+        const restoredSet = new Set(restoredList);
+        const currentIds = shareSelectableIdsRef.current;
+        const hasUnloadedSelection = restoredList.some((id) => !currentIds.has(id));
+        if (hasUnloadedSelection && loadedFromRoundForShareRef.current > 0) {
+          pendingRestoreShareIdsRef.current = restoredSet;
+          void loadRoundRangeRef.current(0);
+        }
+        setShareSelectedIds(restoredSet);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        showToast({
+          kind: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : isZh
+                ? '读取原分享内容失败'
+                : 'Failed to load existing share',
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingEditingShare(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [shareMode, sessionId, activeEditingShareId, isZh, platform, setActiveEditingShareId]);
+
+  // Complete Select All or restored update selection once earlier rounds finish loading.
+  useEffect(() => {
+    if (!shareMode) return;
     if (loadedFromRound === 0 && !loadingEarlierRounds) {
-      pendingSelectAllAfterLoadRef.current = false;
-      setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocks));
+      if (pendingSelectAllAfterLoadRef.current) {
+        pendingSelectAllAfterLoadRef.current = false;
+        setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocks));
+      } else if (pendingRestoreShareIdsRef.current) {
+        const restored = pendingRestoreShareIdsRef.current;
+        pendingRestoreShareIdsRef.current = null;
+        setShareSelectedIds(new Set(restored));
+      }
     }
   }, [shareMode, loadedFromRound, loadingEarlierRounds, shareBlocks]);
 
@@ -2342,20 +2467,41 @@ export function ChatView({
     [platform, isZh],
   );
 
-  const handleCreateShare = useCallback(async () => {
+  const handleCreateOrUpdateShare = useCallback(async () => {
     if (!sessionId || !platform?.shares || creatingShare || selectedSharePayload.length === 0) return;
     setCreatingShare(true);
     try {
-      const summary = await platform.shares.create({
-        sessionId,
-        title: shareTitle.trim() || (isZh ? '共享会话' : 'Shared Conversation'),
-        messages: selectedSharePayload,
-      });
+      const resolvedTitle =
+        shareTitle.trim() || (isZh ? '共享会话' : 'Shared Conversation');
+      const isUpdating = Boolean(activeEditingShareId && platform.shares.update);
+      const summary = isUpdating
+        ? await platform.shares.update!(activeEditingShareId!, {
+            title: resolvedTitle,
+            messages: selectedSharePayload,
+            selectedBlockIds: orderedSelectedShareBlockIds,
+          })
+        : await platform.shares.create({
+            sessionId,
+            title: resolvedTitle,
+            messages: selectedSharePayload,
+            selectedBlockIds: orderedSelectedShareBlockIds,
+          });
+      setLastShareAction(isUpdating ? 'updated' : 'created');
       setCreatedShare(summary);
-      setExistingShares((prev) => [summary, ...prev.filter((s) => s.shareId !== summary.shareId)]);
+      setExistingShares((prev) => {
+        const next = [summary, ...prev.filter((s) => s.shareId !== summary.shareId)];
+        onSessionSharesChangeRef.current?.(sessionId, next);
+        return next;
+      });
       showToast({
         kind: 'success',
-        message: isZh ? '已生成只读分享链接' : 'Read-only share link created',
+        message: isUpdating
+          ? isZh
+            ? '分享链接内容已更新（原链接不变）'
+            : 'Share link updated in place'
+          : isZh
+            ? '已生成只读分享链接'
+            : 'Read-only share link created',
       });
     } catch (err) {
       showToast({
@@ -2363,23 +2509,43 @@ export function ChatView({
         message:
           err instanceof Error
             ? err.message
-            : isZh
-              ? '创建分享失败'
-              : 'Failed to create share',
+            : activeEditingShareId
+              ? isZh
+                ? '更新分享失败'
+                : 'Failed to update share'
+              : isZh
+                ? '创建分享失败'
+                : 'Failed to create share',
       });
     } finally {
       setCreatingShare(false);
     }
-  }, [sessionId, platform, creatingShare, selectedSharePayload, shareTitle, isZh]);
+  }, [
+    sessionId,
+    platform,
+    creatingShare,
+    selectedSharePayload,
+    orderedSelectedShareBlockIds,
+    shareTitle,
+    activeEditingShareId,
+    isZh,
+  ]);
 
   const handleDeleteShare = useCallback(
     async (shareId: string) => {
-      if (!platform?.shares || deletingShareId) return;
+      if (!sessionId || !platform?.shares || deletingShareId) return;
       setDeletingShareId(shareId);
       try {
         await platform.shares.remove(shareId);
-        setExistingShares((prev) => prev.filter((s) => s.shareId !== shareId));
+        setExistingShares((prev) => {
+          const next = prev.filter((s) => s.shareId !== shareId);
+          onSessionSharesChangeRef.current?.(sessionId, next);
+          return next;
+        });
         setCreatedShare((cur) => (cur?.shareId === shareId ? null : cur));
+        if (activeEditingShareId === shareId) {
+          setActiveEditingShareId(null);
+        }
         showToast({ kind: 'info', message: isZh ? '已撤销分享链接' : 'Share link revoked' });
       } catch (err) {
         showToast({
@@ -2391,7 +2557,7 @@ export function ChatView({
         setDeletingShareId(null);
       }
     },
-    [platform, deletingShareId, isZh],
+    [sessionId, platform, deletingShareId, activeEditingShareId, setActiveEditingShareId, isZh],
   );
 
   const shareSelectionController = useMemo<ShareSelectionController | undefined>(() => {
@@ -2780,6 +2946,21 @@ export function ChatView({
                   </span>
                 </button>
               )}
+              {activeEditingShareId && (
+                <span className={styles.acpShareEditingBadge}>
+                  {loadingEditingShare && <LoadingOutlined spin />}
+                  <span>
+                    {isZh ? '正在更新已有分享' : 'Updating share'}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.acpShareEditingSwitchBtn}
+                    onClick={() => setActiveEditingShareId(null)}
+                  >
+                    {isZh ? '改为新建' : 'New'}
+                  </button>
+                </span>
+              )}
             </div>
 
             <div className={styles.acpShareTopBarRight}>
@@ -2825,18 +3006,31 @@ export function ChatView({
                         <div className={styles.acpShareHistoryList}>
                           {existingShares.map((item) => {
                             const url = buildPublicShareUrl(item.shareId);
-                            const createdDate = new Date(item.createdAt);
+                            const displayIso = item.updatedAt || item.createdAt;
+                            const createdDate = new Date(displayIso);
                             const timeLabel = Number.isNaN(createdDate.getTime())
-                              ? item.createdAt
+                              ? displayIso
                               : createdDate.toLocaleString();
+                            const isEditingThis = activeEditingShareId === item.shareId;
                             return (
-                              <div key={item.shareId} className={styles.acpShareHistoryItem}>
+                              <div
+                                key={item.shareId}
+                                className={`${styles.acpShareHistoryItem}${
+                                  isEditingThis ? ` ${styles.acpShareHistoryItemActive}` : ''
+                                }`}
+                              >
                                 <div className={styles.acpShareHistoryMeta}>
                                   <div className={styles.acpShareHistoryTitle} title={item.title}>
                                     {item.title}
                                   </div>
                                   <div className={styles.acpShareHistorySub}>
-                                    <span>{timeLabel}</span>
+                                    <span>
+                                      {item.updatedAt
+                                        ? isZh
+                                          ? `更新于 ${timeLabel}`
+                                          : `Updated ${timeLabel}`
+                                        : timeLabel}
+                                    </span>
                                     <span>·</span>
                                     <span>
                                       {isZh
@@ -2846,6 +3040,22 @@ export function ChatView({
                                   </div>
                                 </div>
                                 <div className={styles.acpShareHistoryActions}>
+                                  {platform?.shares?.update && (
+                                    <button
+                                      type="button"
+                                      className={`${styles.acpShareTopChip}${
+                                        isEditingThis ? ` ${styles.acpShareTopChipActive}` : ''
+                                      }`}
+                                      onClick={() => {
+                                        setActiveEditingShareId(item.shareId);
+                                        setExistingSharesOpen(false);
+                                      }}
+                                      title={isZh ? '重新勾选内容并原址更新此分享' : 'Update this share in place'}
+                                    >
+                                      <EditOutlined />
+                                      <span>{isZh ? '更新' : 'Update'}</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     className={styles.acpShareTopChip}
@@ -3119,7 +3329,15 @@ export function ChatView({
                 <div className={styles.acpShareResultHead}>
                   <span className={styles.acpShareResultBadge}>
                     <CheckOutlined />
-                    <span>{isZh ? '只读分享链接已生成' : 'Read-only link ready'}</span>
+                    <span>
+                      {lastShareAction === 'updated'
+                        ? isZh
+                          ? '分享链接已更新'
+                          : 'Share link updated'
+                        : isZh
+                          ? '只读分享链接已生成'
+                          : 'Read-only link ready'}
+                    </span>
                   </span>
                   <input
                     type="text"
@@ -3186,7 +3404,13 @@ export function ChatView({
                     aria-label={isZh ? '分享标题' : 'Share title'}
                   />
                   <span className={styles.acpShareActionHint}>
-                    {isZh ? '静态快照 · 路径自动脱敏' : 'Static snapshot · paths sanitized'}
+                    {activeEditingShareId
+                      ? isZh
+                        ? '原链接不变 · 路径自动脱敏'
+                        : 'Same URL · paths sanitized'
+                      : isZh
+                        ? '静态快照 · 路径自动脱敏'
+                        : 'Static snapshot · paths sanitized'}
                   </span>
                 </div>
                 <div className={styles.acpShareActionBtns}>
@@ -3200,18 +3424,31 @@ export function ChatView({
                   <button
                     type="button"
                     className={styles.acpSharePrimaryBtn}
-                    disabled={creatingShare || selectedSharePayload.length === 0 || !platform?.shares}
-                    onClick={() => void handleCreateShare()}
+                    disabled={
+                      creatingShare ||
+                      loadingEditingShare ||
+                      selectedSharePayload.length === 0 ||
+                      !platform?.shares
+                    }
+                    onClick={() => void handleCreateOrUpdateShare()}
                   >
                     <LinkOutlined />
                     <span>
                       {creatingShare
-                        ? isZh
-                          ? '生成中…'
-                          : 'Creating…'
-                        : isZh
-                          ? `生成分享链接 (${selectedShareCount})`
-                          : `Create Share Link (${selectedShareCount})`}
+                        ? activeEditingShareId
+                          ? isZh
+                            ? '更新中…'
+                            : 'Updating…'
+                          : isZh
+                            ? '生成中…'
+                            : 'Creating…'
+                        : activeEditingShareId
+                          ? isZh
+                            ? `更新分享 (${selectedShareCount})`
+                            : `Update Share (${selectedShareCount})`
+                          : isZh
+                            ? `生成分享链接 (${selectedShareCount})`
+                            : `Create Share Link (${selectedShareCount})`}
                     </span>
                   </button>
                 </div>

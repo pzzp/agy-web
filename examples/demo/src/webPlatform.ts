@@ -706,6 +706,27 @@ const serverShares: NonNullable<Platform['shares']> = {
     }
     return body.share;
   },
+  async get(shareId: string) {
+    const res = await fetch(`./api/shares/${encodeURIComponent(shareId)}`, { cache: 'no-store' });
+    if (res.status === 404) return null;
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body.share ?? null;
+  },
+  async update(shareId: string, input) {
+    const res = await fetch(`./api/shares/${encodeURIComponent(shareId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body.share;
+  },
   async list(sessionId?: string) {
     const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
     const res = await fetch(`./api/shares${qs}`, { cache: 'no-store' });

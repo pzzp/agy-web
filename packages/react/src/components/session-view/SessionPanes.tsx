@@ -13,15 +13,22 @@ import { useShallow } from 'zustand/react/shallow';
 import {
   CheckCircleFilled,
   CheckCircleOutlined,
+  CheckOutlined,
   CloseCircleFilled,
   CloseCircleOutlined,
   CloseOutlined,
   CodeOutlined,
+  CopyOutlined,
+  DeleteOutlined,
   DownloadOutlined,
+  EditOutlined,
+  ExportOutlined,
   EyeOutlined,
   FileTextOutlined,
   ForkOutlined,
+  LinkOutlined,
   MinusCircleOutlined,
+  PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
   SearchOutlined,
@@ -44,6 +51,7 @@ import { PlatformContext } from '../../context/PlatformContext';
 import type {
   HostSessionBackgroundTask,
   HostSessionRuntime,
+  HostSessionShareSummary,
   HostSessionSubagent,
 } from '../../context/PlatformContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
@@ -71,6 +79,7 @@ import { useSessions } from '../../hooks/useSessions';
 import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
 import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { buildPublicShareUrl } from '../../utils/shareSession';
 import styles from './session-panes.module.scss';
 import { SESSION_DRAG_MIME } from '../../constants';
 
@@ -300,6 +309,7 @@ interface PaneProps {
 type HeaderPopoverState =
   | { kind: 'plan' }
   | { kind: 'tasks' }
+  | { kind: 'shares' }
   | { kind: 'subagents'; level: number };
 
 interface MergedSubagentItem {
@@ -410,6 +420,10 @@ const Pane = memo(function Pane({
   const [subagentPath, setSubagentPath] = useState<string[]>([]);
   const [openPopover, setOpenPopover] = useState<HeaderPopoverState | null>(null);
   const [shareSelectMode, setShareSelectMode] = useState(false);
+  const [editingShareId, setEditingShareId] = useState<string | null>(null);
+  const [sessionShares, setSessionShares] = useState<HostSessionShareSummary[]>([]);
+  const [copiedHeaderShareId, setCopiedHeaderShareId] = useState<string | null>(null);
+  const [deletingHeaderShareId, setDeletingHeaderShareId] = useState<string | null>(null);
   const [expandedTaskTailId, setExpandedTaskTailId] = useState<string | null>(null);
   const [confirmKillTaskId, setConfirmKillTaskId] = useState<string | null>(null);
   const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
@@ -439,6 +453,8 @@ const Pane = memo(function Pane({
     setSubagentPath([]);
     setOpenPopover(null);
     setShareSelectMode(false);
+    setEditingShareId(null);
+    setSessionShares([]);
     setExpandedTaskTailId(null);
     setConfirmKillTaskId(null);
     setKillingTaskIds(new Set());
@@ -457,10 +473,94 @@ const Pane = memo(function Pane({
     [sessionId, effectiveSubagentPath],
   );
   const viewedSessionId = effectiveSubagentPath[effectiveSubagentPath.length - 1] ?? sessionId;
-  const handleExitShareMode = useCallback(() => setShareSelectMode(false), []);
+  const viewedSessionIdRef = useRef(viewedSessionId);
+  viewedSessionIdRef.current = viewedSessionId;
+  const handleExitShareMode = useCallback(() => {
+    setShareSelectMode(false);
+    setEditingShareId(null);
+  }, []);
+  const handleSessionSharesChange = useCallback(
+    (targetSid: SessionId, shares: HostSessionShareSummary[]) => {
+      if (targetSid === viewedSessionIdRef.current) {
+        setSessionShares(shares);
+      }
+    },
+    [],
+  );
   useEffect(() => {
     setShareSelectMode(false);
-  }, [viewedSessionId]);
+    setEditingShareId(null);
+    if (!platform?.shares) {
+      setSessionShares([]);
+      return;
+    }
+    let cancelled = false;
+    setSessionShares([]);
+    void platform.shares
+      .list(viewedSessionId)
+      .then((list) => {
+        if (!cancelled) setSessionShares(list);
+      })
+      .catch(() => {
+        if (!cancelled) setSessionShares([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewedSessionId, platform]);
+
+  const handleCopyHeaderShare = useCallback(
+    async (shareId: string) => {
+      const url = buildPublicShareUrl(shareId);
+      try {
+        if (platform?.clipboard?.writeText) {
+          await platform.clipboard.writeText(url);
+        } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          throw new Error('Clipboard unavailable');
+        }
+        setCopiedHeaderShareId(shareId);
+        showToast({ kind: 'success', message: isZh ? '分享链接已复制' : 'Share link copied' });
+        window.setTimeout(() => {
+          setCopiedHeaderShareId((cur) => (cur === shareId ? null : cur));
+        }, 2000);
+      } catch {
+        showToast({ kind: 'error', message: isZh ? '复制失败，请手动复制' : 'Copy failed' });
+      }
+    },
+    [platform, isZh],
+  );
+
+  const handleDeleteHeaderShare = useCallback(
+    async (shareId: string) => {
+      if (!platform?.shares || deletingHeaderShareId) return;
+      setDeletingHeaderShareId(shareId);
+      try {
+        await platform.shares.remove(shareId);
+        setSessionShares((prev) => {
+          const next = prev.filter((s) => s.shareId !== shareId);
+          if (next.length === 0) {
+            setOpenPopover((cur) => (cur?.kind === 'shares' ? null : cur));
+          }
+          return next;
+        });
+        if (editingShareId === shareId) {
+          setEditingShareId(null);
+        }
+        showToast({ kind: 'info', message: isZh ? '已撤销分享链接' : 'Share link revoked' });
+      } catch (err) {
+        showToast({
+          kind: 'error',
+          message:
+            err instanceof Error ? err.message : isZh ? '撤销分享失败' : 'Failed to delete share',
+        });
+      } finally {
+        setDeletingHeaderShareId(null);
+      }
+    },
+    [platform, deletingHeaderShareId, editingShareId, isZh],
+  );
   const cachedViewedTasks = getCachedSessionRuntime(viewedSessionId)?.tasks;
   const effectiveHostTasks = sessionSwitched
     ? (cachedViewedTasks ?? EMPTY_HOST_TASKS)
@@ -1225,7 +1325,7 @@ const Pane = memo(function Pane({
         </div>
 
         <div className={styles.acpSplitPaneHeaderRight}>
-          {(plan.length > 0 || taskItems.length > 0) && (
+          {(plan.length > 0 || taskItems.length > 0 || sessionShares.length > 0) && (
             <div
               className={styles.acpSplitPaneStatusGroup}
               role="group"
@@ -1302,6 +1402,30 @@ const Pane = memo(function Pane({
                   </span>
                 </button>
               )}
+
+              {platform?.shares && sessionShares.length > 0 && (
+                <button
+                  type="button"
+                  className={`${styles.acpStatusChip}${
+                    openPopover?.kind === 'shares' ? ` ${styles.acpStatusChipOpen}` : ''
+                  }`}
+                  aria-expanded={openPopover?.kind === 'shares'}
+                  aria-haspopup="dialog"
+                  onClick={(e) => togglePopover({ kind: 'shares' }, e)}
+                  title={
+                    isZh
+                      ? `当前会话已生成 ${sessionShares.length} 个分享链接（点击查看、更新或撤销）`
+                      : `${sessionShares.length} share link(s) for this conversation`
+                  }
+                >
+                  <span className={styles.acpStatusChipIcon}>
+                    <LinkOutlined />
+                  </span>
+                  <span className={styles.acpStatusChipText}>
+                    {isZh ? `分享 ${sessionShares.length}` : `Shares ${sessionShares.length}`}
+                  </span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1357,7 +1481,14 @@ const Pane = memo(function Pane({
                 }`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setShareSelectMode((v) => !v);
+                  setOpenPopover(null);
+                  if (shareSelectMode) {
+                    setShareSelectMode(false);
+                    setEditingShareId(null);
+                  } else {
+                    setEditingShareId(null);
+                    setShareSelectMode(true);
+                  }
                 }}
                 aria-pressed={shareSelectMode}
                 aria-label={isZh ? '分享会话' : 'Share conversation'}
@@ -1422,7 +1553,9 @@ const Pane = memo(function Pane({
                 ? isZh ? '执行计划' : 'Execution Plan'
                 : openPopover.kind === 'tasks'
                   ? isZh ? '后台任务' : 'Background Tasks'
-                  : isZh ? '子代理列表' : 'Subagents'
+                  : openPopover.kind === 'shares'
+                    ? isZh ? '已分享链接' : 'Shared Links'
+                    : isZh ? '子代理列表' : 'Subagents'
             }
             onClick={(e) => e.stopPropagation()}
           >
@@ -1595,6 +1728,139 @@ const Pane = memo(function Pane({
               </>
             )}
 
+            {openPopover.kind === 'shares' && (
+              <>
+                <div className={styles.acpHeaderPopoverHeader}>
+                  <span className={styles.acpHeaderPopoverTitle}>
+                    <ShareAltOutlined />
+                    <span>{isZh ? '已分享链接' : 'Shared Links'}</span>
+                  </span>
+                  <div className={styles.acpHeaderPopoverHeaderRight}>
+                    <span className={styles.acpHeaderPopoverMeta}>
+                      {isZh ? `共 ${sessionShares.length} 个` : `${sessionShares.length} total`}
+                    </span>
+                    <button
+                      type="button"
+                      className={styles.acpHeaderMiniBtn}
+                      onClick={() => {
+                        setOpenPopover(null);
+                        setEditingShareId(null);
+                        setShareSelectMode(true);
+                      }}
+                    >
+                      <PlusOutlined />
+                      <span>{isZh ? '新建分享' : 'New Share'}</span>
+                    </button>
+                  </div>
+                </div>
+                <div className={styles.acpHeaderPopoverBody}>
+                  {sessionShares.length === 0 ? (
+                    <div className={styles.acpHeaderPopoverEmpty}>
+                      {isZh ? '当前会话暂无分享链接' : 'No shared links yet'}
+                    </div>
+                  ) : (
+                    <div className={styles.acpHeaderDetailList}>
+                      {sessionShares.map((item) => {
+                        const url = buildPublicShareUrl(item.shareId);
+                        const displayIso = item.updatedAt || item.createdAt;
+                        const d = new Date(displayIso);
+                        const timeLabel = Number.isNaN(d.getTime())
+                          ? displayIso
+                          : d.toLocaleString();
+                        return (
+                          <div key={item.shareId} className={styles.acpHeaderTaskCard}>
+                            <div className={styles.acpHeaderTaskRow}>
+                              <div className={styles.acpHeaderTaskInfo}>
+                                <div className={styles.acpHeaderTaskLabel} title={item.title}>
+                                  {item.title}
+                                </div>
+                                <div className={styles.acpHeaderTaskSub}>
+                                  <span>
+                                    {item.updatedAt
+                                      ? isZh
+                                        ? `更新于 ${timeLabel}`
+                                        : `Updated ${timeLabel}`
+                                      : timeLabel}
+                                  </span>
+                                  <span>
+                                    {isZh
+                                      ? `${item.messageCount} 条`
+                                      : `${item.messageCount} msg`}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className={styles.acpHeaderTaskActions}>
+                                {platform?.shares?.update && (
+                                  <button
+                                    type="button"
+                                    className={styles.acpHeaderMiniBtn}
+                                    onClick={() => {
+                                      setOpenPopover(null);
+                                      setEditingShareId(item.shareId);
+                                      setShareSelectMode(true);
+                                    }}
+                                    title={
+                                      isZh
+                                        ? '重新勾选内容并原址更新此分享链接'
+                                        : 'Update this share link in place'
+                                    }
+                                  >
+                                    <EditOutlined />
+                                    <span>{isZh ? '更新' : 'Update'}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={styles.acpHeaderMiniBtn}
+                                  onClick={() => void handleCopyHeaderShare(item.shareId)}
+                                  title={url}
+                                >
+                                  {copiedHeaderShareId === item.shareId ? (
+                                    <CheckOutlined />
+                                  ) : (
+                                    <CopyOutlined />
+                                  )}
+                                  <span>
+                                    {copiedHeaderShareId === item.shareId
+                                      ? isZh
+                                        ? '已复制'
+                                        : 'Copied'
+                                      : isZh
+                                        ? '复制'
+                                        : 'Copy'}
+                                  </span>
+                                </button>
+                                <a
+                                  href={url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={styles.acpHeaderMiniBtn}
+                                  title={isZh ? '在新窗口打开' : 'Open in new tab'}
+                                  style={{ textDecoration: 'none' }}
+                                >
+                                  <ExportOutlined />
+                                </a>
+                                <button
+                                  type="button"
+                                  className={`${styles.acpHeaderMiniBtn} ${styles.acpHeaderMiniBtnDanger}`}
+                                  disabled={deletingHeaderShareId === item.shareId}
+                                  onClick={() => void handleDeleteHeaderShare(item.shareId)}
+                                  aria-label={isZh ? '撤销分享' : 'Revoke share'}
+                                  title={isZh ? '撤销分享链接' : 'Revoke share link'}
+                                >
+                                  <DeleteOutlined />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
             {openPopover.kind === 'subagents' && (() => {
               const lvl = subagentLevels[openPopover.level];
               if (!lvl) return null;
@@ -1752,9 +2018,19 @@ const Pane = memo(function Pane({
           showHeader={false}
           showRuntimeBars={false}
           workspaceCwdOverride={workspaceCwd}
+          sessionTitleOverride={
+            effectiveSubagentPath.length > 0
+              ? subagentLevels[effectiveSubagentPath.length - 1]?.selectedItem?.label ||
+                sessionTitle
+              : sessionTitle
+          }
+          agentIdOverride={agentId}
           readOnlySubagent={effectiveSubagentPath.length > 0}
           shareMode={shareSelectMode}
           onExitShareMode={handleExitShareMode}
+          editingShareId={editingShareId}
+          onChangeEditingShareId={setEditingShareId}
+          onSessionSharesChange={handleSessionSharesChange}
         />
       </div>
       {dropZoneClass && (

@@ -13,9 +13,11 @@ import {
   createSessionShare,
   deleteSessionShare,
   getPublicSessionShare,
+  getSessionShareDetail,
   hasSessionShare,
   listSessionShares,
   renderShareShellHtml,
+  updateSessionShare,
 } from '../dist/sessionShares.js';
 
 function withTempSharesDir(fn) {
@@ -37,9 +39,10 @@ test('sessionShares supports 1-to-many snapshots, strips sessionId from public r
       sessionId: 'sess-alpha',
       title: 'First snapshot',
       messages: [
-        { id: 'r0-u', role: 'user', text: 'Hello' },
-        { id: 'r0-a', role: 'assistant', text: 'World' },
+        { id: 'user:u1', role: 'user', text: 'Hello' },
+        { id: 'part:a1-0', role: 'assistant', text: 'World' },
       ],
+      selectedBlockIds: ['user:u1', 'part:a1-0'],
     });
     const s2 = await createSessionShare({
       sessionId: 'sess-alpha',
@@ -66,6 +69,30 @@ test('sessionShares supports 1-to-many snapshots, strips sessionId from public r
     assert.equal(pub.title, 'First snapshot');
     assert.equal(pub.messages.length, 2);
     assert.equal('sessionId' in pub, false);
+    assert.equal('selectedBlockIds' in pub, false);
+
+    const detail = await getSessionShareDetail(s1.shareId);
+    assert.ok(detail);
+    assert.deepEqual(detail.selectedBlockIds, ['user:u1', 'part:a1-0']);
+
+    const updated = await updateSessionShare(s1.shareId, {
+      title: 'First snapshot (clarified)',
+      messages: [
+        { id: 'user:u1', role: 'user', text: 'Hello' },
+        { id: 'part:a1-0', role: 'assistant', text: 'World' },
+        { id: 'part:a2-0', role: 'assistant', text: 'Extra clarification' },
+      ],
+      selectedBlockIds: ['user:u1', 'part:a1-0', 'part:a2-0'],
+    });
+    assert.ok(updated);
+    assert.equal(updated.shareId, s1.shareId);
+    assert.equal(updated.title, 'First snapshot (clarified)');
+    assert.equal(updated.messageCount, 3);
+    assert.ok(updated.updatedAt);
+
+    const pubAfterUpdate = await getPublicSessionShare(s1.shareId);
+    assert.equal(pubAfterUpdate?.messages.length, 3);
+    assert.equal(pubAfterUpdate?.title, 'First snapshot (clarified)');
 
     const deleted = await deleteSessionShare(s1.shareId);
     assert.equal(deleted, true);
@@ -164,6 +191,44 @@ test('shares HTTP routes serve CRUD under /api/shares and public snapshot under 
       assert.equal(snap.title, 'HTTP Snapshot');
       assert.equal(snap.messages[0].text, 'Locked answer');
       assert.equal('sessionId' in snap, false);
+
+      // Authenticated detail read + in-place PUT update keeps same shareId and updates public snapshot
+      const itemUrl = new URL(`http://127.0.0.1:31004/api/shares/${share.shareId}`);
+      const detailRes = await handler(new Request(itemUrl), itemUrl, '127.0.0.1');
+      assert.equal(detailRes?.status, 200);
+      const detailBody = await detailRes.json();
+      assert.equal(detailBody.share.shareId, share.shareId);
+
+      const updateRes = await handler(
+        new Request(itemUrl, {
+          method: 'PUT',
+          headers: {
+            host: '127.0.0.1:31004',
+            origin: 'http://127.0.0.1:31004',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            title: 'HTTP Snapshot v2',
+            messages: [
+              { id: 'm1', role: 'assistant', text: 'Locked answer' },
+              { id: 'm2', role: 'assistant', text: 'Clarification' },
+            ],
+            selectedBlockIds: ['m1', 'm2'],
+          }),
+        }),
+        itemUrl,
+        '127.0.0.1',
+      );
+      assert.equal(updateRes?.status, 200);
+      const updateBody = await updateRes.json();
+      assert.equal(updateBody.share.shareId, share.shareId);
+      assert.equal(updateBody.share.title, 'HTTP Snapshot v2');
+      assert.equal(updateBody.share.messageCount, 2);
+
+      const snapAfterUpdate = await (await handler(new Request(snapUrl), snapUrl, '127.0.0.1')).json();
+      assert.equal(snapAfterUpdate.title, 'HTTP Snapshot v2');
+      assert.equal(snapAfterUpdate.messages.length, 2);
+      assert.equal('selectedBlockIds' in snapAfterUpdate, false);
 
       // Delete share -> public snapshot immediately 404s
       const delUrl = new URL(`http://127.0.0.1:31004/api/shares/${share.shareId}`);

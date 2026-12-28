@@ -633,7 +633,14 @@ export interface HostSessionShareSummary {
   sessionId: string;
   title: string;
   createdAt: string;
+  updatedAt?: string;
   messageCount: number;
+}
+
+export interface HostSessionShareDetail extends HostSessionShareSummary {
+  version: 1;
+  messages: HostSharedMessage[];
+  selectedBlockIds?: string[];
 }
 
 export interface HostSessionShareSnapshot {
@@ -641,6 +648,7 @@ export interface HostSessionShareSnapshot {
   shareId: string;
   title: string;
   createdAt: string;
+  updatedAt?: string;
   messageCount: number;
   messages: HostSharedMessage[];
 }
@@ -650,7 +658,17 @@ export interface PlatformShares {
     sessionId: string;
     title: string;
     messages: HostSharedMessage[];
+    selectedBlockIds?: string[];
   }): Promise<HostSessionShareSummary>;
+  get?(shareId: string): Promise<HostSessionShareDetail | null>;
+  update?(
+    shareId: string,
+    input: {
+      title: string;
+      messages: HostSharedMessage[];
+      selectedBlockIds?: string[];
+    },
+  ): Promise<HostSessionShareSummary>;
   list(sessionId?: string): Promise<HostSessionShareSummary[]>;
   remove(shareId: string): Promise<boolean>;
 }
