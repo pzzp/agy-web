@@ -382,7 +382,8 @@ export function ChatComposer({
       setShowAttachHistory(false);
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
         setShowAttachHistory(false);
       }
     };

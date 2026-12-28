@@ -30,12 +30,15 @@ export type RoundTimelineSegment =
   | { type: 'event'; event: HostSessionInternalEvent; key: string };
 
 export function groupInternalEventsByRound(
-  rounds: ReadonlyArray<{ userMessage?: Message; agentMessages: Message[] }>,
+  rounds: ReadonlyArray<{ userMessage?: Message; agentMessages: Message[]; serverIndex?: number }>,
   events: ReadonlyArray<HostSessionInternalEvent>,
   baseRoundIndex = 0,
 ): Map<number, HostSessionInternalEvent[]> {
   const map = new Map<number, HostSessionInternalEvent[]>();
   if (events.length === 0 || rounds.length === 0) return map;
+
+  const roundServerIdx = (localIdx: number): number =>
+    rounds[localIdx]?.serverIndex ?? baseRoundIndex + localIdx;
 
   const known: Array<{ localIdx: number; min: number; max: number }> = [];
   for (let i = 0; i < rounds.length; i++) {
@@ -59,7 +62,7 @@ export function groupInternalEventsByRound(
     }
   }
 
-  const maxGlobalIdx = baseRoundIndex + rounds.length - 1;
+  const maxGlobalIdx = roundServerIdx(rounds.length - 1);
 
   for (const ev of events) {
     let matchedGlobalIdx: number | null = null;
@@ -70,13 +73,13 @@ export function groupInternalEventsByRound(
 
       if (ev.stepIndex < firstKnown.min) {
         if (baseRoundIndex === 0) {
-          matchedGlobalIdx = 0;
+          matchedGlobalIdx = roundServerIdx(0);
         } else if (
           ev.turnStartStepIndex !== undefined
             ? firstKnown.min - ev.turnStartStepIndex <= 8
             : ev.kind === 'system_notice' && firstKnown.min - ev.stepIndex <= 5
         ) {
-          matchedGlobalIdx = baseRoundIndex + firstKnown.localIdx;
+          matchedGlobalIdx = roundServerIdx(firstKnown.localIdx);
         } else {
           // Belongs to an unloaded earlier round before `baseRoundIndex`.
           continue;
@@ -96,15 +99,15 @@ export function groupInternalEventsByRound(
               if (uTs > 0 && uTs <= evMs) liveIdx = i;
             }
           }
-          matchedGlobalIdx = baseRoundIndex + liveIdx;
+          matchedGlobalIdx = roundServerIdx(liveIdx);
         } else {
-          matchedGlobalIdx = baseRoundIndex + lastKnown.localIdx;
+          matchedGlobalIdx = roundServerIdx(lastKnown.localIdx);
         }
       } else {
         for (let k = 0; k < known.length; k++) {
           const cur = known[k];
           if (ev.stepIndex >= cur.min && ev.stepIndex <= cur.max) {
-            matchedGlobalIdx = baseRoundIndex + cur.localIdx;
+            matchedGlobalIdx = roundServerIdx(cur.localIdx);
             break;
           }
           if (k + 1 < known.length) {
@@ -114,8 +117,8 @@ export function groupInternalEventsByRound(
                 ev.turnStartStepIndex !== undefined
                   ? ev.turnStartStepIndex > cur.max
                   : ev.kind === 'system_notice' ||
-                    ev.userTurnIndex >= baseRoundIndex + next.localIdx;
-              matchedGlobalIdx = baseRoundIndex + (belongsToNext ? next.localIdx : cur.localIdx);
+                    ev.userTurnIndex >= roundServerIdx(next.localIdx);
+              matchedGlobalIdx = roundServerIdx(belongsToNext ? next.localIdx : cur.localIdx);
               break;
             }
           }
@@ -123,7 +126,15 @@ export function groupInternalEventsByRound(
       }
     } else {
       if (ev.userTurnIndex < baseRoundIndex) continue;
-      matchedGlobalIdx = Math.min(Math.max(baseRoundIndex, ev.userTurnIndex), maxGlobalIdx);
+      let targetIdx = maxGlobalIdx;
+      for (let i = 0; i < rounds.length; i++) {
+        const srvIdx = roundServerIdx(i);
+        if (srvIdx >= ev.userTurnIndex) {
+          targetIdx = srvIdx;
+          break;
+        }
+      }
+      matchedGlobalIdx = targetIdx;
     }
 
     if (matchedGlobalIdx === null) continue;

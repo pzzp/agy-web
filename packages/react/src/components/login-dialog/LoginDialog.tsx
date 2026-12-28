@@ -27,27 +27,29 @@ export function LoginDialog() {
   const { t } = useI18n();
   const [authenticating, setAuthenticating] = useState(false);
   const [error, setError] = useState(false);
-  const cancelledRef = useRef(false);
+  const authSeqRef = useRef(0);
 
   const doAuth = useCallback(async (methodId: string) => {
     if (!pendingAuth) return;
     const client = getClient(pendingAuth.agentId);
     if (!client) return;
-    cancelledRef.current = false;
+    const seq = ++authSeqRef.current;
     setAuthenticating(true);
     setError(false);
     try {
       await withTimeout(coreAuthenticate(client, methodId), AUTH_TIMEOUT_MS);
     } catch {
-      if (cancelledRef.current) return;
+      if (authSeqRef.current !== seq) return;
       setError(true);
     } finally {
-      setAuthenticating(false);
+      if (authSeqRef.current === seq) {
+        setAuthenticating(false);
+      }
     }
   }, [pendingAuth, getClient]);
 
   const handleCancel = useCallback(() => {
-    cancelledRef.current = true;
+    authSeqRef.current += 1;
     setAuthenticating(false);
     setError(false);
     acpStore.getState().clearAuthRequired();

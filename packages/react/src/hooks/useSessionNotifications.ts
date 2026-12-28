@@ -67,6 +67,69 @@ export function useSessionNotifications(): void {
           doneTitle: 'Task Completed',
         };
 
+    const readSessionNotifyState = (
+      data:
+        | {
+            isStreaming: boolean;
+            isLoadingHistory: boolean;
+            pendingPermissions: readonly unknown[];
+            subagents: ReadonlyMap<string, { state?: { state?: string } | null }>;
+          }
+        | undefined,
+      hostAct: {
+        activePrompt?: boolean;
+        runningTasks?: number;
+        runningSubagents?: number;
+        pendingPermission?: boolean;
+      } | undefined,
+    ) => {
+      let nativeActiveSub = false;
+      if (data) {
+        for (const sub of data.subagents.values()) {
+          if (sub.state?.state === 'running' || sub.state?.state === 'requires_action') {
+            nativeActiveSub = true;
+            break;
+          }
+        }
+      }
+      const permCount =
+        (data?.pendingPermissions.length ?? 0) +
+        (hostAct?.pendingPermission && !(data?.pendingPermissions.length) ? 1 : 0);
+      const active = Boolean(
+        data?.isStreaming ||
+        nativeActiveSub ||
+        hostAct?.activePrompt ||
+        (hostAct?.runningTasks ?? 0) > 0 ||
+        (hostAct?.runningSubagents ?? 0) > 0,
+      );
+      return { active, nativeActiveSub, permCount, isLoadingHistory: Boolean(data?.isLoadingHistory) };
+    };
+
+    const computeSessionNotifySig = (
+      sessions: ReadonlyMap<
+        string,
+        {
+          isStreaming: boolean;
+          isLoadingHistory: boolean;
+          pendingPermissions: readonly unknown[];
+          subagents: ReadonlyMap<string, { state?: { state?: string } | null }>;
+        }
+      >,
+    ): string => {
+      const parts: string[] = [];
+      for (const [sid, data] of sessions) {
+        const st = readSessionNotifyState(data, undefined);
+        if (data.isStreaming || st.isLoadingHistory || st.permCount > 0 || st.nativeActiveSub) {
+          parts.push(
+            `${sid}:${data.isStreaming ? 1 : 0}:${st.isLoadingHistory ? 1 : 0}:${st.permCount}:${st.nativeActiveSub ? 1 : 0}`,
+          );
+        }
+      }
+      return parts.join('|');
+    };
+
+    let initialized = false;
+
     const evaluate = () => {
       const sessState = sessionStore.getState();
       const actState = sessionActivityStore.getState().bySession;
@@ -82,49 +145,35 @@ export function useSessionNotifications(): void {
       for (const sid of allIds) {
         const data = sessState.sessions.get(sid);
         const hostAct = actState[sid];
-        const permCount =
-          (data?.pendingPermissions.length ?? 0) + (hostAct?.pendingPermission && !(data?.pendingPermissions.length) ? 1 : 0);
-        const nativeActiveSub = data
-          ? Array.from(data.subagents.values()).some(
-              (sub) => sub.state?.state === 'running' || sub.state?.state === 'requires_action',
-            )
-          : false;
-        const active = Boolean(
-          data?.isStreaming ||
-          nativeActiveSub ||
-          hostAct?.activePrompt ||
-          (hostAct?.runningTasks ?? 0) > 0 ||
-          (hostAct?.runningSubagents ?? 0) > 0,
-        );
+        const { active, permCount, isLoadingHistory } = readSessionNotifyState(data, hostAct);
 
         if (active) anyActive = true;
         if (permCount > 0) anyPendingPerm = true;
 
         const prev = prevStateRef.current.get(sid);
-        if (prev) {
-          if (permCount > prev.permCount) {
-            const latestPerm = data?.pendingPermissions[data.pendingPermissions.length - 1];
-            badgePrefixRef.current = labels.approvalBadge;
+        const prevPermCount = prev?.permCount ?? 0;
+        if ((prev || initialized) && permCount > prevPermCount) {
+          const latestPerm = data?.pendingPermissions[data.pendingPermissions.length - 1];
+          badgePrefixRef.current = labels.approvalBadge;
+          applyTitle();
+          if (document.hidden && workbenchUiStore.getState().desktopNotifications) {
+            void platform.dialogs?.notify(
+              labels.approvalTitle,
+              latestPerm?.title || getSessionLabel(sid),
+            );
+          }
+        } else if (prev && prev.active && !active && !isLoadingHistory) {
+          const currentActiveId = acpStore.getState().activeSessionId;
+          const notViewingSessions =
+            workbenchUiStore.getState().activeWorkbenchView !== 'sessions';
+          if (sid !== currentActiveId || document.hidden || notViewingSessions) {
+            sessionUnreadStore.getState().markUnread(sid);
+          }
+          if (document.hidden) {
+            badgePrefixRef.current = labels.doneBadge;
             applyTitle();
-            if (document.hidden && workbenchUiStore.getState().desktopNotifications) {
-              void platform.dialogs?.notify(
-                labels.approvalTitle,
-                latestPerm?.title || getSessionLabel(sid),
-              );
-            }
-          } else if (prev.active && !active && !data?.isLoadingHistory) {
-            const currentActiveId = acpStore.getState().activeSessionId;
-            const notViewingSessions =
-              workbenchUiStore.getState().activeWorkbenchView !== 'sessions';
-            if (sid !== currentActiveId || document.hidden || notViewingSessions) {
-              sessionUnreadStore.getState().markUnread(sid);
-            }
-            if (document.hidden) {
-              badgePrefixRef.current = labels.doneBadge;
-              applyTitle();
-              if (workbenchUiStore.getState().desktopNotifications) {
-                void platform.dialogs?.notify(labels.doneTitle, getSessionLabel(sid));
-              }
+            if (workbenchUiStore.getState().desktopNotifications) {
+              void platform.dialogs?.notify(labels.doneTitle, getSessionLabel(sid));
             }
           }
         }
@@ -134,6 +183,7 @@ export function useSessionNotifications(): void {
           prevStateRef.current.set(sid, { active, permCount });
         }
       }
+      initialized = true;
 
       if (anyPendingPerm) {
         badgePrefixRef.current = labels.approvalBadge;
@@ -149,33 +199,9 @@ export function useSessionNotifications(): void {
       }
     };
 
-    // Fast-path signature so streaming text/thought chunks in `sessionStore`
-    // short-circuit without scanning activity/titles on every incoming token.
-    let lastSessionNotifySig = '';
-    const computeSessionNotifySig = (sessions: ReadonlyMap<string, {
-      isStreaming: boolean;
-      isLoadingHistory: boolean;
-      pendingPermissions: readonly unknown[];
-      subagents: ReadonlyMap<string, { state?: { state?: string } | null }>;
-    }>): string => {
-      const parts: string[] = [];
-      for (const [sid, data] of sessions) {
-        let activeSub = false;
-        for (const sub of data.subagents.values()) {
-          if (sub.state?.state === 'running' || sub.state?.state === 'requires_action') {
-            activeSub = true;
-            break;
-          }
-        }
-        const perms = data.pendingPermissions.length;
-        if (data.isStreaming || data.isLoadingHistory || perms > 0 || activeSub) {
-          parts.push(
-            `${sid}:${data.isStreaming ? 1 : 0}:${data.isLoadingHistory ? 1 : 0}:${perms}:${activeSub ? 1 : 0}`,
-          );
-        }
-      }
-      return parts.join('|');
-    };
+    // Fast-path signature seeded from initial sessionStore state so streaming
+    // text/thought chunks short-circuit without skipping active->idle transitions.
+    let lastSessionNotifySig = computeSessionNotifySig(sessionStore.getState().sessions);
 
     const unsubSess = sessionStore.subscribe((state) => {
       const nextSig = computeSessionNotifySig(state.sessions);

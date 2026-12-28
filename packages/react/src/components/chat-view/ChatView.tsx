@@ -171,6 +171,8 @@ export interface ChatViewProps {
   onChangeEditingShareId?: (shareId: string | null) => void;
   /** Notifies parent containers whenever this session's shares list changes. */
   onSessionSharesChange?: (sessionId: SessionId, shares: HostSessionShareSummary[]) => void;
+  /** Whether this ChatView belongs to the active split pane (defaults to true). */
+  isActivePane?: boolean;
 }
 
 const INITIAL_VISIBLE_ROUNDS = 4;
@@ -181,6 +183,7 @@ const VIRTUOSO_BASE_INDEX = 100000;
 const VIRTUOSO_OVERSCAN = { top: 900, bottom: 400 };
 
 interface Round {
+  serverIndex: number;
   userMessage?: Message;
   agentMessages: Message[];
 }
@@ -245,19 +248,37 @@ function extractRoundSearchText(round: Round): string {
   return chunks.join('\n').toLowerCase();
 }
 
-function groupMessagesIntoRounds(messages: Message[]): Round[] {
+function groupMessagesIntoRounds(messages: Message[], loadedFromRound = 0): Round[] {
   const rounds: Round[] = [];
   let currentRound: Round | null = null;
+
+  const nextServerIndex = (msg: Message): number => {
+    if (msg.roundIndex !== undefined) return msg.roundIndex;
+    return rounds.length > 0 ? rounds[rounds.length - 1].serverIndex + 1 : loadedFromRound;
+  };
 
   for (const msg of messages) {
     if (msg.role === 'user') {
       if (currentRound) {
         rounds.push(currentRound);
       }
-      currentRound = { userMessage: msg, agentMessages: [] };
+      currentRound = {
+        serverIndex: nextServerIndex(msg),
+        userMessage: msg,
+        agentMessages: [],
+      };
     } else {
       if (!currentRound) {
-        currentRound = { agentMessages: [] };
+        currentRound = {
+          serverIndex: nextServerIndex(msg),
+          agentMessages: [],
+        };
+      } else if (
+        currentRound.userMessage?.roundIndex === undefined &&
+        msg.roundIndex !== undefined &&
+        currentRound.agentMessages.every((m) => m.roundIndex === undefined)
+      ) {
+        currentRound.serverIndex = msg.roundIndex;
       }
       currentRound.agentMessages.push(msg);
     }
@@ -276,16 +297,22 @@ function groupMessagesIntoRounds(messages: Message[]): Round[] {
  * pattern from appendContent/appendThought fast-path), we patch just the last
  * round instead of rebuilding the entire rounds array.
  */
-function useRounds(messages: Message[], sessionId: SessionId | null): Round[] {
+function useRounds(
+  messages: Message[],
+  sessionId: SessionId | null,
+  loadedFromRound: number,
+): Round[] {
   const prevMessagesRef = useRef<Message[]>([]);
   const roundsRef = useRef<Round[]>([]);
   const sessionRef = useRef(sessionId);
+  const loadedFromRef = useRef(loadedFromRound);
 
   return useMemo(() => {
-    // Full reset when session changes — done inline (during render) instead of
-    // in an effect, so the refs are correct before the first useMemo pass.
-    if (sessionRef.current !== sessionId) {
+    // Full reset when session or window start changes — done inline (during render)
+    // instead of in an effect, so the refs are correct before the first useMemo pass.
+    if (sessionRef.current !== sessionId || loadedFromRef.current !== loadedFromRound) {
       sessionRef.current = sessionId;
+      loadedFromRef.current = loadedFromRound;
       prevMessagesRef.current = [];
       roundsRef.current = [];
     }
@@ -314,7 +341,10 @@ function useRounds(messages: Message[], sessionId: SessionId | null): Round[] {
         const lastIdx = rounds.length - 1;
         const lastRound = rounds[lastIdx];
 
-        const updatedRound: Round = { ...lastRound };
+        const updatedRound: Round = {
+          ...lastRound,
+          ...(lastMsg.roundIndex !== undefined ? { serverIndex: lastMsg.roundIndex } : {}),
+        };
         if (lastMsg.role === 'user') {
           updatedRound.userMessage = lastMsg;
         } else {
@@ -340,11 +370,11 @@ function useRounds(messages: Message[], sessionId: SessionId | null): Round[] {
     }
 
     // Slow path: full recomputation (structural change or initial render)
-    const newRounds = groupMessagesIntoRounds(messages);
+    const newRounds = groupMessagesIntoRounds(messages, loadedFromRound);
     prevMessagesRef.current = messages;
     roundsRef.current = newRounds;
     return newRounds;
-  }, [messages, sessionId]);
+  }, [messages, sessionId, loadedFromRound]);
 }
 
 interface ChatVirtuosoContext {
@@ -430,6 +460,7 @@ export function ChatView({
   editingShareId,
   onChangeEditingShareId,
   onSessionSharesChange,
+  isActivePane = true,
 }: ChatViewProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n.language?.startsWith('zh');
@@ -457,7 +488,6 @@ export function ChatView({
   const jumpTokenRef = useRef(0);
   const jumpRafIdRef = useRef<number | null>(null);
   const focusComposerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const roundIndexByMsgIdRef = useRef<Map<string, number>>(new Map());
   const pendingJumpRef = useRef<{
     token: number;
     sessionId: string | null;
@@ -870,12 +900,17 @@ export function ChatView({
     };
   }, [sessionId]);
 
-  const rounds = useRounds(messages, sessionId);
+  const rounds = useRounds(messages, sessionId, loadedFromRound);
 
-  // Stable ref for rounds.length so itemContent and send handlers don't invalidate
-  // when a new round starts (avoids Virtuoso re-rendering all visible items).
+  // Stable ref for rounds.length and last server round index so itemContent and
+  // send handlers don't invalidate when a new round starts.
   const roundsLengthRef = useRef(rounds.length);
   roundsLengthRef.current = rounds.length;
+  const lastRoundServerIdxRef = useRef(
+    rounds.length > 0 ? rounds[rounds.length - 1].serverIndex : -1,
+  );
+  lastRoundServerIdxRef.current =
+    rounds.length > 0 ? rounds[rounds.length - 1].serverIndex : -1;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
 
@@ -895,7 +930,7 @@ export function ChatView({
   const syncScrollIntentOnSend = useCallback(() => {
     const endVisible = isConversationEndVisible(
       scrollerElRef.current,
-      loadedFromRoundRef.current + roundsLengthRef.current,
+      lastRoundServerIdxRef.current + 1,
     );
     if (endVisible) {
       userScrolledUpRef.current = false;
@@ -1067,25 +1102,10 @@ export function ChatView({
         }
         if (effectiveTarget >= currentFrom) return false;
 
-        // Pin exact server round indices for both newly prepended historical
-        // rounds and currently loaded tail rounds so 0-message archived rounds
-        // never shift `data-acp-round-index` or internal-event alignment.
-        const existingMsgs = sessionStore.getState().sessions.get(sid)?.messages ?? [];
-        const existingRounds = groupMessagesIntoRounds(existingMsgs);
-        for (let rIdx = 0; rIdx < existingRounds.length; rIdx++) {
-          const keyId =
-            existingRounds[rIdx].userMessage?.id ?? existingRounds[rIdx].agentMessages[0]?.id;
-          if (keyId && !roundIndexByMsgIdRef.current.has(keyId)) {
-            roundIndexByMsgIdRef.current.set(keyId, currentFrom + rIdx);
-          }
-        }
         const toPrepend: Message[] = [];
         for (let i = effectiveTarget; i < currentFrom; i++) {
           const msgs = cached.get(i);
           if (msgs) {
-            for (const m of msgs) {
-              roundIndexByMsgIdRef.current.set(m.id, i);
-            }
             toPrepend.push(...msgs);
           }
         }
@@ -1265,9 +1285,6 @@ export function ChatView({
     : windowAnchor.hiddenCount;
 
   useLayoutEffect(() => {
-    if (windowAnchor.sessionId !== sessionId || (windowAnchor.wasLoading && !isLoadingHistory)) {
-      roundIndexByMsgIdRef.current.clear();
-    }
     if (shouldResetWindow || windowAnchor.wasLoading !== isLoadingHistory) {
       setWindowAnchor({
         sessionId,
@@ -1288,6 +1305,9 @@ export function ChatView({
     if (hiddenRoundCount <= 0) return rounds;
     return rounds.slice(hiddenRoundCount);
   }, [rounds, hiddenRoundCount]);
+
+  const visibleRoundsRef = useRef(visibleRounds);
+  visibleRoundsRef.current = visibleRounds;
 
   const totalEarlierRounds = loadedFromRound + hiddenRoundCount;
 
@@ -1339,6 +1359,7 @@ export function ChatView({
   const firstItemIndex = useMemo(() => {
     if (
       virtuosoAnchor.sessionId === sessionId &&
+      !virtuosoAnchor.wasLoading &&
       !isLoadingHistory &&
       virtuosoAnchor.key !== null
     ) {
@@ -1363,11 +1384,11 @@ export function ChatView({
     const hits: number[] = [];
     for (let i = 0; i < rounds.length; i++) {
       if (extractRoundSearchText(rounds[i]).includes(q)) {
-        hits.push(loadedFromRound + i);
+        hits.push(rounds[i].serverIndex);
       }
     }
     return hits;
-  }, [searchOpen, searchQuery, rounds, loadedFromRound]);
+  }, [searchOpen, searchQuery, rounds]);
 
   const activeMatchedRoundIdx =
     matchedRoundIndices.length > 0
@@ -1408,7 +1429,9 @@ export function ChatView({
             if (hiddenRoundCount > 0) {
               setWindowAnchor((prev) => ({ ...prev, hiddenCount: 0 }));
             }
-            setJumpRequestSeq((n) => n + 1);
+            if (pendingJumpRef.current?.token === token) {
+              setJumpRequestSeq((n) => n + 1);
+            }
           })
           .catch(() => {
             if (jumpTokenRef.current === token) {
@@ -1418,13 +1441,13 @@ export function ChatView({
         return;
       }
 
-      const localInLoaded = roundIdx - loadedFromRound;
-      if (localInLoaded < hiddenRoundCount) {
+      const localInLoaded = rounds.findIndex((r) => r.serverIndex >= roundIdx);
+      if (localInLoaded >= 0 && localInLoaded < hiddenRoundCount) {
         setWindowAnchor((prev) => ({ ...prev, hiddenCount: Math.max(0, localInLoaded) }));
       }
       setJumpRequestSeq((n) => n + 1);
     },
-    [cancelActiveJump, loadedFromRound, hiddenRoundCount, loadRoundRange, sessionId],
+    [cancelActiveJump, loadedFromRound, hiddenRoundCount, loadRoundRange, rounds, sessionId],
   );
 
   // Align the target round's `<UserMessage>` cleanly to the top of the viewport
@@ -1433,10 +1456,17 @@ export function ChatView({
   useEffect(() => {
     const pending = pendingJumpRef.current;
     if (!pending || pending.sessionId !== sessionId) return;
-    if (pending.roundIdx < totalEarlierRounds) return;
+    if (pending.roundIdx < loadedFromRound) return;
+    if (
+      hiddenRoundCount > 0 &&
+      visibleRounds.length > 0 &&
+      pending.roundIdx < visibleRounds[0].serverIndex
+    ) {
+      return;
+    }
 
     const { token, roundIdx } = pending;
-    const localIdx = roundIdx - totalEarlierRounds;
+    const localIdx = visibleRounds.findIndex((r) => r.serverIndex >= roundIdx);
     pendingJumpRef.current = null;
 
     if (localIdx < 0 || localIdx >= visibleRounds.length) {
@@ -1446,12 +1476,13 @@ export function ChatView({
       return;
     }
 
+    const targetRoundIdx = visibleRounds[localIdx].serverIndex;
     const JUMP_TOP_PADDING = 16;
     const MAX_SETTLE_FRAMES = 14;
 
     const initialAlign = alignRoundToViewportTop(
       scrollerElRef.current,
-      roundIdx,
+      targetRoundIdx,
       JUMP_TOP_PADDING,
     );
     if (initialAlign === 'not_mounted') {
@@ -1482,10 +1513,12 @@ export function ChatView({
       }
       frame += 1;
       const scroller = scrollerElRef.current;
-      const status = alignRoundToViewportTop(scroller, roundIdx, JUMP_TOP_PADDING);
+      const status = alignRoundToViewportTop(scroller, targetRoundIdx, JUMP_TOP_PADDING);
       if (status === 'not_mounted') {
         consecutiveAligned = 0;
-        const currentLocalIdx = roundIdx - totalEarlierRoundsRef.current;
+        const currentLocalIdx = visibleRoundsRef.current.findIndex(
+          (r) => r.serverIndex >= targetRoundIdx,
+        );
         if (currentLocalIdx >= 0) {
           virtuosoRef.current?.scrollToIndex({
             index: currentLocalIdx,
@@ -1498,7 +1531,7 @@ export function ChatView({
         if (scroller) {
           prevScrollTopRef.current = scroller.scrollTop;
         }
-        setActiveTurnIdx(roundIdx);
+        setActiveTurnIdx(targetRoundIdx);
         consecutiveAligned = status === 'aligned' ? consecutiveAligned + 1 : 0;
       }
 
@@ -1512,13 +1545,14 @@ export function ChatView({
     };
 
     jumpRafIdRef.current = window.requestAnimationFrame(step);
-    return () => {
-      if (jumpRafIdRef.current !== null && typeof window !== 'undefined') {
-        window.cancelAnimationFrame(jumpRafIdRef.current);
-        jumpRafIdRef.current = null;
-      }
-    };
-  }, [jumpRequestSeq, sessionId, totalEarlierRounds, visibleRounds.length, cancelActiveJump]);
+  }, [
+    jumpRequestSeq,
+    sessionId,
+    loadedFromRound,
+    hiddenRoundCount,
+    visibleRounds,
+    cancelActiveJump,
+  ]);
 
   useEffect(() => {
     if (activeMatchedRoundIdx !== null) {
@@ -2223,6 +2257,7 @@ export function ChatView({
   const [deletingShareId, setDeletingShareId] = useState<string | null>(null);
   const [internalEditingShareId, setInternalEditingShareId] = useState<string | null>(null);
   const [loadingEditingShare, setLoadingEditingShare] = useState(false);
+  const [shareRestoreFailed, setShareRestoreFailed] = useState(false);
   const lastShareClickedIdRef = useRef<string | null>(null);
   const [pendingShareBulkSelect, setPendingShareBulkSelect] = useState<'all' | 'outputs' | null>(null);
   const pendingRestoreShareIdsRef = useRef<Set<string> | null>(null);
@@ -2248,7 +2283,7 @@ export function ChatView({
       if (round.userMessage) {
         chunks.push({ type: 'user', message: round.userMessage });
       }
-      const roundEvents = internalEventsByRound.get(loadedFromRound + i) ?? [];
+      const roundEvents = internalEventsByRound.get(round.serverIndex) ?? [];
       const segs = interleaveRoundItems(round.agentMessages, roundEvents);
       for (const seg of segs) {
         if (seg.type === 'messages' && seg.messages.length > 0) {
@@ -2259,7 +2294,7 @@ export function ChatView({
     return extractShareableBlocks(chunks, {
       splitToolCalls: workDetailsMode === 'verbose',
     });
-  }, [shareMode, rounds, internalEventsByRound, loadedFromRound, workDetailsMode]);
+  }, [shareMode, rounds, internalEventsByRound, workDetailsMode]);
 
   const shareBlocksRef = useRef(shareBlocks);
   shareBlocksRef.current = shareBlocks;
@@ -2358,6 +2393,7 @@ export function ChatView({
     setCreatedShare(null);
     lastShareClickedIdRef.current = null;
     setPendingShareBulkSelect(null);
+    setShareRestoreFailed(false);
     pendingRestoreShareIdsRef.current = null;
 
     if (!activeEditingShareId) {
@@ -2375,9 +2411,9 @@ export function ChatView({
     }
 
     setLoadingEditingShare(true);
-    void platform.shares
-      .get(activeEditingShareId)
-      .then((detail) => {
+    void (async () => {
+      try {
+        const detail = await platform.shares!.get!(activeEditingShareId);
         if (cancelled) return;
         if (!detail) {
           showToast({
@@ -2397,12 +2433,24 @@ export function ChatView({
         const hasUnloadedSelection = restoredList.some((id) => !currentIds.has(id));
         if (hasUnloadedSelection && loadedFromRoundForShareRef.current > 0) {
           pendingRestoreShareIdsRef.current = restoredSet;
-          void loadRoundRangeRef.current(0);
+          const ok = await loadRoundRangeRef.current(0);
+          if (cancelled) return;
+          if (!ok) {
+            pendingRestoreShareIdsRef.current = null;
+            setShareRestoreFailed(true);
+            showToast({
+              kind: 'error',
+              message: isZh
+                ? '加载原分享关联的历史轮次失败，已阻止覆盖提交'
+                : 'Failed to load earlier rounds for existing share',
+            });
+            return;
+          }
         }
         setShareSelectedIds(restoredSet);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (cancelled) return;
+        setShareRestoreFailed(true);
         showToast({
           kind: 'error',
           message:
@@ -2412,10 +2460,10 @@ export function ChatView({
                 ? '读取原分享内容失败'
                 : 'Failed to load existing share',
         });
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoadingEditingShare(false);
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -2443,10 +2491,10 @@ export function ChatView({
     }
   }, [shareMode, loadedFromRound, loadingEarlierRounds, pendingShareBulkSelect, shareBlocks]);
 
-  // Close popover or exit share mode on Escape (only if not already handled and
-  // not originating from a different split pane).
+  // Close popover or exit share mode on Escape (only in the active pane and
+  // when not already consumed by a nested popover or search input).
   useEffect(() => {
-    if (!shareMode) return;
+    if (!shareMode || !isActivePane) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       const activeEl = document.activeElement as HTMLElement | null;
@@ -2463,7 +2511,7 @@ export function ChatView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [shareMode, existingSharesOpen, onExitShareMode]);
+  }, [shareMode, isActivePane, existingSharesOpen, onExitShareMode]);
 
   // Close existing shares popover on outside click.
   useEffect(() => {
@@ -2507,9 +2555,11 @@ export function ChatView({
 
   const loadAllRoundsForShareBulk = useCallback(
     (mode: 'all' | 'outputs') => {
+      const capturedSid = sessionId;
       setPendingShareBulkSelect(mode);
       void loadRoundRange(0)
         .then((ok) => {
+          if (activeSessionIdRef.current !== capturedSid) return;
           if (!ok) {
             setPendingShareBulkSelect(null);
             showToast({
@@ -2519,6 +2569,7 @@ export function ChatView({
           }
         })
         .catch(() => {
+          if (activeSessionIdRef.current !== capturedSid) return;
           setPendingShareBulkSelect(null);
           showToast({
             kind: 'error',
@@ -2526,7 +2577,7 @@ export function ChatView({
           });
         });
     },
-    [loadRoundRange, isZh],
+    [sessionId, loadRoundRange, isZh],
   );
 
   const handleShareSelectAll = useCallback(() => {
@@ -2586,7 +2637,18 @@ export function ChatView({
   );
 
   const handleCreateOrUpdateShare = useCallback(async () => {
-    if (!sessionId || !platform?.shares || creatingShare || selectedSharePayload.length === 0) return;
+    if (
+      !sessionId ||
+      !platform?.shares ||
+      creatingShare ||
+      loadingEditingShare ||
+      loadingEarlierRounds ||
+      pendingShareBulkSelect !== null ||
+      shareRestoreFailed ||
+      selectedSharePayload.length === 0
+    ) {
+      return;
+    }
     setCreatingShare(true);
     try {
       const resolvedTitle =
@@ -2642,6 +2704,10 @@ export function ChatView({
     sessionId,
     platform,
     creatingShare,
+    loadingEditingShare,
+    loadingEarlierRounds,
+    pendingShareBulkSelect,
+    shareRestoreFailed,
     selectedSharePayload,
     orderedSelectedShareBlockIds,
     shareTitle,
@@ -2690,12 +2756,8 @@ export function ChatView({
   const itemContent = useCallback(
     (virtuosoIndex: number, round: Round) => {
       const localIndex = virtuosoIndex - firstItemIndexRef.current;
-      const roundKeyMsgId = round.userMessage?.id ?? round.agentMessages[0]?.id;
-      const explicitRoundIdx = roundKeyMsgId
-        ? roundIndexByMsgIdRef.current.get(roundKeyMsgId)
-        : undefined;
-      const actualRoundIdx = explicitRoundIdx ?? totalEarlierRoundsRef.current + localIndex;
-      const isLastRound = actualRoundIdx === loadedFromRoundRef.current + roundsLengthRef.current - 1;
+      const actualRoundIdx = round.serverIndex;
+      const isLastRound = localIndex === visibleRoundsRef.current.length - 1;
       const isSearchHit = activeMatchedRoundIdx === actualRoundIdx;
       const canBranch = !isSubagent && !!agent;
       const roundEvents = internalEventsByRound.get(actualRoundIdx) ?? [];
@@ -2951,6 +3013,7 @@ export function ChatView({
               placeholder={isZh ? '在当前对话内搜索…' : 'Search in conversation…'}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
+                  e.preventDefault();
                   setSearchOpen(false);
                   setSearchQuery('');
                 } else if (e.key === 'Enter' && matchedRoundIndices.length > 0) {
@@ -3049,6 +3112,7 @@ export function ChatView({
                 type="button"
                 className={styles.acpShareTopChip}
                 onClick={handleShareOutputsOnly}
+                disabled={loadingEarlierRounds}
               >
                 {loadingEarlierRounds && pendingShareBulkSelect === 'outputs' && <LoadingOutlined spin />}
                 <span>{isZh ? '仅模型输出' : 'Outputs Only'}</span>
@@ -3529,6 +3593,9 @@ export function ChatView({
                     disabled={
                       creatingShare ||
                       loadingEditingShare ||
+                      loadingEarlierRounds ||
+                      pendingShareBulkSelect !== null ||
+                      shareRestoreFailed ||
                       selectedSharePayload.length === 0 ||
                       !platform?.shares
                     }

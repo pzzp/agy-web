@@ -149,4 +149,33 @@ describe('useWorkbenchUi debounced dimension persistence (P2-6)', () => {
     expect(afterRemove['sess-alpha']).toBeUndefined();
     expect(afterRemove['sess-beta']).toBeDefined();
   });
+
+  it('preserves mountedTerminalSessions DOM order on revisit and evicts the least-recently-used session past 8', () => {
+    workbenchUiStore.setState({ mountedTerminalSessions: [], sessionTerminals: {} });
+    const ui = workbenchUiStore.getState();
+
+    // Mount 8 sessions s1..s8
+    for (let i = 1; i <= 8; i++) {
+      ui.ensureSessionTerminalMounted(`s${i}`);
+    }
+    const beforeRevisit = workbenchUiStore.getState().mountedTerminalSessions;
+    expect(beforeRevisit).toEqual(['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']);
+
+    // Revisit s1 -> DOM order and array reference must stay unchanged (no xterm DOM reparenting)
+    ui.ensureSessionTerminalMounted('s1');
+    expect(workbenchUiStore.getState().mountedTerminalSessions).toBe(beforeRevisit);
+
+    // Mount s9 -> s2 (oldest untouched, NOT s1) is evicted while remaining sessions keep relative order
+    ui.ensureSessionTerminalMounted('s9');
+    expect(workbenchUiStore.getState().mountedTerminalSessions).toEqual([
+      's1',
+      's3',
+      's4',
+      's5',
+      's6',
+      's7',
+      's8',
+      's9',
+    ]);
+  });
 });

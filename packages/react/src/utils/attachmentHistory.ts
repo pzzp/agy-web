@@ -95,6 +95,12 @@ function openDb(): Promise<IDBDatabase | null> {
     return dbPromise;
   }
   dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(db);
+    };
     try {
       const req = factory.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -106,20 +112,29 @@ function openDb(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => {
         const db = req.result;
+        if (settled) {
+          db.close();
+          return;
+        }
         db.onversionchange = () => {
           db.close();
           dbPromise = null;
         };
-        resolve(db);
+        finish(db);
       };
       req.onerror = () => {
         idbDisabled = true;
-        resolve(null);
+        dbPromise = null;
+        finish(null);
       };
-      req.onblocked = () => resolve(null);
+      req.onblocked = () => {
+        dbPromise = null;
+        finish(null);
+      };
     } catch {
       idbDisabled = true;
-      resolve(null);
+      dbPromise = null;
+      finish(null);
     }
   });
   return dbPromise;

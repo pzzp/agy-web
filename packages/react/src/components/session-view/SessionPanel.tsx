@@ -23,7 +23,14 @@ import {
   UploadOutlined,
 } from '@ant-design/icons';
 import type { SessionId } from '@acp-components/core';
-import { expandDirectory, refreshFileTree, refreshNode, revealFileInTree } from '@acp-components/core';
+import {
+  canonicalFsPath,
+  expandDirectory,
+  isSameFsPath,
+  refreshFileTree,
+  refreshNode,
+  revealFileInTree,
+} from '@acp-components/core';
 import { PlatformContext } from '../../context/PlatformContext';
 import type {
   HostContentSearchMatch,
@@ -72,24 +79,28 @@ export const SESSION_VIEW_TAB_SEARCH = 'search';
 const EMPTY_EXPANDED_DIRS: readonly string[] = [];
 
 function getAncestorDirectories(cwd: string, targetPath: string): string[] {
-  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
-  const normCwd = cwd === '/' ? '/' : cwd.replace(/[/\\]+$/, '');
-  const normTarget = targetPath.replace(/[/\\]+$/, '');
+  const canonCwd = canonicalFsPath(cwd);
+  const canonTarget = canonicalFsPath(targetPath);
+  if (!canonCwd || !canonTarget) return [];
+
   let rel: string;
-  if (normCwd === '/') {
-    if (!normTarget.startsWith('/')) return [];
-    rel = normTarget.slice(1);
-  } else if (normTarget.startsWith(`${normCwd}/`) || normTarget.startsWith(`${normCwd}\\`)) {
-    rel = normTarget.slice(normCwd.length + 1);
+  if (canonCwd.endsWith('/')) {
+    if (!canonTarget.startsWith(canonCwd)) return [];
+    rel = canonTarget.slice(canonCwd.length);
+  } else if (canonTarget.startsWith(`${canonCwd}/`)) {
+    rel = canonTarget.slice(canonCwd.length + 1);
   } else {
     return [];
   }
-  const segments = rel.split(/[/\\]+/).filter(Boolean);
+  const segments = rel.split('/').filter(Boolean);
   if (segments.length <= 1) return [];
+  const useBackslash = targetPath.includes('\\') || (cwd.includes('\\') && !cwd.includes('/'));
+  const sep = useBackslash ? '\\' : '/';
+  const rootBase = useBackslash ? canonCwd.replace(/\//g, '\\') : canonCwd;
   const ancestors: string[] = [];
-  let cur = normCwd === '/' ? '' : normCwd;
+  let cur = rootBase;
   for (let i = 0; i < segments.length - 1; i++) {
-    cur = cur ? `${cur}${sep}${segments[i]}` : `/${segments[i]}`;
+    cur = cur.endsWith(sep) ? `${cur}${segments[i]}` : `${cur}${sep}${segments[i]}`;
     ancestors.push(cur);
   }
   return ancestors;
@@ -208,27 +219,40 @@ function FilesTabBody({ cwd, sessionId, onNavigate }: FilesTabBodyProps) {
       if (!cwd || !uploadFile || entries.length === 0) return;
       setUploading(true);
       try {
-        const cleanTarget = targetDir === '/' ? '/' : targetDir.replace(/[/\\]+$/, '');
+        const isDriveRoot = /^[A-Za-z]:[/\\]+$/.test(targetDir);
+        const cleanTarget =
+          targetDir === '/'
+            ? '/'
+            : isDriveRoot
+              ? targetDir.slice(0, 3)
+              : targetDir.replace(/[/\\]+$/, '');
+        const sep = cleanTarget.includes('\\') ? '\\' : '/';
         for (const { file, subDir } of entries) {
           const cleanSub = subDir?.replace(/^[/\\]+|[/\\]+$/g, '');
-          const destDir = cleanSub
-            ? `${cleanTarget === '/' ? '' : cleanTarget}/${cleanSub}`
+          const normalizedSub = cleanSub && sep === '\\' ? cleanSub.replace(/\//g, '\\') : cleanSub;
+          const destDir = normalizedSub
+            ? cleanTarget.endsWith('/') || cleanTarget.endsWith('\\')
+              ? `${cleanTarget}${normalizedSub}`
+              : `${cleanTarget}${sep}${normalizedSub}`
             : cleanTarget;
           await uploadFile(destDir, file);
         }
-        const normCwd = cwd === '/' ? '/' : cwd.replace(/[/\\]+$/, '');
-        if (cleanTarget && cleanTarget !== normCwd) {
+        if (cleanTarget && !isSameFsPath(cleanTarget, cwd)) {
           await refreshNode(cwd, targetDir);
           handleExpand(targetDir);
         } else {
           await refreshFileTree(cwd);
         }
+        const canonCwd = canonicalFsPath(cwd);
+        const canonTarget = canonicalFsPath(cleanTarget);
         const relTarget =
-          cleanTarget === normCwd
+          canonTarget === canonCwd
             ? (isZh ? '工作区根目录' : 'workspace root')
-            : cleanTarget.startsWith(`${normCwd}/`) || cleanTarget.startsWith(`${normCwd}\\`)
-              ? cleanTarget.slice(normCwd.length + 1)
-              : cleanTarget;
+            : canonCwd.endsWith('/') && canonTarget.startsWith(canonCwd)
+              ? canonTarget.slice(canonCwd.length)
+              : canonTarget.startsWith(`${canonCwd}/`)
+                ? canonTarget.slice(canonCwd.length + 1)
+                : cleanTarget;
         showToast({
           kind: 'success',
           message: isZh
@@ -470,7 +494,6 @@ function ChangesTabBody({
   cwdRef.current = cwd;
   const activeRef = useRef(active);
   activeRef.current = active;
-  const dirtyWhileInactiveRef = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!cwd || !git) return;
@@ -513,6 +536,8 @@ function ChangesTabBody({
     refreshSeqRef.current += 1;
     commitsSeqRef.current += 1;
     commitFilesSeqRef.current = {};
+    setLoading(false);
+    setCommitsLoading(false);
     setStatus(null);
     setReviewedSet(new Set());
     setCommitMsg('');
@@ -526,40 +551,27 @@ function ChangesTabBody({
   }, [cwd]);
 
   useEffect(() => {
-    if (!active) {
-      dirtyWhileInactiveRef.current = true;
-      return;
-    }
-    dirtyWhileInactiveRef.current = false;
+    if (!active) return;
     void refresh();
   }, [active, refresh]);
 
   useEffect(() => {
-    if (scope !== 'commits') return;
-    if (!active) {
-      dirtyWhileInactiveRef.current = true;
-      return;
-    }
+    if (scope !== 'commits' || !active) return;
     void refreshCommits();
   }, [scope, active, refreshCommits]);
 
   // Auto-refresh on fs-changed events (debounced 500ms) and when streaming finishes.
-  // Skip background git status calls while the Changes tab is hidden; mark dirty
-  // so reopening the tab triggers a single fresh read.
+  // Skip background git status calls while the Changes tab is hidden; reopening the
+  // tab triggers a fresh read in the effect above.
   useEffect(() => {
     if (!cwd || !git) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const onFsChanged = () => {
-      if (!activeRef.current) {
-        dirtyWhileInactiveRef.current = true;
-        return;
-      }
+      if (!activeRef.current) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         if (activeRef.current) {
           void refresh();
-        } else {
-          dirtyWhileInactiveRef.current = true;
         }
       }, 500);
     };
@@ -572,12 +584,8 @@ function ChangesTabBody({
 
   const prevStreamingRef = useRef(isStreaming);
   useEffect(() => {
-    if (prevStreamingRef.current && !isStreaming) {
-      if (activeRef.current) {
-        void refresh();
-      } else {
-        dirtyWhileInactiveRef.current = true;
-      }
+    if (prevStreamingRef.current && !isStreaming && activeRef.current) {
+      void refresh();
     }
     prevStreamingRef.current = isStreaming;
   }, [isStreaming, refresh]);
@@ -1094,7 +1102,6 @@ function ArtifactsTabBody({
   sessionIdRef.current = sessionId;
   const activeRef = useRef(active);
   activeRef.current = active;
-  const dirtyWhileInactiveRef = useRef(false);
 
   useEffect(() => {
     refreshSeqRef.current += 1;
@@ -1122,22 +1129,14 @@ function ArtifactsTabBody({
   }, [sessionId, getArtifacts]);
 
   useEffect(() => {
-    if (!active) {
-      dirtyWhileInactiveRef.current = true;
-      return;
-    }
-    dirtyWhileInactiveRef.current = false;
+    if (!active) return;
     void refresh();
   }, [active, refresh]);
 
   const prevStreamingRef = useRef(isStreaming);
   useEffect(() => {
-    if (prevStreamingRef.current && !isStreaming) {
-      if (activeRef.current) {
-        void refresh();
-      } else {
-        dirtyWhileInactiveRef.current = true;
-      }
+    if (prevStreamingRef.current && !isStreaming && activeRef.current) {
+      void refresh();
     }
     prevStreamingRef.current = isStreaming;
   }, [isStreaming, refresh]);

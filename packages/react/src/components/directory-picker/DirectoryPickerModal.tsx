@@ -25,14 +25,24 @@ export interface DirectoryPickerModalProps {
 function normalizePath(p: string): string {
   const trimmed = p.trim();
   if (!trimmed || trimmed === '/') return '/';
-  return trimmed.replace(/\/+$/, '') || '/';
+  if (/^[A-Za-z]:[/\\]*$/.test(trimmed)) {
+    const sep = trimmed.includes('/') && !trimmed.includes('\\') ? '/' : '\\';
+    return `${trimmed.slice(0, 2).toUpperCase()}${sep}`;
+  }
+  return trimmed.replace(/[/\\]+$/, '') || '/';
 }
 
 function parentDir(p: string): string {
   const norm = normalizePath(p);
   if (norm === '/') return '/';
-  const idx = norm.lastIndexOf('/');
-  return idx <= 0 ? '/' : norm.slice(0, idx);
+  if (/^[A-Za-z]:[/\\]$/.test(norm)) return '/';
+  const idx = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
+  if (idx <= 0) return '/';
+  const parent = norm.slice(0, idx);
+  if (/^[A-Za-z]:$/.test(parent)) {
+    return `${parent}${norm[idx]}`;
+  }
+  return parent;
 }
 
 export function DirectoryPickerModal({
@@ -110,6 +120,21 @@ export function DirectoryPickerModal({
 
   const segments = useMemo(() => {
     if (currentPath === '/') return [{ label: '/', path: '/' }];
+    if (/^[A-Za-z]:/.test(currentPath)) {
+      const sep = currentPath.includes('\\') || !currentPath.includes('/') ? '\\' : '/';
+      const driveRoot = `${currentPath.slice(0, 2)}${sep}`;
+      const list = [
+        { label: '/', path: '/' },
+        { label: driveRoot, path: driveRoot },
+      ];
+      const parts = currentPath.slice(2).split(/[/\\]+/).filter(Boolean);
+      let acc = driveRoot;
+      for (const part of parts) {
+        acc = acc.endsWith(sep) ? `${acc}${part}` : `${acc}${sep}${part}`;
+        list.push({ label: part, path: acc });
+      }
+      return list;
+    }
     const parts = currentPath.split('/').filter(Boolean);
     const list = [{ label: '/', path: '/' }];
     let acc = '';
@@ -217,9 +242,15 @@ export function DirectoryPickerModal({
             className={styles.acpDirModalPathBar}
             onSubmit={async (e) => {
               e.preventDefault();
-              const clean = newFolderName.trim().replace(/^\/+|\/+$/g, '');
+              const clean = newFolderName.trim().replace(/^[/\\]+|[/\\]+$/g, '');
               if (!clean) return;
-              const target = currentPath === '/' ? `/${clean}` : `${currentPath}/${clean}`;
+              const sep = currentPath.includes('\\') ? '\\' : '/';
+              const target =
+                currentPath === '/'
+                  ? `/${clean}`
+                  : currentPath.endsWith('/') || currentPath.endsWith('\\')
+                    ? `${currentPath}${clean}`
+                    : `${currentPath}${sep}${clean}`;
               try {
                 await createDirectory(target);
                 setCreatingFolder(false);

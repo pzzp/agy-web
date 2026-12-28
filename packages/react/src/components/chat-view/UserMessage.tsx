@@ -5,7 +5,7 @@ import { detectLanguage, fileViewerStore, isUserVisibleContent } from '@acp-comp
 import { useOptionalFileNavigation } from '../../context/FileNavigationContext';
 import { useI18n } from '../../i18n';
 import { openImageLightbox } from '../../hooks/useImageLightbox';
-import { parseFileLink } from '../../utils/fileLink';
+import { parseFileLink, safeDecode } from '../../utils/fileLink';
 import { maskSecrets } from '../../utils/secretMask';
 import {
   isAudioPath,
@@ -107,13 +107,8 @@ function renderAttachment(
       const res = block as {
         resource: { uri: string; text?: string; blob?: string; mimeType?: string | null };
       };
-      const rawName = res.resource.uri.split('/').pop() || res.resource.uri;
-      let fileName = rawName;
-      try {
-        fileName = decodeURIComponent(rawName);
-      } catch {
-        // Keep raw name if malformed percent-encoding
-      }
+      const rawName = res.resource.uri.split(/[/\\]/).pop() || res.resource.uri;
+      const fileName = safeDecode(rawName);
       const parsed = parseFileLink(res.resource.uri, cwd);
       const hasDiskPath = Boolean(
         parsed &&

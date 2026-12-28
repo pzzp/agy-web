@@ -634,7 +634,10 @@ const Pane = memo(function Pane({
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenPopover(null);
+      if (e.key === 'Escape' && !e.defaultPrevented && isActive) {
+        e.preventDefault();
+        setOpenPopover(null);
+      }
     };
     const handleViewChange = () => setOpenPopover(null);
     document.addEventListener('mousedown', handlePointerDown);
@@ -645,7 +648,7 @@ const Pane = memo(function Pane({
       document.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('acp:view-change', handleViewChange);
     };
-  }, [openPopover]);
+  }, [openPopover, isActive]);
 
   const applyHostRuntime = useCallback((targetId: string, info: HostSessionRuntime) => {
     setCachedSessionRuntime(targetId, info);
@@ -2087,6 +2090,7 @@ const Pane = memo(function Pane({
           editingShareId={editingShareId}
           onChangeEditingShareId={setEditingShareId}
           onSessionSharesChange={handleSessionSharesChange}
+          isActivePane={isActive}
         />
       </div>
       {dropZoneClass && (
@@ -2390,10 +2394,13 @@ export function SessionPanes({
     workbenchUiStore
       .getState()
       .setVisiblePaneSessionIds(panes.map((p) => p.sessionId));
+  }, [panes]);
+
+  useEffect(() => {
     return () => {
       workbenchUiStore.getState().setVisiblePaneSessionIds([]);
     };
-  }, [panes]);
+  }, []);
 
   // Eagerly hydrate cached IndexedDB snapshots for visible panes so page
   // reloads paint immediately even before the WebSocket handshake completes.

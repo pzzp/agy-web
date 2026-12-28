@@ -71,13 +71,36 @@ const MAX_PERSISTED_TERMINAL_SESSIONS = 40;
 const MAX_MOUNTED_TERMINAL_SESSIONS = 8;
 const MAX_PERSISTED_FILE_SESSIONS = 40;
 
+const terminalSessionLruOrder = new Map<string, number>();
+let terminalSessionLruSeq = 0;
+
+/**
+ * Record terminal session recency without reordering existing entries in
+ * `mountedTerminalSessions` (reordering moves DOM nodes in `WebTerminalPanel`
+ * and resets xterm viewport scrollTop/focus). Evicts the least-recently-used
+ * session only when mounting beyond `MAX_MOUNTED_TERMINAL_SESSIONS`.
+ */
 function touchMountedTerminalSession(mounted: readonly string[], key: string): string[] {
-  const without = mounted.filter((k) => k !== key);
-  without.push(key);
-  if (without.length > MAX_MOUNTED_TERMINAL_SESSIONS) {
-    return without.slice(without.length - MAX_MOUNTED_TERMINAL_SESSIONS);
+  terminalSessionLruOrder.set(key, ++terminalSessionLruSeq);
+  if (mounted.includes(key)) {
+    return mounted as string[];
   }
-  return without;
+  const next = [...mounted, key];
+  while (next.length > MAX_MOUNTED_TERMINAL_SESSIONS) {
+    let victimIdx = 0;
+    let oldestSeq = Infinity;
+    for (let i = 0; i < next.length; i++) {
+      if (next[i] === key) continue;
+      const seq = terminalSessionLruOrder.get(next[i]) ?? 0;
+      if (seq < oldestSeq) {
+        oldestSeq = seq;
+        victimIdx = i;
+      }
+    }
+    const [evicted] = next.splice(victimIdx, 1);
+    if (evicted) terminalSessionLruOrder.delete(evicted);
+  }
+  return next;
 }
 const MAX_PERSISTED_OPEN_FILES = 30;
 const MAX_PERSISTED_EXPANDED_DIRS = 100;
@@ -753,6 +776,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     let nextMounted = state.mountedTerminalSessions;
     if (!open && prevEntry.tabs.length === 0) {
       delete nextMap[key];
+      terminalSessionLruOrder.delete(key);
       nextMounted = state.mountedTerminalSessions.filter((k) => k !== key);
     } else {
       nextMap[key] = {
@@ -802,6 +826,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     let nextMounted = state.mountedTerminalSessions;
     if (!nextOpen && tabs.length === 0) {
       delete nextMap[key];
+      terminalSessionLruOrder.delete(key);
       nextMounted = state.mountedTerminalSessions.filter((k) => k !== key);
     } else {
       nextMap[key] = {
@@ -855,9 +880,16 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       nextMap[toKey] = { ...source, updatedAt: Date.now() };
       writeSessionTerminalsState(nextMap);
     }
-    const nextMounted = state.mountedTerminalSessions.filter((k) => k !== fromKey);
-    if (wasMounted && !nextMounted.includes(toKey)) {
-      nextMounted.push(toKey);
+    const prevLru = terminalSessionLruOrder.get(fromKey);
+    terminalSessionLruOrder.delete(fromKey);
+    let nextMounted = state.mountedTerminalSessions;
+    if (wasMounted) {
+      if (nextMounted.includes(toKey)) {
+        nextMounted = nextMounted.filter((k) => k !== fromKey);
+      } else {
+        nextMounted = nextMounted.map((k) => (k === fromKey ? toKey : k));
+      }
+      terminalSessionLruOrder.set(toKey, prevLru ?? ++terminalSessionLruSeq);
     }
     set({
       sessionTerminals: nextMap,
@@ -875,6 +907,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     }
     const nextMap = { ...state.sessionTerminals };
     delete nextMap[key];
+    terminalSessionLruOrder.delete(key);
     writeSessionTerminalsState(nextMap);
     set({
       sessionTerminals: nextMap,

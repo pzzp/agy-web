@@ -222,6 +222,14 @@ describe('useSessionActivity & sessionActivityStore', () => {
 
   it('consumes push _acp/activity_update events, bumps runtimeRevisions on count changes, and suppresses redundant HTTP polls', async () => {
     seedSessions(['s1', 's2']);
+    acpStore.getState().addAgent({
+      id: 'a',
+      name: 'Agent A',
+      status: 'connected',
+      agentInfo: null,
+      capabilities: null,
+      authMethods: [],
+    });
     const getSessionsActivity = vi.fn(async () => ({}));
     const inspector = {
       getRuntime: vi.fn(),
@@ -306,6 +314,66 @@ describe('useSessionActivity & sessionActivityStore', () => {
       await vi.advanceTimersByTimeAsync(4000);
     });
     expect(getSessionsActivity).toHaveBeenCalledTimes(2);
+
+    unmount();
+  });
+
+  it('captures cold-start WS activity push before session/list completes and tracks the push source agent', async () => {
+    acpStore.getState().addAgent({
+      id: 'primary',
+      name: 'Primary',
+      status: 'connected',
+      agentInfo: null,
+      capabilities: null,
+      authMethods: [],
+    });
+    acpStore.getState().addAgent({
+      id: 'secondary',
+      name: 'Secondary',
+      status: 'connected',
+      agentInfo: null,
+      capabilities: null,
+      authMethods: [],
+    });
+    const getSessionsActivity = vi.fn(async () => ({}));
+    const inspector = {
+      getRuntime: vi.fn(),
+      getSessionsActivity,
+    } as unknown as PlatformSessionInspector;
+
+    // Mount BEFORE any sessions are listed (cold start)
+    const { unmount } = renderHook(() => usePollSessionsActivity(inspector));
+
+    // Initial WS snapshot arrives before session/list
+    act(() => {
+      emitHostActivityUpdate(
+        { s1: { runningTasks: 1, runningSubagents: 0, activePrompt: true } },
+        'primary',
+      );
+    });
+    expect(sessionActivityStore.getState().bySession.s1?.runningTasks).toBe(1);
+
+    // Now session/list populates workspaces -> HTTP poll must stay suppressed
+    act(() => {
+      acpStore.getState().setSessions(
+        [{ sessionId: 's1', cwd: '/ws', title: 's1', updatedAt: null }],
+        'primary',
+        '/ws',
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(getSessionsActivity).not.toHaveBeenCalled();
+
+    // Primary push source disconnects while secondary remains connected -> HTTP fallback resumes immediately
+    act(() => {
+      acpStore.getState().updateAgent('primary', { status: 'disconnected' });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(getSessionsActivity).toHaveBeenCalledTimes(1);
 
     unmount();
   });

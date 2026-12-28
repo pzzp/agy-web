@@ -114,4 +114,46 @@ describe('useSessionNotifications & sessionUnreadStore', () => {
     expect(Array.from(sessionUnreadStore.getState().unreadIds)).toEqual(['s1']);
     expect(JSON.parse(window.sessionStorage.getItem('acp:unread-sessions') || '[]')).toEqual(['s1']);
   });
+
+  it('marks unread and clears running badge when an already-streaming session at mount transitions straight to idle', () => {
+    seedWorkspace(['s-active', 's-running'], 's-active');
+    sessionStore.getState().ensureSession('s-running');
+    sessionStore.getState().setIsStreaming('s-running', true);
+
+    const { unmount } = renderHook(() => useSessionNotifications(), { wrapper });
+    expect(document.title).toContain('Running');
+
+    // Session finishes directly without intermediate chunks -> must not be short-circuited by empty seed sig
+    act(() => {
+      sessionStore.getState().setIsStreaming('s-running', false);
+    });
+
+    expect(sessionUnreadStore.getState().unreadIds.has('s-running')).toBe(true);
+    expect(document.title).not.toContain('Running');
+    unmount();
+  });
+
+  it('notifies on the first permission request for a newly ensured idle session', () => {
+    seedWorkspace(['s-perm'], 's-perm');
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+
+    const { unmount } = renderHook(() => useSessionNotifications(), { wrapper });
+
+    act(() => {
+      sessionStore.getState().ensureSession('s-perm');
+      sessionStore.getState().addPermissionRequest('s-perm', {
+        id: 'perm-1',
+        sessionId: 's-perm',
+        title: 'Run shell command',
+        toolCall: { toolCallId: 'tc-perm-1' },
+        options: [],
+        resolve: () => {},
+        reject: () => {},
+      });
+    });
+
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy).toHaveBeenCalledWith(expect.any(String), 'Run shell command');
+    unmount();
+  });
 });

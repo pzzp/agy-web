@@ -367,35 +367,70 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     }),
   );
   const idsKey = sessionIds.join(',');
-  // Persists across `idsKey` updates while the WS connection remains healthy;
-  // automatically resets to `false` whenever all registered agents disconnect.
+  const sessionIdsRef = useRef(sessionIds);
+  sessionIdsRef.current = sessionIds;
+
+  // Persists across `idsKey` updates while the WS push source remains connected;
+  // mounted independently of `idsKey` so cold-start initial `_acp/activity_update`
+  // snapshots arriving before `session/list` are never dropped.
   const pushActiveRef = useRef(false);
+  const pushAgentIdRef = useRef<string | null>(null);
+  const staleStreamingMissesRef = useRef(new Map<string, number>());
 
-  useEffect(() => {
-    if (sessionIds.length === 0) {
-      sessionActivityStore.getState().replaceAll({});
-      return;
+  const hasHealthyPushConnection = () => {
+    const agents = acpStore.getState().agents;
+    const sourceAgentId = pushAgentIdRef.current;
+    if (sourceAgentId) {
+      return agents.get(sourceAgentId)?.status === 'connected';
     }
+    for (const agent of agents.values()) {
+      if (agent.status === 'connected') return true;
+    }
+    return false;
+  };
 
-    let cancelled = false;
-    let tickCount = 0;
-    let inFlight = false;
-    let reqSeq = 0;
-    const staleStreamingMisses = new Map<string, number>();
-
-    const hasHealthyConnection = () => {
-      const agents = acpStore.getState().agents;
-      if (agents.size === 0) return true;
-      for (const agent of agents.values()) {
-        if (agent.status === 'connected') return true;
+  const reconcileStaleStreaming = (active: Record<string, HostSessionActivity>) => {
+    const sessState = sessionStore.getState();
+    const polledIds = new Set(sessionIdsRef.current);
+    const staleStreamingMisses = staleStreamingMissesRef.current;
+    for (const [sid, sData] of sessState.sessions) {
+      if (!polledIds.has(sid) || !sData.isStreaming || sData.isLoadingHistory || sData.isSyncing) {
+        staleStreamingMisses.delete(sid);
+        continue;
       }
-      return false;
-    };
+      const hostAct = active[sid];
+      const hostBusy = Boolean(
+        hostAct &&
+          (hostAct.activePrompt ||
+            hostAct.runningTasks > 0 ||
+            hostAct.runningSubagents > 0 ||
+            hostAct.pendingPermission),
+      );
+      if (hostBusy) {
+        staleStreamingMisses.delete(sid);
+      } else {
+        const misses = (staleStreamingMisses.get(sid) ?? 0) + 1;
+        if (misses >= 2) {
+          staleStreamingMisses.delete(sid);
+          sessState.setIsStreaming(sid, false);
+        } else {
+          staleStreamingMisses.set(sid, misses);
+        }
+      }
+    }
+  };
 
-    const isPushActive = () => pushActiveRef.current && hasHealthyConnection();
-
+  // Top-level WS push & connection-liveness subscription (independent of `idsKey`).
+  useEffect(() => {
     const unsubAgents = acpStore.subscribe((state) => {
-      if (state.agents.size === 0) return;
+      const sourceAgentId = pushAgentIdRef.current;
+      if (sourceAgentId) {
+        if (state.agents.get(sourceAgentId)?.status !== 'connected') {
+          pushActiveRef.current = false;
+          pushAgentIdRef.current = null;
+        }
+        return;
+      }
       let anyConnected = false;
       for (const agent of state.agents.values()) {
         if (agent.status === 'connected') {
@@ -408,43 +443,15 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       }
     });
 
-    const reconcileStaleStreaming = (active: Record<string, HostSessionActivity>) => {
-      const sessState = sessionStore.getState();
-      const polledIds = new Set(sessionIds);
-      for (const [sid, sData] of sessState.sessions) {
-        if (!polledIds.has(sid) || !sData.isStreaming || sData.isLoadingHistory || sData.isSyncing) {
-          staleStreamingMisses.delete(sid);
-          continue;
-        }
-        const hostAct = active[sid];
-        const hostBusy = Boolean(
-          hostAct &&
-            (hostAct.activePrompt ||
-              hostAct.runningTasks > 0 ||
-              hostAct.runningSubagents > 0 ||
-              hostAct.pendingPermission),
-        );
-        if (hostBusy) {
-          staleStreamingMisses.delete(sid);
-        } else {
-          const misses = (staleStreamingMisses.get(sid) ?? 0) + 1;
-          if (misses >= 2) {
-            staleStreamingMisses.delete(sid);
-            sessState.setIsStreaming(sid, false);
-          } else {
-            staleStreamingMisses.set(sid, misses);
-          }
-        }
-      }
-    };
-
     // Consume event-driven `_acp/activity_update` pushes over WebSocket directly.
     // Bridge only emits `_acp/activity_update` on initial connect and state changes
     // (no periodic heartbeats), so once push is confirmed on a healthy WS connection,
-    // HTTP polling stays suppressed until the WS connection drops.
-    const unsubPush = subscribeHostActivity((pushed) => {
-      if (cancelled) return;
-      pushActiveRef.current = hasHealthyConnection();
+    // HTTP polling stays suppressed until that WS connection drops.
+    const unsubPush = subscribeHostActivity((pushed, sourceAgentId) => {
+      if (sourceAgentId) {
+        pushAgentIdRef.current = sourceAgentId;
+      }
+      pushActiveRef.current = hasHealthyPushConnection();
       const prevMap = sessionActivityStore.getState().bySession;
       const changedRuntimeIds: string[] = [];
       const allKeys = new Set([...Object.keys(prevMap), ...Object.keys(pushed)]);
@@ -466,14 +473,29 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       reconcileStaleStreaming(pushed);
     });
 
-    const fetcher = inspector?.getSessionsActivity;
-    if (!fetcher) {
-      return () => {
-        cancelled = true;
-        unsubPush();
-        unsubAgents();
-      };
+    return () => {
+      unsubPush();
+      unsubAgents();
+    };
+  }, []);
+
+  useEffect(() => {
+    staleStreamingMissesRef.current.clear();
+    if (sessionIds.length === 0) {
+      if (!pushActiveRef.current) {
+        sessionActivityStore.getState().replaceAll({});
+      }
+      return;
     }
+
+    const fetcher = inspector?.getSessionsActivity;
+    if (!fetcher) return;
+
+    let cancelled = false;
+    let tickCount = 0;
+    let inFlight = false;
+    let reqSeq = 0;
+    const isPushActive = () => pushActiveRef.current && hasHealthyPushConnection();
 
     const poll = async () => {
       if (inFlight || isPushActive()) return;
@@ -508,8 +530,6 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     return () => {
       cancelled = true;
       reqSeq += 1;
-      unsubPush();
-      unsubAgents();
       window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

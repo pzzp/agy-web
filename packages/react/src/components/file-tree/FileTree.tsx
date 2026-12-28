@@ -10,7 +10,7 @@ import {
   UploadOutlined,
 } from '@ant-design/icons';
 import type { FileTreeNode } from '@acp-components/core';
-import { acpStore } from '@acp-components/core';
+import { acpStore, canonicalFsPath, isSameFsPath } from '@acp-components/core';
 import { PlatformContext } from '../../context/PlatformContext';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import { showToast } from '../../hooks/useToast';
@@ -85,22 +85,17 @@ function filterTreeNodes(nodes: FileTreeNode[], query: string): FileTreeNode[] {
   return out;
 }
 
-function normalizePath(p: string): string {
-  if (/^[A-Za-z]:[/\\]+$/.test(p)) return p.slice(0, 3);
-  const trimmed = p.replace(/[/\\]+$/, '');
-  return trimmed || (p.startsWith('/') ? '/' : p.startsWith('\\') ? '\\' : '');
-}
-
 function getParentDirectory(filePath: string, fallbackRoot: string): string {
-  const norm = normalizePath(filePath);
+  const norm = filePath.replace(/[/\\]+$/, '');
   const slash = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
   if (slash <= 0) return fallbackRoot;
   let parent = norm.slice(0, slash);
   if (/^[A-Za-z]:$/.test(parent)) {
     parent += norm[slash];
   }
-  const normRoot = normalizePath(fallbackRoot);
-  if (normRoot && parent.length < normRoot.length) {
+  const canonRoot = canonicalFsPath(fallbackRoot);
+  const canonParent = canonicalFsPath(parent);
+  if (canonRoot && canonParent.length < canonRoot.length) {
     return fallbackRoot;
   }
   return parent;
@@ -223,15 +218,13 @@ const FileTreeRow = memo(function FileTreeRow({
   const expanded = forceExpand
     ? node.expanded === true
     : expandedPaths !== undefined
-      ? expandedPaths.has(node.path)
+      ? expandedPaths.has(canonicalFsPath(node.path))
       : node.expanded === true;
   const hasChildren = node.children && node.children.length > 0;
   const isDirectory = node.kind === 'directory';
-  const isSelected = !!selectedPath && node.path === selectedPath;
+  const isSelected = !!selectedPath && isSameFsPath(node.path, selectedPath);
   const isDropTarget = Boolean(
-    isDirectory &&
-    dropTargetDir &&
-    normalizePath(dropTargetDir) === normalizePath(node.path),
+    isDirectory && dropTargetDir && isSameFsPath(dropTargetDir, node.path),
   );
 
   const handleToggle = useCallback(() => {
@@ -351,12 +344,14 @@ const FileTreeRow = memo(function FileTreeRow({
             type="button"
             className={styles.acpFileTreeActionBtn}
             onClick={() => {
-              const normCwd = workspaceCwd ? workspaceCwd.replace(/[/\\]+$/, '') : '';
+              const canonCwd = workspaceCwd ? canonicalFsPath(workspaceCwd) : '';
+              const canonNode = canonicalFsPath(node.path);
               const rel =
-                normCwd &&
-                (node.path.startsWith(normCwd + '/') || node.path.startsWith(normCwd + '\\'))
-                  ? node.path.slice(normCwd.length + 1)
-                  : node.path;
+                canonCwd && canonCwd.endsWith('/') && canonNode.startsWith(canonCwd)
+                  ? canonNode.slice(canonCwd.length)
+                  : canonCwd && canonNode.startsWith(`${canonCwd}/`)
+                    ? canonNode.slice(canonCwd.length + 1)
+                    : node.path;
               const activeSid = acpStore.getState().activeSessionId;
               workbenchUiStore.getState().insertToComposer(activeSid, `@${rel} `, 'append');
               showToast({
@@ -450,6 +445,15 @@ export function FileTree({
 
   const canDropFiles = Boolean(onDropFiles && workspaceCwd);
 
+  const canonicalExpandedPaths = useMemo(() => {
+    if (expandedPaths === undefined) return undefined;
+    const next = new Set<string>();
+    for (const p of expandedPaths) {
+      next.add(canonicalFsPath(p));
+    }
+    return next;
+  }, [expandedPaths]);
+
   const hierarchicalNodes = useMemo(() => {
     const sorted = sortNodesRecursive(files);
     return filterQuery?.trim() ? filterTreeNodes(sorted, filterQuery) : sorted;
@@ -465,7 +469,8 @@ export function FileTree({
     if (!body) return;
     const rows = body.querySelectorAll('[role="treeitem"]');
     for (const row of rows) {
-      if (row.getAttribute('data-path') === selectedPath) {
+      const rowPath = row.getAttribute('data-path');
+      if (rowPath && isSameFsPath(rowPath, selectedPath)) {
         lastScrolledPathRef.current = selectedPath;
         (row as HTMLElement).scrollIntoView?.({ block: 'nearest' });
         break;
@@ -517,22 +522,23 @@ export function FileTree({
   );
 
   const isRootDropTarget = Boolean(
-    dropTargetDir &&
-    workspaceCwd &&
-    normalizePath(dropTargetDir) === normalizePath(workspaceCwd),
+    dropTargetDir && workspaceCwd && isSameFsPath(dropTargetDir, workspaceCwd),
   );
 
   const dropLabel = useMemo(() => {
     if (!dropTargetDir || !workspaceCwd) return null;
-    const normRoot = normalizePath(workspaceCwd);
-    const normTarget = normalizePath(dropTargetDir);
-    if (normTarget === normRoot) {
+    const canonRoot = canonicalFsPath(workspaceCwd);
+    const canonTarget = canonicalFsPath(dropTargetDir);
+    if (canonTarget === canonRoot) {
       return isZh ? '释放以上传到工作区根目录' : 'Drop to upload into workspace root';
     }
-    const rel =
-      normTarget.startsWith(normRoot + '/') || normTarget.startsWith(normRoot + '\\')
-        ? normTarget.slice(normRoot.length + 1)
-        : normTarget;
+    const rel = canonRoot.endsWith('/')
+      ? canonTarget.startsWith(canonRoot)
+        ? canonTarget.slice(canonRoot.length)
+        : canonTarget
+      : canonTarget.startsWith(`${canonRoot}/`)
+        ? canonTarget.slice(canonRoot.length + 1)
+        : canonTarget;
     return isZh ? `释放以上传到 ${rel}/` : `Drop to upload into ${rel}/`;
   }, [dropTargetDir, workspaceCwd, isZh]);
 
@@ -572,7 +578,7 @@ export function FileTree({
               node={node}
               depth={0}
               selectedPath={selectedPath}
-              expandedPaths={expandedPaths}
+              expandedPaths={canonicalExpandedPaths}
               forceExpand={Boolean(filterQuery?.trim())}
               workspaceCwd={workspaceCwd}
               dropTargetDir={dropTargetDir}

@@ -417,6 +417,22 @@ export async function fetchAndCacheSessionRounds(
     }
   }
 
+  for (const [idx, msgs] of cached) {
+    let needsRoundIndex = false;
+    for (const m of msgs) {
+      if (m.roundIndex !== idx) {
+        needsRoundIndex = true;
+        break;
+      }
+    }
+    if (needsRoundIndex) {
+      cached.set(
+        idx,
+        msgs.map((m) => (m.roundIndex === idx ? m : { ...m, roundIndex: idx })),
+      );
+    }
+  }
+
   const storeOrphans = sessionStore.getState().sessions.get(sessionId)?.orphanedToolCallUpdates;
   const batchUnresolvedOrphans =
     orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)
