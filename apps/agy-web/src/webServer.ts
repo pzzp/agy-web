@@ -15,7 +15,10 @@ import {
 import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
 import { BrowserBridge } from '../../../examples/server/src/browserBridge.js';
 import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
-import { hasSessionShare } from '../../../examples/server/src/sessionShares.js';
+import {
+  getPublicSessionShare,
+  renderShareShellHtml,
+} from '../../../examples/server/src/sessionShares.js';
 import {
   COMPRESSIBLE_STATIC_EXTS,
   createApiHandler,
@@ -492,14 +495,27 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
         }
         const sharePageMatch = url.pathname.match(/^\/share\/([^/]+)$/);
         if (sharePageMatch) {
-          if (!hasSessionShare(sharePageMatch[1])) {
+          const share = await getPublicSessionShare(sharePageMatch[1]);
+          if (!share) {
             return new Response(
-              '<!doctype html><meta charset="utf-8"><title>Share Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Share not found</h2><p>This shared conversation does not exist or has been revoked.</p></body>',
+              '<!doctype html><meta charset="utf-8"><title>Page Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Page not found</h2><p>This shared link does not exist or is no longer available.</p></body>',
               { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } },
             );
           }
-          const shellResp = await serveStatic(req, '/index.html');
-          if (shellResp) return shellResp;
+          const embeddedIndex = useEmbeddedStatic ? EMBEDDED_ASSETS.get('/index.html') : undefined;
+          const rawHtml = embeddedIndex
+            ? await Bun.file(embeddedIndex).text()
+            : await readFile(join(staticDir, 'index.html'), 'utf-8').catch(() => null);
+          if (rawHtml !== null) {
+            const html = renderShareShellHtml(rawHtml, share.title);
+            return new Response(req.method === 'HEAD' ? null : html, {
+              status: 200,
+              headers: {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-cache',
+              },
+            });
+          }
         }
 
         const staticResp = await serveStatic(req, url.pathname);

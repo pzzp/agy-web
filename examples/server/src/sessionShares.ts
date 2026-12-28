@@ -236,6 +236,22 @@ export function hasSessionShare(shareId: string): boolean {
   return existsSync(getSnapshotPath(shareId));
 }
 
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Rewrite the SPA HTML shell title/description for a public share page so no workbench branding leaks. */
+export function renderShareShellHtml(rawHtml: string, title: string): string {
+  const safeTitle = escapeHtmlText(title.trim() || 'Shared Conversation');
+  return rawHtml
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+    .replace(/<meta\s+name=["']description["'][^>]*>\s*/i, '');
+}
+
 export async function getPublicSessionShare(
   shareId: string,
 ): Promise<PublicSessionShareSnapshot | null> {

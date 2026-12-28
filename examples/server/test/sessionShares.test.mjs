@@ -15,6 +15,7 @@ import {
   getPublicSessionShare,
   hasSessionShare,
   listSessionShares,
+  renderShareShellHtml,
 } from '../dist/sessionShares.js';
 
 function withTempSharesDir(fn) {
@@ -71,6 +72,13 @@ test('sessionShares supports 1-to-many snapshots, strips sessionId from public r
     assert.equal(hasSessionShare(s1.shareId), false);
     assert.equal(await getPublicSessionShare(s1.shareId), null);
     assert.equal((await listSessionShares('sess-alpha')).length, 1);
+
+    const rewritten = renderShareShellHtml(
+      '<html><head><meta name="description" content="AGY Web" /><title>AGY Web</title></head></html>',
+      'Q&A <Report>',
+    );
+    assert.equal(rewritten.includes('<title>Q&amp;A &lt;Report&gt;</title>'), true);
+    assert.equal(rewritten.includes('AGY Web'), false);
   });
 });
 

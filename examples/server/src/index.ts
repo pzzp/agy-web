@@ -10,7 +10,7 @@ import { getEffectiveProxySummary, loadAgyWebConfig } from './agyWebConfig.js';
 import { PersistentAcpBridge } from './bridge.js';
 import { BrowserBridge } from './browserBridge.js';
 import { getBuildInfo } from './buildInfo.js';
-import { hasSessionShare } from './sessionShares.js';
+import { getPublicSessionShare, renderShareShellHtml } from './sessionShares.js';
 import {
   COMPRESSIBLE_STATIC_EXTS,
   createApiHandler,
@@ -324,17 +324,27 @@ const httpServer = createServer(async (req, res) => {
     }
     const sharePageMatch = url.pathname.match(/^\/share\/([^/]+)$/);
     if (sharePageMatch) {
-      if (!hasSessionShare(sharePageMatch[1])) {
+      const share = await getPublicSessionShare(sharePageMatch[1]);
+      if (!share) {
         res.writeHead(404, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-cache',
         });
         res.end(
-          '<!doctype html><meta charset="utf-8"><title>Share Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Share not found</h2><p>This shared conversation does not exist or has been revoked.</p></body>',
+          '<!doctype html><meta charset="utf-8"><title>Page Not Found</title><body style="font-family:system-ui,sans-serif;max-width:460px;margin:96px auto;padding:0 20px;color:#888"><h2>Page not found</h2><p>This shared link does not exist or is no longer available.</p></body>',
         );
         return;
       }
-      if (await serveStatic(req, '/index.html', res)) return;
+      const rawHtml = await readFile(join(STATIC_DIR, 'index.html'), 'utf-8').catch(() => null);
+      if (rawHtml !== null) {
+        const html = renderShareShellHtml(rawHtml, share.title);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        res.end(req.method === 'HEAD' ? undefined : html);
+        return;
+      }
     }
 
     if (await serveStatic(req, url.pathname, res)) return;

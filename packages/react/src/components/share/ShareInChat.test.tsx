@@ -199,6 +199,7 @@ describe('In-chat share selection & ShareViewer', () => {
     expect(screen.getByText('Architecture Review')).toBeTruthy();
     expect(screen.getByText('Explain the routing layer.')).toBeTruthy();
     expect(screen.getByText(/index\.ts:10/)).toBeTruthy();
-    expect(screen.queryByText(/锁定消息|静态快照|只读快照|locked message|Static snapshot|Read-only Snapshot/i)).toBeNull();
+    expect(document.title).toBe('Architecture Review');
+    expect(screen.queryByText(/AGY Web|锁定消息|静态快照|只读快照|locked message|Static snapshot|Read-only Snapshot/i)).toBeNull();
   });
 });
