@@ -79,7 +79,7 @@ import {
 import { useSessions } from '../../hooks/useSessions';
 import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
-import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { exportFullSessionToMarkdown } from '../../utils/exportSession';
 import { buildPublicShareUrl } from '../../utils/shareSession';
 import styles from './session-panes.module.scss';
 import { SESSION_DRAG_MIME } from '../../constants';
@@ -1499,7 +1499,25 @@ const Pane = memo(function Pane({
               className={styles.acpSplitPaneBtn}
               onClick={(e) => {
                 e.stopPropagation();
-                exportSessionToMarkdown(viewedSessionId, sessionTitle);
+                void exportFullSessionToMarkdown(viewedSessionId, {
+                  title: sessionTitle,
+                  cwd: workspaceCwd,
+                  agentId,
+                  getClient,
+                })
+                  .then((ok) => {
+                    showToast(
+                      ok
+                        ? { kind: 'success', message: isZh ? '已导出 Markdown' : 'Exported Markdown' }
+                        : { kind: 'warning', message: isZh ? '会话暂无可导出的消息' : 'No messages to export' },
+                    );
+                  })
+                  .catch(() => {
+                    showToast({
+                      kind: 'error',
+                      message: isZh ? '加载会话历史失败，无法导出' : 'Failed to load session history for export',
+                    });
+                  });
               }}
               aria-label={isZh ? '导出 Markdown' : 'Export Markdown'}
               title={isZh ? '导出当前会话为 Markdown' : 'Export as Markdown'}

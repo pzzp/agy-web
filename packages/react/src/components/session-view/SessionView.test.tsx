@@ -79,11 +79,7 @@ beforeEach(() => {
     error: null,
   });
   workbenchUiStore.setState({
-    rightPanelOpen: false,
-    rightPanelTab: 'files',
     sessionFilePanels: {},
-    terminalOpen: false,
-    terminalMounted: false,
     sessionTerminals: {},
     mountedTerminalSessions: [],
   });

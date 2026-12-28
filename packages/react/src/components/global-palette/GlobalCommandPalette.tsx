@@ -19,6 +19,8 @@ import {
 } from '@ant-design/icons';
 import { PlatformContext } from '../../context/PlatformContext';
 import type { HostSearchFileEntry } from '../../context/PlatformContext';
+import { useAcpContext } from '../../context/AcpContext';
+import { useHotkeysContext } from '../../context/HotkeysContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
 import { useSessions } from '../../hooks/useSessions';
@@ -27,7 +29,7 @@ import { useFileViewer } from '../../hooks/useFileViewer';
 import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import { showToast } from '../../hooks/useToast';
-import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { exportFullSessionToMarkdown } from '../../utils/exportSession';
 import { useI18n } from '../../i18n';
 import styles from './global-palette.module.scss';
 
@@ -46,9 +48,6 @@ interface PaletteItem {
   run: () => void;
 }
 
-const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
-const MOD_KBD = IS_MAC ? '⌘K' : 'Ctrl+K';
-
 export function GlobalCommandPalette({
   open,
   onClose,
@@ -57,6 +56,8 @@ export function GlobalCommandPalette({
   const { i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const platform = useContext(PlatformContext);
+  const { getClient } = useAcpContext();
+  const { format, getShortcut } = useHotkeysContext();
   const { theme, setTheme } = useSettings();
   const { sessions, activeSessionId, selectSession, forkSession, setActiveSession } = useSessions();
   const { activeWorkspaceCwd, workspaces } = useWorkspaces();
@@ -119,7 +120,7 @@ export function GlobalCommandPalette({
         id: 'act-new',
         section: isZh ? '快捷操作' : 'Actions',
         label: isZh ? '新建会话' : 'New Session',
-        sublabel: 'Mod+1',
+        sublabel: format(getShortcut('new-session', 'Mod+1')),
         icon: <PlusOutlined />,
         run: () => onNavigateView('new-session'),
       },
@@ -164,14 +165,25 @@ export function GlobalCommandPalette({
               icon: <DownloadOutlined />,
               run: () => {
                 const meta = sessions.find((s) => s.id === activeSessionId);
-                exportSessionToMarkdown(
-                  activeSessionId,
-                  customTitles[activeSessionId] || meta?.title,
-                );
-                showToast({
-                  kind: 'success',
-                  message: isZh ? '已导出 Markdown' : 'Exported Markdown',
-                });
+                void exportFullSessionToMarkdown(activeSessionId, {
+                  title: customTitles[activeSessionId] || meta?.title,
+                  cwd: meta?.cwd,
+                  agentId: meta?.agentId,
+                  getClient,
+                })
+                  .then((ok) => {
+                    showToast(
+                      ok
+                        ? { kind: 'success', message: isZh ? '已导出 Markdown' : 'Exported Markdown' }
+                        : { kind: 'warning', message: isZh ? '会话暂无可导出的消息' : 'No messages to export' },
+                    );
+                  })
+                  .catch(() => {
+                    showToast({
+                      kind: 'error',
+                      message: isZh ? '加载会话历史失败，无法导出' : 'Failed to load session history for export',
+                    });
+                  });
               },
             },
           ]
@@ -182,7 +194,7 @@ export function GlobalCommandPalette({
               id: 'act-terminal',
               section: isZh ? '快捷操作' : 'Actions',
               label: isZh ? '切换内嵌终端' : 'Toggle Terminal',
-              sublabel: 'Ctrl+`',
+              sublabel: format(getShortcut('toggle-terminal', 'Ctrl+`')),
               icon: <CodeOutlined />,
               run: () => {
                 onNavigateView('sessions');
@@ -223,7 +235,7 @@ export function GlobalCommandPalette({
                     id: 'act-workspace-search',
                     section: isZh ? '快捷操作' : 'Actions',
                     label: isZh ? '全局代码内容搜索' : 'Search in workspace files',
-                    sublabel: 'Mod+Shift+F',
+                    sublabel: format(getShortcut('search-workspace', 'Mod+Shift+F')),
                     icon: <FileSearchOutlined />,
                     run: () => {
                       onNavigateView('sessions');
@@ -252,7 +264,7 @@ export function GlobalCommandPalette({
         id: 'act-toggle-sidebar',
         section: isZh ? '快捷操作' : 'Actions',
         label: isZh ? '折叠 / 展开左侧栏' : 'Toggle Left Sidebar',
-        sublabel: 'Mod+B',
+        sublabel: format(getShortcut('toggle-sidebar', 'Mod+B')),
         icon: <MenuFoldOutlined />,
         run: () => workbenchUiStore.getState().toggleSidebarCollapsed(),
       },
@@ -275,7 +287,7 @@ export function GlobalCommandPalette({
         id: 'act-skills',
         section: isZh ? '快捷操作' : 'Actions',
         label: isZh ? '查看 Skills' : 'Open Skills',
-        sublabel: 'Mod+2',
+        sublabel: format(getShortcut('skills', 'Mod+2')),
         icon: <AppstoreOutlined />,
         run: () => onNavigateView('skills'),
       },
@@ -283,7 +295,7 @@ export function GlobalCommandPalette({
         id: 'act-settings',
         section: isZh ? '快捷操作' : 'Actions',
         label: isZh ? '打开设置' : 'Open Settings',
-        sublabel: 'Mod+,',
+        sublabel: format(getShortcut('settings', 'Mod+,')),
         icon: <SettingOutlined />,
         run: () => onNavigateView('settings'),
       },
@@ -359,6 +371,9 @@ export function GlobalCommandPalette({
     setActiveSession,
     selectSession,
     openFile,
+    getClient,
+    format,
+    getShortcut,
   ]);
 
   useEffect(() => {
@@ -420,7 +435,9 @@ export function GlobalCommandPalette({
               }
             }}
           />
-          <kbd className={styles.acpGlobalPaletteKbd}>{MOD_KBD}</kbd>
+          <kbd className={styles.acpGlobalPaletteKbd}>
+            {format(getShortcut('command-palette', 'Mod+K'))}
+          </kbd>
         </div>
 
         <div ref={listRef} className={styles.acpGlobalPaletteList} role="listbox">

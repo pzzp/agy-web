@@ -31,6 +31,7 @@ export interface ShortcutKeyEvent {
   metaKey: boolean;
   shiftKey: boolean;
   key: string;
+  code?: string;
 }
 
 export interface ParsedShortcut {
@@ -148,7 +149,10 @@ export function matchShortcut(
   os: PlatformOS,
 ): boolean {
   if (!parsed.key) return false;
-  if (e.key.toLowerCase() !== parsed.key) return false;
+  const keyMatched =
+    e.key.toLowerCase() === parsed.key ||
+    (parsed.key === '`' && e.code === 'Backquote');
+  if (!keyMatched) return false;
 
   const isMeta = usesMeta(os);
   const wantMeta = parsed.meta || (parsed.mod && isMeta);

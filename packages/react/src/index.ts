@@ -218,6 +218,13 @@ export type {
   HostContentSearchMatch,
   HostContentSearchResult,
 } from './context/PlatformContext';
+export {
+  getUiCookie,
+  setUiCookie,
+  deleteUiCookie,
+  readUiPref,
+  writeUiPref,
+} from './utils/uiPrefs';
 export { PlatformProvider } from './components/platform';
 export { useSettings } from './context/SettingsContext';
 export type { SettingsContextValue } from './context/SettingsContext';

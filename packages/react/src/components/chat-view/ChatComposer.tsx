@@ -650,32 +650,42 @@ export function ChatComposer({
     [],
   );
 
-  const sendText = useCallback(
-    async (text: string) => {
-      if ((!text.trim() && attachedFiles.length === 0) || disabled) return;
-      const capturedSessionId = sessionIdRef.current;
+  const dispatchMessage = useCallback(
+    async (text: string, mode: 'send' | 'steer') => {
+      if (disabled) return;
       const sentFiles = attachedFiles;
+      const hasInput = text.trim().length > 0 || sentFiles.length > 0;
+      if (mode === 'send' && !hasInput) return;
+      if (mode === 'steer' && !hasInput && queuedCount === 0) return;
+
+      const capturedSessionId = sessionIdRef.current;
       const sentIds = new Set(sentFiles.map((af) => af.id));
       setShowAttachHistory(false);
       // Clear sent chips immediately by stable id so async preview/upload work
       // cannot leave stale attachments behind or trigger duplicate sends.
       removeSentAttachments(capturedSessionId, sentIds);
-      let blocks: ContentBlock[];
-      let result: void | boolean;
+
       try {
-        blocks = await buildContentBlocks(text, sentFiles, promptCapabilities, {
-          workspaceCwd,
-          uploadFile: uploadFileFn,
-        });
-        result = await onSend(blocks);
+        const blocks = hasInput
+          ? await buildContentBlocks(text, sentFiles, promptCapabilities, {
+              workspaceCwd,
+              uploadFile: uploadFileFn,
+            })
+          : [];
+        if (mode === 'steer' && onSteer) {
+          await onSteer(blocks);
+        } else if (hasInput) {
+          const result = await onSend(blocks);
+          if (result === false) {
+            restoreSentAttachments(capturedSessionId, sentFiles);
+            return;
+          }
+        }
       } catch (err) {
         restoreSentAttachments(capturedSessionId, sentFiles);
         throw err;
       }
-      if (result === false) {
-        restoreSentAttachments(capturedSessionId, sentFiles);
-        return;
-      }
+
       if (sentFiles.length > 0) {
         void recordSentAttachments(
           sentFiles.map((af) => ({
@@ -686,82 +696,32 @@ export function ChatComposer({
           })),
         );
       }
-      onSent?.(text);
+      if (hasInput) {
+        onSent?.(text);
+      }
     },
     [
       disabled,
       attachedFiles,
+      queuedCount,
       removeSentAttachments,
       restoreSentAttachments,
-      onSend,
       promptCapabilities,
       workspaceCwd,
       uploadFileFn,
+      onSteer,
+      onSend,
       onSent,
     ],
   );
 
   const handleSend = useCallback(async () => {
-    await sendText(value);
-  }, [value, sendText]);
+    await dispatchMessage(value, 'send');
+  }, [value, dispatchMessage]);
 
   const handleSteer = useCallback(async () => {
-    if (disabled) return;
-    const sentFiles = attachedFiles;
-    const hasInput = value.trim().length > 0 || sentFiles.length > 0;
-    if (!hasInput && queuedCount === 0) return;
-    const capturedSessionId = sessionIdRef.current;
-    const sentIds = new Set(sentFiles.map((af) => af.id));
-    setShowAttachHistory(false);
-    removeSentAttachments(capturedSessionId, sentIds);
-    let blocks: ContentBlock[];
-    try {
-      blocks = hasInput
-        ? await buildContentBlocks(value, sentFiles, promptCapabilities, {
-            workspaceCwd,
-            uploadFile: uploadFileFn,
-          })
-        : [];
-      if (onSteer) {
-        await onSteer(blocks);
-      } else if (hasInput) {
-        const result = await onSend(blocks);
-        if (result === false) {
-          restoreSentAttachments(capturedSessionId, sentFiles);
-          return;
-        }
-      }
-    } catch (err) {
-      restoreSentAttachments(capturedSessionId, sentFiles);
-      throw err;
-    }
-    if (sentFiles.length > 0) {
-      void recordSentAttachments(
-        sentFiles.map((af) => ({
-          file: af.file,
-          source: af.source ?? 'upload',
-          previewUrl: af.previewUrl,
-          sessionId: capturedSessionId,
-        })),
-      );
-    }
-    if (hasInput) {
-      onSent?.(value);
-    }
-  }, [
-    disabled,
-    value,
-    attachedFiles,
-    queuedCount,
-    removeSentAttachments,
-    restoreSentAttachments,
-    promptCapabilities,
-    workspaceCwd,
-    uploadFileFn,
-    onSteer,
-    onSend,
-    onSent,
-  ]);
+    await dispatchMessage(value, 'steer');
+  }, [value, dispatchMessage]);
 
   useEffect(() => {
     if (!steerTriggerRef) return;

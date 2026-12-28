@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(__dirname, '../../..');
@@ -112,28 +113,104 @@ function collectFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf-8');
+    const compressed = deflateRawSync(entry.data, { level: 9 });
+    const checksum = crc32(entry.data);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0); // Local file header signature
+    local.writeUInt16LE(20, 4); // Version needed: 2.0
+    local.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    local.writeUInt16LE(8, 8); // Compression: Deflate
+    local.writeUInt16LE(0, 10); // Mod time
+    local.writeUInt16LE(0, 12); // Mod date
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28); // Extra length
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0); // Central directory signature
+    central.writeUInt16LE(20, 4); // Version made by
+    central.writeUInt16LE(20, 6); // Version needed
+    central.writeUInt16LE(0x0800, 8); // UTF-8 filename flag
+    central.writeUInt16LE(8, 10); // Compression: Deflate
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30); // Extra length
+    central.writeUInt16LE(0, 32); // Comment length
+    central.writeUInt16LE(0, 34); // Disk number
+    central.writeUInt16LE(0, 36); // Internal attrs
+    central.writeUInt32LE(0, 38); // External attrs
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localParts.push(local, compressed);
+    centralParts.push(central);
+    offset += local.length + compressed.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
 function packageBrowserExtensionZip(): void {
   if (!existsSync(extSourceDir)) {
     console.warn('[build-release] Browser bridge extension directory not found; skipping zip.');
     return;
   }
-  const pyCode = `
-import os, sys, zipfile
-src = sys.argv[1]
-dst = sys.argv[2]
-prefix = 'agy-web-browser-bridge'
-with zipfile.ZipFile(dst, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    for root, dirs, files in os.walk(src):
-        dirs.sort()
-        files.sort()
-        for name in files:
-            if name == '.DS_Store':
-                continue
-            full = os.path.join(root, name)
-            rel = os.path.relpath(full, src)
-            zf.write(full, os.path.join(prefix, rel))
-`;
-  runOrFail('python3', ['-c', pyCode, extSourceDir, extZipPath], repoRoot);
+  const files = collectFiles(extSourceDir);
+  const entries = files.map((full) => {
+    const rel = relative(extSourceDir, full).split('\\').join('/');
+    return { name: `agy-web-browser-bridge/${rel}`, data: readFileSync(full) };
+  });
+  const archive = buildZipArchive(entries);
+  writeFileSync(extZipPath, archive);
+  console.log(
+    `[build-release] Packaged ${entries.length} extension files into ${relative(repoRoot, extZipPath)} (${(archive.length / 1024).toFixed(1)} KiB)`,
+  );
 }
 
 function resolveBuildMetadata(): { version: string; commit: string; buildDate: string } {

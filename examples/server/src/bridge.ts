@@ -59,6 +59,7 @@ interface CoalescableChunk {
   sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk';
   messageId?: string;
   protocolVersion?: unknown;
+  meta?: unknown;
   parts: string[];
   totalLength: number;
 }
@@ -117,6 +118,7 @@ interface SessionReplayCache {
   loadingWaiters: LoadingWaiter[];
   roundIndexCacheKey: string | null;
   roundIndexCache: PartitionedRounds | null;
+  lastBroadcastConfigSig: string | null;
   lastTouchedAt: number;
 }
 
@@ -161,15 +163,26 @@ function extractPermissionToolCallId(
   return undefined;
 }
 
-function extractCoalescableChunk(msg: Record<string, unknown>): CoalescableChunk | null {
+function extractCoalescableChunk(
+  msg: Record<string, unknown>,
+  options?: { allowMeta?: boolean },
+): CoalescableChunk | null {
   if (msg.method !== 'session/update') return null;
   for (const key of Object.keys(msg)) {
     if (key !== 'jsonrpc' && key !== 'method' && key !== 'params') return null;
   }
   const params = msg.params as Record<string, unknown> | undefined;
   if (!params || typeof params !== 'object' || Array.isArray(params)) return null;
+  const allowMeta = options?.allowMeta === true;
   for (const key of Object.keys(params)) {
-    if (key !== 'sessionId' && key !== 'update' && key !== 'protocolVersion') return null;
+    if (
+      key !== 'sessionId' &&
+      key !== 'update' &&
+      key !== 'protocolVersion' &&
+      !(allowMeta && key === '_meta')
+    ) {
+      return null;
+    }
   }
   if (typeof params.sessionId !== 'string' || !params.sessionId) return null;
 
@@ -196,6 +209,7 @@ function extractCoalescableChunk(msg: Record<string, unknown>): CoalescableChunk
     sessionUpdate,
     ...(update.messageId !== undefined ? { messageId: update.messageId } : {}),
     ...(params.protocolVersion !== undefined ? { protocolVersion: params.protocolVersion } : {}),
+    ...(allowMeta && params._meta !== undefined ? { meta: params._meta } : {}),
     parts: [content.text],
     totalLength: content.text.length,
   };
@@ -211,9 +225,7 @@ function formatPreviewSnippet(text: string): string {
     : collapsed;
 }
 
-function serializeCachedUpdateEntry(entry: CachedUpdateEntry): string {
-  if (entry.line !== null) return entry.line;
-  const c = entry.coalesce!;
+function serializeCoalescableChunk(c: CoalescableChunk): string {
   const text = c.parts.length === 1 ? c.parts[0] : c.parts.join('');
   c.parts = [text];
   c.totalLength = text.length;
@@ -226,8 +238,14 @@ function serializeCachedUpdateEntry(entry: CachedUpdateEntry): string {
     sessionId: c.sessionId,
     ...(c.protocolVersion !== undefined ? { protocolVersion: c.protocolVersion } : {}),
     update,
+    ...(c.meta !== undefined ? { _meta: c.meta } : {}),
   };
-  entry.line = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params });
+  return JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params });
+}
+
+function serializeCachedUpdateEntry(entry: CachedUpdateEntry): string {
+  if (entry.line !== null) return entry.line;
+  entry.line = serializeCoalescableChunk(entry.coalesce!);
   return entry.line;
 }
 
@@ -439,38 +457,15 @@ export function partitionCachedUpdatesIntoRounds(
  */
 export function coalesceDeltaLinesForSync(lines: readonly string[]): string[] {
   const out: string[] = [];
-  let pending: {
-    sessionId: string;
-    sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk';
-    messageId?: string;
-    protocolVersion?: unknown;
-    meta?: unknown;
-    parts: string[];
-    totalLength: number;
-    singleRawLine: string | null;
-  } | null = null;
+  let pending: (CoalescableChunk & { singleRawLine: string | null }) | null = null;
 
   const flush = () => {
     if (!pending) return;
-    if (pending.singleRawLine !== null) {
-      out.push(pending.singleRawLine);
-    } else {
-      const text = pending.parts.length === 1 ? pending.parts[0] : pending.parts.join('');
-      const update: Record<string, unknown> = {
-        sessionUpdate: pending.sessionUpdate,
-        ...(pending.messageId !== undefined ? { messageId: pending.messageId } : {}),
-        content: { type: 'text', text },
-      };
-      const params: Record<string, unknown> = {
-        sessionId: pending.sessionId,
-        ...(pending.protocolVersion !== undefined
-          ? { protocolVersion: pending.protocolVersion }
-          : {}),
-        update,
-        ...(pending.meta !== undefined ? { _meta: pending.meta } : {}),
-      };
-      out.push(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params }));
-    }
+    out.push(
+      pending.singleRawLine !== null
+        ? pending.singleRawLine
+        : serializeCoalescableChunk(pending),
+    );
     pending = null;
   };
 
@@ -484,53 +479,30 @@ export function coalesceDeltaLinesForSync(lines: readonly string[]): string[] {
       continue;
     }
 
-    const params = parsed.params as Record<string, unknown> | undefined;
-    const update = params?.update as Record<string, unknown> | undefined;
-    const content = update?.content as Record<string, unknown> | undefined;
-    const sessionUpdate = update?.sessionUpdate;
-    const canMerge =
-      parsed.method === 'session/update' &&
-      params &&
-      typeof params.sessionId === 'string' &&
-      (sessionUpdate === 'agent_message_chunk' || sessionUpdate === 'agent_thought_chunk') &&
-      content?.type === 'text' &&
-      typeof content.text === 'string' &&
-      Object.keys(content).every((k) => k === 'type' || k === 'text') &&
-      Object.keys(update!).every((k) => k === 'sessionUpdate' || k === 'content' || k === 'messageId') &&
-      (update!.messageId === undefined || typeof update!.messageId === 'string');
-
-    if (!canMerge) {
+    const chunk = extractCoalescableChunk(parsed, { allowMeta: true });
+    if (!chunk) {
       flush();
       out.push(line);
       continue;
     }
 
-    const text = content!.text as string;
-    const msgId = update!.messageId as string | undefined;
+    const text = chunk.parts[0];
     if (
       pending &&
-      pending.sessionId === params!.sessionId &&
-      pending.sessionUpdate === sessionUpdate &&
-      pending.messageId === msgId &&
-      pending.protocolVersion === params!.protocolVersion &&
+      pending.sessionId === chunk.sessionId &&
+      pending.sessionUpdate === chunk.sessionUpdate &&
+      pending.messageId === chunk.messageId &&
+      pending.protocolVersion === chunk.protocolVersion &&
       pending.totalLength + text.length <= MAX_COALESCED_CHUNK_CHARS
     ) {
       pending.parts.push(text);
       pending.totalLength += text.length;
-      pending.meta = params!._meta;
+      pending.meta = chunk.meta;
       pending.singleRawLine = null;
     } else {
       flush();
       pending = {
-        sessionId: params!.sessionId as string,
-        sessionUpdate,
-        ...(msgId !== undefined ? { messageId: msgId } : {}),
-        ...(params!.protocolVersion !== undefined
-          ? { protocolVersion: params!.protocolVersion }
-          : {}),
-        ...(params!._meta !== undefined ? { meta: params!._meta } : {}),
-        parts: [text],
-        totalLength: text.length,
+        ...chunk,
         singleRawLine: line,
       };
     }
@@ -1038,6 +1010,7 @@ export class PersistentAcpBridge {
         loadingWaiters: [],
         roundIndexCacheKey: null,
         roundIndexCache: null,
+        lastBroadcastConfigSig: null,
         lastTouchedAt: Date.now(),
       };
       this.sessionCaches.set(sessionId, cache);
@@ -2250,8 +2223,13 @@ export class PersistentAcpBridge {
     sessionId: string,
     cache: SessionReplayCache,
     configOptions: unknown[],
-    options?: { excludeWs?: BridgeSocket },
+    options?: { excludeWs?: BridgeSocket; skipIfUnchanged?: boolean },
   ): void {
+    const sig = JSON.stringify(configOptions);
+    if (options?.skipIfUnchanged && cache.lastBroadcastConfigSig === sig) {
+      return;
+    }
+    cache.lastBroadcastConfigSig = sig;
     const updateMsg: Record<string, unknown> = {
       jsonrpc: '2.0',
       method: 'session/update',
@@ -2590,7 +2568,9 @@ export class PersistentAcpBridge {
           if (extracted) {
             void saveSessionConfig(promptSid, extracted);
           }
-          this.broadcastSessionConfigOptions(promptSid, promptCache, opts);
+          this.broadcastSessionConfigOptions(promptSid, promptCache, opts, {
+            skipIfUnchanged: true,
+          });
         }
       }
 
@@ -2700,6 +2680,7 @@ export class PersistentAcpBridge {
               ...(cache.loadResult ?? {}),
               configOptions: updateObj.configOptions,
             };
+            cache.lastBroadcastConfigSig = JSON.stringify(updateObj.configOptions);
             const extracted = extractPersistedConfigFromOptions(updateObj.configOptions);
             if (extracted) {
               void saveSessionConfig(sid, extracted);
@@ -2726,6 +2707,19 @@ export class PersistentAcpBridge {
           for (const client of this.clients) {
             if (client.readyState === SOCKET_OPEN) {
               client.send(loadedSockets?.has(client) ? stampedLine : line);
+            }
+          }
+          return;
+        }
+        // Uncached session transcript updates must still stay isolated to sockets
+        // that have loaded `sid` rather than leaking to unrelated tabs.
+        if (sessionUpdate && TRANSCRIPT_SESSION_UPDATES.has(sessionUpdate)) {
+          const loadedSockets = this.loadedSessionSockets.get(sid);
+          if (loadedSockets) {
+            for (const sock of loadedSockets) {
+              if (sock.readyState === SOCKET_OPEN) {
+                sock.send(line);
+              }
             }
           }
           return;

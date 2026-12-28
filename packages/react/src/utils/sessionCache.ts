@@ -13,9 +13,11 @@ import type {
 } from '@acp-components/core';
 
 const DB_NAME = 'acp-session-cache-v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'snapshots';
 const ROUNDS_STORE_NAME = 'rounds';
+const IDX_SAVED_AT = 'by_savedAt';
+const IDX_SESSION_ID = 'by_sessionId';
 const SNAPSHOT_SCHEMA_VERSION = 2;
 const ROUND_SCHEMA_VERSION = 2;
 
@@ -78,11 +80,22 @@ function openCacheDb(): Promise<IDBDatabase | null> {
       const req = factory.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME, { keyPath: 'sessionId' });
+        const tx = req.transaction;
+        const snapStore = db.objectStoreNames.contains(STORE_NAME)
+          ? tx?.objectStore(STORE_NAME)
+          : db.createObjectStore(STORE_NAME, { keyPath: 'sessionId' });
+        if (snapStore && !snapStore.indexNames.contains(IDX_SAVED_AT)) {
+          snapStore.createIndex(IDX_SAVED_AT, 'savedAt', { unique: false });
         }
-        if (!db.objectStoreNames.contains(ROUNDS_STORE_NAME)) {
-          db.createObjectStore(ROUNDS_STORE_NAME, { keyPath: 'key' });
+
+        const roundStore = db.objectStoreNames.contains(ROUNDS_STORE_NAME)
+          ? tx?.objectStore(ROUNDS_STORE_NAME)
+          : db.createObjectStore(ROUNDS_STORE_NAME, { keyPath: 'key' });
+        if (roundStore && !roundStore.indexNames.contains(IDX_SAVED_AT)) {
+          roundStore.createIndex(IDX_SAVED_AT, 'savedAt', { unique: false });
+        }
+        if (roundStore && !roundStore.indexNames.contains(IDX_SESSION_ID)) {
+          roundStore.createIndex(IDX_SESSION_ID, 'sessionId', { unique: false });
         }
       };
       req.onsuccess = () => {
@@ -150,6 +163,61 @@ function txDone(tx: IDBTransaction): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
     tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+
+/**
+ * Evict the oldest entries from an object store using a key-only cursor on
+ * `by_savedAt` so large snapshot/round payloads are never deserialized.
+ */
+async function evictOldestByIndex(
+  store: IDBObjectStore,
+  maxEntries: number,
+  protectedKeys: ReadonlySet<string>,
+): Promise<void> {
+  const total = await requestToPromise(store.count());
+  let toEvict = total - maxEntries;
+  if (toEvict <= 0) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const req = store.index(IDX_SAVED_AT).openKeyCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor || toEvict <= 0) {
+        resolve();
+        return;
+      }
+      const pk = String(cursor.primaryKey);
+      if (!protectedKeys.has(pk)) {
+        store.delete(cursor.primaryKey);
+        toEvict--;
+      }
+      if (toEvict <= 0) {
+        resolve();
+        return;
+      }
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor failed'));
+  });
+}
+
+async function deleteBySessionIdIndex(
+  store: IDBObjectStore,
+  sessionId: SessionId,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const req = store.index(IDX_SESSION_ID).openKeyCursor(sessionId);
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      store.delete(cursor.primaryKey);
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor failed'));
   });
 }
 
@@ -306,17 +374,7 @@ export async function putCachedRounds(
       freshKeys.add(rec.key);
       store.put(rec);
     }
-    const all = (await requestToPromise(store.getAll())) as CachedRoundRecord[];
-    if (all.length > MAX_CACHED_ROUNDS) {
-      all.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0));
-      let toEvict = all.length - MAX_CACHED_ROUNDS;
-      for (const entry of all) {
-        if (toEvict <= 0) break;
-        if (freshKeys.has(entry.key)) continue;
-        store.delete(entry.key);
-        toEvict--;
-      }
-    }
+    await evictOldestByIndex(store, MAX_CACHED_ROUNDS, freshKeys);
     await done;
   } catch {
     // Best-effort cache write
@@ -340,12 +398,7 @@ export async function deleteSessionSnapshot(sessionId: SessionId): Promise<void>
       const tx = db.transaction(ROUNDS_STORE_NAME, 'readwrite');
       const done = txDone(tx);
       const store = tx.objectStore(ROUNDS_STORE_NAME);
-      const all = (await requestToPromise(store.getAll())) as CachedRoundRecord[];
-      for (const entry of all) {
-        if (entry?.sessionId === sessionId) {
-          store.delete(entry.key);
-        }
-      }
+      await deleteBySessionIdIndex(store, sessionId);
       await done;
     } catch {
       // Best-effort cleanup
@@ -440,16 +493,7 @@ export async function saveSessionSnapshot(
     const done = txDone(tx);
     const store = tx.objectStore(STORE_NAME);
     store.put(record);
-    const all = (await requestToPromise(store.getAll())) as CachedSessionSnapshot[];
-    if (all.length > MAX_CACHED_SESSIONS) {
-      all.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0));
-      const excess = all.length - MAX_CACHED_SESSIONS;
-      for (let i = 0; i < excess; i++) {
-        if (all[i].sessionId !== sessionId) {
-          store.delete(all[i].sessionId);
-        }
-      }
-    }
+    await evictOldestByIndex(store, MAX_CACHED_SESSIONS, new Set([sessionId]));
     await done;
     return true;
   } catch {

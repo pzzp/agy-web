@@ -44,13 +44,17 @@ import {
   SIDEBAR_VIEW_NEW_SESSION,
   SIDEBAR_VIEW_SESSIONS,
   WorkbenchShell,
+  deleteUiCookie,
+  getUiCookie,
   hydrateSessionFromCache,
   prefetchSessionRuntime,
+  setUiCookie,
   useAcpContext,
   useAcpStore,
   useI18n,
   usePlatform,
   useSessions,
+  writeUiPref,
 } from '@acp-components/react';
 import type { HostAgyBootstrapStatus, Platform, SidebarViewId } from '@acp-components/react';
 import { AgyOnboardingOverlay } from './AgyOnboardingOverlay';
@@ -65,49 +69,12 @@ const SIDEBAR_WIDTH_COOKIE = 'acp_sidebar_width';
 const SIDEBAR_WIDTH_STORAGE_KEY = 'acp:ui:sidebar-width';
 const SPLIT_PANES_STORAGE_KEY = 'acp:split-panes';
 
-function readCookie(name: string): string | null {
-  try {
-    const prefix = `${encodeURIComponent(name)}=`;
-    for (const part of document.cookie.split(';')) {
-      const trimmed = part.trim();
-      if (trimmed.startsWith(prefix)) {
-        try {
-          return decodeURIComponent(trimmed.slice(prefix.length));
-        } catch {
-          return trimmed.slice(prefix.length);
-        }
-      }
-    }
-  } catch {
-    // Ignore cookie access errors (restricted/sandboxed contexts)
-  }
-  return null;
-}
-
-function writeCookie(name: string, value: string): void {
-  try {
-    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
-    document.cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
-  } catch {
-    // Ignore cookie write errors
-  }
-}
-
-function clearCookie(name: string): void {
-  try {
-    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
-    document.cookie = `${encodeURIComponent(name)}=; Path=/; Max-Age=0; SameSite=Lax${secure}`;
-  } catch {
-    // Ignore cookie clear errors
-  }
-}
-
 function readPrefWithFallback(
   cookieName: string,
   localKey: string,
   validate?: (value: string) => boolean,
 ): string | null {
-  const fromCookie = readCookie(cookieName);
+  const fromCookie = getUiCookie(cookieName);
   if (fromCookie && (!validate || validate(fromCookie))) {
     return fromCookie;
   }
@@ -122,14 +89,7 @@ function readPrefWithFallback(
   return null;
 }
 
-function writePrefWithFallback(cookieName: string, localKey: string, value: string): void {
-  writeCookie(cookieName, value);
-  try {
-    window.localStorage.setItem(localKey, value);
-  } catch {
-    // Ignore storage errors (private mode / quota)
-  }
-}
+const writePrefWithFallback = writeUiPref;
 
 const isValidTheme = (value: string): boolean => value === 'light' || value === 'dark';
 const isValidSidebarWidth = (value: string): boolean => {
@@ -300,8 +260,8 @@ function isMissingSessionError(err: unknown): boolean {
 }
 
 function clearStalePersistedSession(sessionId: string): void {
-  if (readCookie(LAST_SESSION_COOKIE)?.trim() === sessionId) {
-    clearCookie(LAST_SESSION_COOKIE);
+  if (getUiCookie(LAST_SESSION_COOKIE)?.trim() === sessionId) {
+    deleteUiCookie(LAST_SESSION_COOKIE);
   }
   try {
     if (window.localStorage.getItem(LAST_SESSION_KEY)?.trim() === sessionId) {
@@ -366,7 +326,7 @@ function readSessionIdFromHash(): string | null {
 function readInitialSessionId(): string | null {
   const fromHash = readSessionIdFromHash();
   if (fromHash) return fromHash;
-  const fromCookie = readCookie(LAST_SESSION_COOKIE)?.trim();
+  const fromCookie = getUiCookie(LAST_SESSION_COOKIE)?.trim();
   if (fromCookie) return fromCookie;
   try {
     const fromStorage = window.localStorage.getItem(LAST_SESSION_KEY)?.trim();
@@ -379,9 +339,9 @@ function readInitialSessionId(): string | null {
 
 function persistSessionId(sessionId: string | null, cwd?: string): void {
   if (sessionId) {
-    writeCookie(LAST_SESSION_COOKIE, sessionId);
+    setUiCookie(LAST_SESSION_COOKIE, sessionId);
   } else {
-    clearCookie(LAST_SESSION_COOKIE);
+    deleteUiCookie(LAST_SESSION_COOKIE);
   }
   try {
     if (sessionId) {

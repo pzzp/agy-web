@@ -1,5 +1,6 @@
 import { isUserVisibleContent } from '@acp-components/core';
 import type { ContentBlock, Message, MessagePart, ToolCallState } from '@acp-components/core';
+import { parseFileLink } from './fileLink';
 import type {
   HostSessionShareSnapshot,
   HostSharedImageAttachment,
@@ -122,16 +123,10 @@ export function buildAgentBubbleSegments(
 }
 
 function extractBasename(rawPath: string): string {
-  const cleaned = rawPath.replace(/^file:\/\//i, '').replace(/#.*$/, '').replace(/\?.*$/, '');
-  const decoded = (() => {
-    try {
-      return decodeURIComponent(cleaned);
-    } catch {
-      return cleaned;
-    }
-  })();
-  const parts = decoded.split(/[/\\]+/).filter(Boolean);
-  return parts[parts.length - 1] || decoded;
+  const parsed = parseFileLink(rawPath);
+  const path = parsed?.path ?? rawPath.replace(/#.*$/, '').replace(/\?.*$/, '');
+  const parts = path.split(/[/\\]+/).filter(Boolean);
+  return parts[parts.length - 1] || path;
 }
 
 function extractLineSuffix(rawUrl: string): string {
@@ -143,15 +138,6 @@ function extractLineSuffix(rawUrl: string): string {
     return m[2] ? `:${m[1]}-${m[2]}` : `:${m[1]}`;
   }
   return '';
-}
-
-function isLocalFileHref(href: string): boolean {
-  const trimmed = href.trim();
-  if (!trimmed) return false;
-  if (/^file:\/\//i.test(trimmed)) return true;
-  if (/^[a-zA-Z]:[/\\]/.test(trimmed)) return true;
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
-  return false;
 }
 
 function formatSanitizedFileRef(label: string, href: string): string {
@@ -181,7 +167,7 @@ function sanitizeOutsideCodeFences(segment: string): string {
   let out = segment.replace(
     /\[([^\]]+)\]\(([^)\s]+)\)/g,
     (full, label: string, href: string) => {
-      if (!isLocalFileHref(href)) return full;
+      if (!parseFileLink(href)) return full;
       return formatSanitizedFileRef(label, href);
     },
   );

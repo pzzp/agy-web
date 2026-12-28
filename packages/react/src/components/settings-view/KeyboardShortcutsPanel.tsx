@@ -124,10 +124,6 @@ export function KeyboardShortcutsPanel() {
 
   const workbenchShortcuts = useMemo(() => {
     const all = [
-      { kbd: 'Ctrl+K / ⌘K', label: isZh ? '打开全局命令与文件面板' : 'Open Global Command & File Palette' },
-      { kbd: 'Ctrl+B / ⌘B', label: isZh ? '折叠 / 展开左侧侧边栏' : 'Toggle Left Sidebar Rail' },
-      { kbd: 'Ctrl+`', label: isZh ? '切换内嵌终端面板' : 'Toggle Embedded Terminal' },
-      { kbd: 'Ctrl+Shift+F', label: isZh ? '打开全局代码内容搜索' : 'Search Workspace Content' },
       { kbd: 'Ctrl+Enter', label: isZh ? '立即插话发送（含队列消息）' : 'Steer Now (Flush Queued Messages)' },
       { kbd: 'Esc Esc', label: isZh ? '双击 Esc 停止当前生成' : 'Double-Escape to Stop Generation' },
       { kbd: 'Ctrl+S / ⌘S', label: isZh ? '在文件编辑器中保存修改' : 'Save Active File in Editor' },

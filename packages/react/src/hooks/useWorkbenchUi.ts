@@ -65,7 +65,6 @@ const WORK_DETAILS_ORDER: readonly WorkDetailsMode[] = [
   'verbose',
 ];
 
-const TERMINAL_TABS_STORAGE_KEY = 'acp:terminal-tabs';
 const SESSION_TERMINALS_STORAGE_KEY = 'acp:session-terminals:v1';
 const SESSION_FILE_PANELS_STORAGE_KEY = 'acp:session-files:v1';
 const MAX_PERSISTED_TERMINAL_SESSIONS = 40;
@@ -247,41 +246,6 @@ function writeSessionTerminalsState(map: Record<string, SessionTerminalState>): 
   }
 }
 
-function readTerminalTabsState(): { tabs: PersistedTerminalTab[]; activeTabId: string | null } {
-  if (typeof window === 'undefined') return { tabs: [], activeTabId: null };
-  try {
-    const raw = window.sessionStorage.getItem(TERMINAL_TABS_STORAGE_KEY);
-    if (!raw) return { tabs: [], activeTabId: null };
-    const parsed = JSON.parse(raw) as {
-      tabs?: unknown;
-      activeTabId?: unknown;
-    };
-    const tabs = sanitizeTerminalTabs(parsed?.tabs);
-    const rawActive = typeof parsed?.activeTabId === 'string' ? parsed.activeTabId : null;
-    const activeTabId =
-      rawActive && tabs.some((t) => t.id === rawActive) ? rawActive : (tabs[0]?.id ?? null);
-    return { tabs, activeTabId };
-  } catch {
-    return { tabs: [], activeTabId: null };
-  }
-}
-
-function writeTerminalTabsState(tabs: PersistedTerminalTab[], activeTabId: string | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (tabs.length === 0) {
-      window.sessionStorage.removeItem(TERMINAL_TABS_STORAGE_KEY);
-    } else {
-      window.sessionStorage.setItem(
-        TERMINAL_TABS_STORAGE_KEY,
-        JSON.stringify({ tabs, activeTabId }),
-      );
-    }
-  } catch {
-    // Ignore sessionStorage errors
-  }
-}
-
 function sameTerminalTabs(a: PersistedTerminalTab[], b: PersistedTerminalTab[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -427,15 +391,9 @@ export interface ComposerInsertRequest {
 
 export interface WorkbenchUiState {
   sidebarCollapsed: boolean;
-  rightPanelOpen: boolean;
-  rightPanelTab: RightPanelTabId;
   panelWidth: number;
-  terminalOpen: boolean;
-  terminalMounted: boolean;
   terminalHeight: number;
   activeWorkbenchView: string;
-  terminalTabs: PersistedTerminalTab[];
-  activeTerminalTabId: string | null;
   sessionTerminals: Record<string, SessionTerminalState>;
   mountedTerminalSessions: string[];
   sessionFilePanels: Record<string, SessionFilePanelState>;
@@ -494,8 +452,6 @@ export interface WorkbenchUiState {
   removeSessionTerminal: (sessionId: string) => PersistedTerminalTab[];
   setTerminalHeight: (height: number) => void;
   setActiveWorkbenchView: (view: string) => void;
-  setTerminalTabs: (tabs: PersistedTerminalTab[], activeTabId?: string | null) => void;
-  setActiveTerminalTabId: (id: string | null) => void;
   requestChatSearch: (sessionId?: string) => void;
   insertToComposer: (sessionId: string | null, text: string, mode?: 'quote' | 'append') => void;
   clearComposerInsert: (seq: number) => void;
@@ -512,8 +468,6 @@ export interface WorkbenchUiState {
 
 let nextSeq = 1;
 
-const initialTerminalOpen = readBoolPref('acp_term_open', 'acp:ui:term-open', false);
-const initialTerminalTabsState = readTerminalTabsState();
 const initialSessionTerminals = readSessionTerminalsState();
 const initialSessionFilePanels = readSessionFilePanelsState();
 const initialQueueFlushMode: QueueFlushMode = readUiPref(
@@ -526,20 +480,9 @@ setCoreQueueFlushMode(initialQueueFlushMode);
 
 export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
   sidebarCollapsed: readBoolPref('acp_sidebar_collapsed', 'acp:ui:sidebar-collapsed', false),
-  rightPanelOpen: readBoolPref('acp_right_open', 'acp:ui:right-open', false),
-  rightPanelTab: readUiPref(
-    'acp_right_tab',
-    'acp:ui:right-tab',
-    'files',
-    RIGHT_PANEL_TABS,
-  ),
   panelWidth: readClampedIntPref('acp_panel_width', 'acp:ui:panel-width', DEFAULT_PANEL_WIDTH, 220, 680),
-  terminalOpen: initialTerminalOpen,
-  terminalMounted: initialTerminalOpen,
   terminalHeight: readClampedIntPref('acp_term_height', 'acp:ui:term-height', 240, 140, 560),
   activeWorkbenchView: 'sessions',
-  terminalTabs: initialTerminalTabsState.tabs,
-  activeTerminalTabId: initialTerminalTabsState.activeTabId,
   sessionTerminals: initialSessionTerminals,
   mountedTerminalSessions: [],
   sessionFilePanels: initialSessionFilePanels,
@@ -574,9 +517,6 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     const state = get();
     const prev = state.sessionFilePanels[key] ?? EMPTY_SESSION_FILE_PANEL_STATE;
     if (prev.open === open && Object.prototype.hasOwnProperty.call(state.sessionFilePanels, key)) {
-      if (key === resolveTerminalSessionKey(acpStore.getState().activeSessionId) && state.rightPanelOpen !== open) {
-        set({ rightPanelOpen: open });
-      }
       return;
     }
     const nextEntry: SessionFilePanelState = { ...prev, open, updatedAt: Date.now() };
@@ -587,20 +527,13 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       nextMap[key] = nextEntry;
     }
     writeSessionFilePanelsState(nextMap);
-    const isActive = key === resolveTerminalSessionKey(acpStore.getState().activeSessionId);
-    set({
-      sessionFilePanels: nextMap,
-      ...(isActive ? { rightPanelOpen: open } : {}),
-    });
+    set({ sessionFilePanels: nextMap });
   },
   setSessionRightPanelTab: (sessionId, tab) => {
     const key = resolveTerminalSessionKey(sessionId);
     const state = get();
     const prev = state.sessionFilePanels[key] ?? EMPTY_SESSION_FILE_PANEL_STATE;
     if (prev.tab === tab && Object.prototype.hasOwnProperty.call(state.sessionFilePanels, key)) {
-      if (key === resolveTerminalSessionKey(acpStore.getState().activeSessionId) && state.rightPanelTab !== tab) {
-        set({ rightPanelTab: tab });
-      }
       return;
     }
     const nextEntry: SessionFilePanelState = { ...prev, tab, updatedAt: Date.now() };
@@ -611,11 +544,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       nextMap[key] = nextEntry;
     }
     writeSessionFilePanelsState(nextMap);
-    const isActive = key === resolveTerminalSessionKey(acpStore.getState().activeSessionId);
-    set({
-      sessionFilePanels: nextMap,
-      ...(isActive ? { rightPanelTab: tab } : {}),
-    });
+    set({ sessionFilePanels: nextMap });
   },
   openSessionRightPanel: (sessionId, tab) => {
     const key = resolveTerminalSessionKey(sessionId);
@@ -630,11 +559,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     };
     const nextMap = { ...state.sessionFilePanels, [key]: nextEntry };
     writeSessionFilePanelsState(nextMap);
-    const isActive = key === resolveTerminalSessionKey(acpStore.getState().activeSessionId);
-    set({
-      sessionFilePanels: nextMap,
-      ...(isActive ? { rightPanelOpen: true, rightPanelTab: nextTab } : {}),
-    });
+    set({ sessionFilePanels: nextMap });
   },
   toggleSessionRightPanel: (sessionId, tab) => {
     const key = resolveTerminalSessionKey(sessionId);
@@ -795,7 +720,6 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
         ? s
         : {
             mountedTerminalSessions: [...s.mountedTerminalSessions, key],
-            terminalMounted: true,
           },
     );
   },
@@ -822,8 +746,6 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     set({
       sessionTerminals: nextMap,
       mountedTerminalSessions: nextMounted,
-      terminalOpen: open,
-      terminalMounted: state.terminalMounted || open,
     });
   },
 
@@ -870,18 +792,9 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       tabs.length > 0 && !state.mountedTerminalSessions.includes(key)
         ? [...state.mountedTerminalSessions, key]
         : state.mountedTerminalSessions;
-    const isGlobal = key === DEFAULT_TERMINAL_SESSION_KEY;
-    if (isGlobal) {
-      writeTerminalTabsState(tabs, resolvedActive);
-    }
     set({
       sessionTerminals: nextMap,
       mountedTerminalSessions: nextMounted,
-      ...(isGlobal ? { terminalTabs: tabs, activeTerminalTabId: resolvedActive } : {}),
-      ...(options?.open !== undefined &&
-      key === resolveTerminalSessionKey(acpStore.getState().activeSessionId)
-        ? { terminalOpen: nextOpen }
-        : {}),
     });
   },
 
@@ -902,10 +815,7 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
       },
     };
     writeSessionTerminalsState(nextMap);
-    set({
-      sessionTerminals: nextMap,
-      ...(key === DEFAULT_TERMINAL_SESSION_KEY ? { activeTerminalTabId: resolved } : {}),
-    });
+    set({ sessionTerminals: nextMap });
   },
 
   migrateSessionTerminal: (fromSessionId, toSessionId) => {
@@ -967,14 +877,6 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
 
   setActiveWorkbenchView: (view) =>
     set((s) => (s.activeWorkbenchView === view ? s : { activeWorkbenchView: view })),
-
-  setTerminalTabs: (tabs, activeTabId) => {
-    get().setSessionTerminalTabs(acpStore.getState().activeSessionId, tabs, activeTabId);
-  },
-
-  setActiveTerminalTabId: (id) => {
-    get().setSessionActiveTerminalTabId(acpStore.getState().activeSessionId, id);
-  },
 
   requestChatSearch: (sessionId) =>
     set({ chatSearchRequest: { seq: nextSeq++, sessionId } }),

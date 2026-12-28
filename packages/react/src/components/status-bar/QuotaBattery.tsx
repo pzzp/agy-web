@@ -5,6 +5,7 @@ import { sessionStore } from '@acp-components/core';
 import { PlatformContext } from '../../context/PlatformContext';
 import type { HostQuotaBucket, HostQuotaData, HostQuotaGroup } from '../../context/PlatformContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
+import { useSessionConfigOptions } from '../../hooks/useSession';
 import { useI18n } from '../../i18n';
 import styles from './quota-battery.module.scss';
 
@@ -216,7 +217,13 @@ export function QuotaBattery({ collapsed = false }: QuotaBatteryProps) {
   const isZh = i18n?.language?.startsWith('zh') ?? false;
 
   const activeSessionId = useAcpStore((s) => s.activeSessionId);
-  const [activeModelId, setActiveModelId] = useState<string | null>(null);
+  const activeConfigOptions = useSessionConfigOptions(activeSessionId);
+  const activeModelId = useMemo(() => {
+    const modelOpt = activeConfigOptions.find(
+      (o) => o.type === 'select' && (o.category === 'model' || o.id === 'model'),
+    );
+    return modelOpt && modelOpt.type === 'select' ? modelOpt.currentValue : null;
+  }, [activeConfigOptions]);
 
   const [quota, setQuota] = useState<HostQuotaData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -237,21 +244,6 @@ export function QuotaBattery({ collapsed = false }: QuotaBatteryProps) {
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
     };
   }, []);
-
-  // Track active session's model option so the compact bar highlights the matching quota group.
-  useEffect(() => {
-    const readModel = () => {
-      if (!activeSessionId) {
-        setActiveModelId(null);
-        return;
-      }
-      const opts = sessionStore.getState().sessions.get(activeSessionId)?.configOptions ?? [];
-      const modelOpt = opts.find((o) => o.type === 'select' && (o.category === 'model' || o.id === 'model'));
-      setActiveModelId(modelOpt && modelOpt.type === 'select' ? modelOpt.currentValue : null);
-    };
-    readModel();
-    return sessionStore.subscribe(readModel);
-  }, [activeSessionId]);
 
   const fetchQuota = useCallback(
     async (opts?: { force?: boolean }) => {

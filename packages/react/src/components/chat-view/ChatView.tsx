@@ -51,7 +51,7 @@ import {
   seedComposerDraft,
   useComposerStorage,
 } from '../../hooks/useComposerStorage';
-import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { exportFullSessionToMarkdown } from '../../utils/exportSession';
 import { gitDiffViewerStore } from '../../hooks/useGitDiffViewer';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import {
@@ -968,6 +968,74 @@ export function ChatView({
   }, [rounds, serverTurnIndex, loadedFromRound]);
 
   /**
+   * Resolve a list of round indices from local IndexedDB + backend RPC,
+   * reconcile cross-round `tool_call_update` patches, and persist newly fetched
+   * rounds back to IndexedDB. Shared by `warmRoundsCache` and `loadRoundRange`.
+   */
+  const fetchAndCacheRounds = useCallback(
+    async (
+      sid: string,
+      wanted: number[],
+    ): Promise<{
+      cached: Map<number, Message[]>;
+      orphanUpdatesByRound: Map<number, Array<[string, Partial<ToolCallState>]>>;
+      batchUnresolvedOrphans: Map<string, Partial<ToolCallState>> | undefined;
+    } | null> => {
+      const orphanUpdatesByRound = new Map<
+        number,
+        Array<[string, Partial<ToolCallState>]>
+      >();
+      const cached = await getCachedRounds(sid, wanted, { orphanUpdatesByRound });
+      const missing = wanted.filter((idx) => !cached.has(idx));
+
+      let fetchedIndices: number[] = [];
+      if (missing.length > 0) {
+        const client = agent ? getClient(agent.id) : null;
+        if (!client) return null;
+        const fetched = await fetchHistoricalRounds(client, sid, missing, {
+          orphanUpdatesByRound,
+        });
+        if (fetched.size > 0) {
+          fetchedIndices = Array.from(fetched.keys());
+          for (const [idx, msgs] of fetched) {
+            cached.set(idx, msgs);
+          }
+        }
+      }
+
+      const storeOrphans = sessionStore.getState().sessions.get(sid)?.orphanedToolCallUpdates;
+      const batchUnresolvedOrphans =
+        orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)
+          ? reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans)
+          : undefined;
+
+      if (fetchedIndices.length > 0) {
+        const toCache: Array<{
+          index: number;
+          messages: Message[];
+          orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
+        }> = [];
+        for (const idx of fetchedIndices) {
+          const msgs = cached.get(idx);
+          if (!msgs) continue;
+          const orphans = orphanUpdatesByRound.get(idx);
+          toCache.push({
+            index: idx,
+            messages: msgs,
+            ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
+          });
+        }
+        if (toCache.length > 0) {
+          void putCachedRounds(sid, toCache);
+        }
+      }
+
+      return { cached, orphanUpdatesByRound, batchUnresolvedOrphans };
+    },
+    [agent, getClient],
+  );
+
+  /**
    * Silently warm the next window of earlier rounds into IndexedDB without
    * mutating React state or DOM. When the user scrolls up into that range,
    * `loadRoundRange` hits local IndexedDB (~2ms) with zero network stall.
@@ -977,8 +1045,7 @@ export function ChatView({
       const start = Math.max(0, Math.floor(fromRound));
       const end = Math.max(start, Math.floor(toRoundExclusive));
       if (start >= end) return;
-      const client = agent ? getClient(agent.id) : null;
-      if (!client) return;
+      if (!agent || !getClient(agent.id)) return;
 
       const key = `${sid}:${start}:${end}`;
       if (warmingRoundsInFlightRef.current.has(key)) return;
@@ -988,41 +1055,7 @@ export function ChatView({
 
       const task = (async () => {
         try {
-          const orphanUpdatesByRound = new Map<
-            number,
-            Array<[string, Partial<ToolCallState>]>
-          >();
-          const cached = await getCachedRounds(sid, wanted, { orphanUpdatesByRound });
-          const missing = wanted.filter((idx) => !cached.has(idx));
-          if (missing.length === 0) return;
-          const fetched = await fetchHistoricalRounds(client, sid, missing, {
-            orphanUpdatesByRound,
-          });
-          if (fetched.size > 0) {
-            for (const [idx, msgs] of fetched) {
-              cached.set(idx, msgs);
-            }
-            const storeOrphans = sessionStore.getState().sessions.get(sid)?.orphanedToolCallUpdates;
-            if (orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)) {
-              reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans);
-            }
-            const toCache: Array<{
-              index: number;
-              messages: Message[];
-              orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
-            }> = [];
-            for (const idx of fetched.keys()) {
-              const msgs = cached.get(idx);
-              if (!msgs) continue;
-              const orphans = orphanUpdatesByRound.get(idx);
-              toCache.push({
-                index: idx,
-                messages: msgs,
-                ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
-              });
-            }
-            await putCachedRounds(sid, toCache);
-          }
+          await fetchAndCacheRounds(sid, wanted);
         } catch {
           // Best-effort silent cache warming
         } finally {
@@ -1032,7 +1065,7 @@ export function ChatView({
 
       warmingRoundsInFlightRef.current.set(key, task);
     },
-    [agent, getClient],
+    [agent, getClient, fetchAndCacheRounds],
   );
 
   const loadRoundRange = useCallback(
@@ -1069,52 +1102,9 @@ export function ChatView({
         const wanted: number[] = [];
         for (let i = target; i < currentFrom; i++) wanted.push(i);
 
-        const orphanUpdatesByRound = new Map<
-          number,
-          Array<[string, Partial<ToolCallState>]>
-        >();
-        const cached = await getCachedRounds(sid, wanted, { orphanUpdatesByRound });
-        const missing = wanted.filter((idx) => !cached.has(idx));
-
-        let fetchedIndices: number[] = [];
-        if (missing.length > 0) {
-          const client = agent ? getClient(agent.id) : null;
-          if (!client) return false;
-          const fetched = await fetchHistoricalRounds(client, sid, missing, {
-            orphanUpdatesByRound,
-          });
-          if (fetched.size > 0) {
-            fetchedIndices = Array.from(fetched.keys());
-            for (const [idx, msgs] of fetched) {
-              cached.set(idx, msgs);
-            }
-          }
-        }
-
-        const storeOrphans = sessionStore.getState().sessions.get(sid)?.orphanedToolCallUpdates;
-        const batchUnresolvedOrphans =
-          orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)
-            ? reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans)
-            : undefined;
-
-        if (fetchedIndices.length > 0) {
-          const toCache: Array<{
-            index: number;
-            messages: Message[];
-            orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
-          }> = [];
-          for (const idx of fetchedIndices) {
-            const msgs = cached.get(idx);
-            if (!msgs) continue;
-            const orphans = orphanUpdatesByRound.get(idx);
-            toCache.push({
-              index: idx,
-              messages: msgs,
-              ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
-            });
-          }
-          void putCachedRounds(sid, toCache);
-        }
+        const resolved = await fetchAndCacheRounds(sid, wanted);
+        if (!resolved) return false;
+        const { cached, orphanUpdatesByRound, batchUnresolvedOrphans } = resolved;
 
         // Only advance `loadedFromRound` over a contiguous suffix ending at `currentFrom - 1`
         // so we never skip over a missing round if a network call failed partway.
@@ -1200,7 +1190,7 @@ export function ChatView({
         }
       }
     },
-    [sessionId, agent, getClient, warmRoundsCache],
+    [sessionId, fetchAndCacheRounds, warmRoundsCache],
   );
 
   // Quietly prefetch one window of earlier rounds right after initial tail paint
@@ -1874,11 +1864,25 @@ export function ChatView({
       }
       if (singleText === '/export') {
         setComposerValue('');
-        if (loadedFromRound > 0) {
-          await loadRoundRange(0);
+        try {
+          const ok = await exportFullSessionToMarkdown(sessionId, {
+            title: sessionTitle,
+            cwd: workspaceCwd,
+            agentId: agent?.id ?? agentIdOverride,
+            getClient,
+            loadEarlierRounds: loadedFromRound > 0 ? () => loadRoundRange(0) : undefined,
+          });
+          showToast(
+            ok
+              ? { kind: 'success', message: isZh ? '已导出 Markdown' : 'Exported Markdown' }
+              : { kind: 'warning', message: isZh ? '会话暂无可导出的消息' : 'No messages to export' },
+          );
+        } catch {
+          showToast({
+            kind: 'error',
+            message: isZh ? '加载会话历史失败，无法导出' : 'Failed to load session history for export',
+          });
         }
-        exportSessionToMarkdown(sessionId, sessionTitle);
-        showToast({ kind: 'success', message: isZh ? '已导出 Markdown' : 'Exported Markdown' });
         return;
       }
       if (!isSubagent && singleText === '/new' && agent && workspaceCwd) {
@@ -1907,7 +1911,7 @@ export function ChatView({
         handlePromptSendError(capturedSid, blocks, prevLastAgent, err);
       });
     },
-    [sessionId, isSubagent, supportsFork, forkSession, setActiveSession, materializeDraftAndSend, focusComposerEnd, agent, workspaceCwd, sessionTitle, isZh, loadedFromRound, loadRoundRange, send, setComposerValue, syncScrollIntentOnSend, handlePromptSendError],
+    [sessionId, isSubagent, supportsFork, forkSession, setActiveSession, materializeDraftAndSend, focusComposerEnd, agent, agentIdOverride, getClient, workspaceCwd, sessionTitle, isZh, loadedFromRound, loadRoundRange, send, setComposerValue, syncScrollIntentOnSend, handlePromptSendError],
   );
 
   const handleComposerSteer = useCallback(

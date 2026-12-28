@@ -93,7 +93,7 @@ export function WorkbenchShell({
   onSidebarWidthChange,
   onActiveViewChange,
 }: WorkbenchShellProps) {
-  const { t } = useI18n();
+  const { t, i18n } = useI18n();
   const platform = usePlatform();
   const storeSessionId = useAcpStore((s) => s.activeSessionId);
   const resolvedSessionId = sessionId === undefined ? storeSessionId : sessionId;
@@ -144,56 +144,6 @@ export function WorkbenchShell({
   useSessionNotifications();
   useSessionSnapshotPersistence();
 
-  // Global keyboard shortcuts:
-  // - Mod+K: Command Palette (skip inside xterm so Ctrl+K still kills bash line!)
-  // - Mod+B: Toggle left sidebar rail (skip inside text inputs/xterm)
-  // - Ctrl+`: Toggle embedded terminal
-  // - Mod+Shift+F: Open workspace content search in right panel
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inXterm = Boolean(target?.closest?.('.xterm'));
-      const inEditable = Boolean(
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable),
-      );
-      const key = e.key.toLowerCase();
-
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && key === 'k') {
-        if (inXterm && e.ctrlKey && !e.metaKey) return;
-        e.preventDefault();
-        setGlobalPaletteOpen((v) => !v);
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && key === 'b') {
-        if (inXterm || inEditable) return;
-        e.preventDefault();
-        workbenchUiStore.getState().toggleSidebarCollapsed();
-        return;
-      }
-
-      if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
-        if (!platform.webTerminal) return;
-        e.preventDefault();
-        setCurrent(SIDEBAR_VIEW_SESSIONS);
-        workbenchUiStore.getState().toggleTerminal();
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && key === 'f') {
-        if (inXterm) return;
-        e.preventDefault();
-        setCurrent(SIDEBAR_VIEW_SESSIONS);
-        workbenchUiStore.getState().openRightPanel('search');
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [platform.webTerminal]);
-
   // Sync active workbench view into workbenchUiStore so background notifications
   // know when the user is away from the Sessions view (e.g. in Settings/Skills).
   // Also blur hidden controls & dismiss open overlays when leaving Sessions view.
@@ -238,6 +188,8 @@ export function WorkbenchShell({
   // as real menu items (accelerator owned by the OS), while on web they
   // fall back to a webview keydown listener. Either path routes to the
   // same handler, so the experience is identical across platforms.
+  const isZh = i18n?.language?.startsWith('zh') ?? false;
+  const hasWebTerminal = Boolean(platform.webTerminal);
   const actionBindings = useMemo(
     () => [
       {
@@ -261,8 +213,54 @@ export function WorkbenchShell({
         label: t('shortcuts.settings'),
         submenu: t('shortcuts.file'),
       },
+      {
+        id: 'command-palette',
+        shortcut: 'Mod+K',
+        allowInInput: true,
+        when: (e: KeyboardEvent) => {
+          const inXterm = Boolean((e.target as HTMLElement | null)?.closest?.('.xterm'));
+          return !(inXterm && e.ctrlKey && !e.metaKey);
+        },
+        handler: () => setGlobalPaletteOpen((v) => !v),
+        label: isZh ? '打开全局命令与文件面板' : 'Open Global Command & File Palette',
+        submenu: t('shortcuts.file'),
+      },
+      {
+        id: 'toggle-sidebar',
+        shortcut: 'Mod+B',
+        when: (e: KeyboardEvent) =>
+          !(e.target as HTMLElement | null)?.closest?.('.xterm'),
+        handler: () => workbenchUiStore.getState().toggleSidebarCollapsed(),
+        label: isZh ? '折叠 / 展开左侧侧边栏' : 'Toggle Left Sidebar Rail',
+        submenu: t('shortcuts.file'),
+      },
+      {
+        id: 'toggle-terminal',
+        shortcut: 'Ctrl+`',
+        allowInInput: true,
+        enabled: hasWebTerminal,
+        handler: () => {
+          setCurrent(SIDEBAR_VIEW_SESSIONS);
+          workbenchUiStore.getState().toggleTerminal();
+        },
+        label: isZh ? '切换内嵌终端面板' : 'Toggle Embedded Terminal',
+        submenu: t('shortcuts.file'),
+      },
+      {
+        id: 'search-workspace',
+        shortcut: 'Mod+Shift+F',
+        allowInInput: true,
+        when: (e: KeyboardEvent) =>
+          !(e.target as HTMLElement | null)?.closest?.('.xterm'),
+        handler: () => {
+          setCurrent(SIDEBAR_VIEW_SESSIONS);
+          workbenchUiStore.getState().openRightPanel('search');
+        },
+        label: isZh ? '打开全局代码内容搜索' : 'Search Workspace Content',
+        submenu: t('shortcuts.file'),
+      },
     ],
-    [t],
+    [t, isZh, hasWebTerminal],
   );
   useActions(actionBindings);
 

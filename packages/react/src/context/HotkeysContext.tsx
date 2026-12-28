@@ -459,6 +459,7 @@ export function useActions(bindings: ActionBinding[]): void {
       allowInInput: b.allowInInput,
       preventDefault: b.preventDefault,
       priority: b.priority,
+      when: b.when,
     }));
   }, [bindings, overrides]);
 

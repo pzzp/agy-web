@@ -334,7 +334,7 @@ export function resolveSessionLocalTask(
       | undefined;
     const tcCmd = normalizeCommandText(input?.CommandLine);
     const idMatches = idSet.has(tc.toolCallId);
-    const cmdMatches = Boolean(normCmd && tcCmd && (tcCmd === normCmd || tcCmd.startsWith(normCmd) || normCmd.startsWith(tcCmd)));
+    const cmdMatches = Boolean(normCmd && tcCmd && commandsOverlap(tcCmd, normCmd));
     if (idMatches || cmdMatches) {
       store.updateToolCall(sessionId, tc.toolCallId, {
         status: resolvedStatus === 'cancelled' ? 'failed' : 'completed',
@@ -378,7 +378,9 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     let tickCount = 0;
     let inFlight = false;
     let reqSeq = 0;
-    let pushActive = false;
+    let lastPushAt = 0;
+    const PUSH_FRESH_MS = 20_000;
+    const isPushFresh = () => lastPushAt > 0 && Date.now() - lastPushAt < PUSH_FRESH_MS;
     const staleStreamingMisses = new Map<string, number>();
 
     const reconcileStaleStreaming = (active: Record<string, HostSessionActivity>) => {
@@ -412,11 +414,11 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     };
 
     // Consume event-driven `_acp/activity_update` pushes over WebSocket directly.
-    // Once push updates are flowing, redundant 4s HTTP polling is suppressed and any
-    // task/subagent count change immediately bumps `runtimeRevisions` for open panes.
+    // While fresh push updates are flowing, redundant 4s HTTP polling is suppressed;
+    // if pushes go silent (e.g. WS disconnect/reconnect), HTTP polling resumes automatically.
     const unsubPush = subscribeHostActivity((pushed) => {
       if (cancelled) return;
-      pushActive = true;
+      lastPushAt = Date.now();
       const prevMap = sessionActivityStore.getState().bySession;
       const changedRuntimeIds: string[] = [];
       const allKeys = new Set([...Object.keys(prevMap), ...Object.keys(pushed)]);
@@ -447,7 +449,7 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
     }
 
     const poll = async () => {
-      if (inFlight || pushActive) return;
+      if (inFlight || isPushFresh()) return;
       // Poll every 4s when visible, and every 12s when hidden so background
       // task/subagent completions still trigger desktop notifications.
       if (typeof document !== 'undefined' && document.hidden && tickCount % 3 !== 0) {
@@ -460,7 +462,7 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       const startEpoch = sessionActivityStore.getState().epoch;
       try {
         const active = await fetcher(sessionIds);
-        if (cancelled || mySeq !== reqSeq || pushActive) return;
+        if (cancelled || mySeq !== reqSeq || isPushFresh()) return;
         // Skip overwriting if a local runtime/kill mutation landed while this poll was in flight.
         if (sessionActivityStore.getState().epoch !== startEpoch) return;
         sessionActivityStore.getState().replaceAll(active);

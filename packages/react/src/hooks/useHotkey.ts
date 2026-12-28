@@ -30,6 +30,7 @@ interface ResolvedHotkeyOptions {
   allowInInput: boolean;
   preventDefault: boolean;
   priority: number;
+  when?: (e: KeyboardEvent) => boolean;
 }
 
 const registry: RegistryEntry[] = [];
@@ -52,6 +53,7 @@ function dispatchKeyDown(e: KeyboardEvent): void {
   for (const entry of snapshot) {
     if (!entry.options.enabled) continue;
     if (!entry.options.allowInInput && isInputTarget(e)) continue;
+    if (entry.options.when && !entry.options.when(e)) continue;
     if (!matchShortcut(e, entry.parsed, entry.os)) continue;
     if (entry.options.preventDefault) e.preventDefault();
     entry.handler(e);
@@ -113,6 +115,8 @@ export interface UseHotkeyOptions {
   preventDefault?: boolean;
   /** Higher priority wins when specs collide. Default 0. */
   priority?: number;
+  /** Optional runtime predicate (e.g. skip inside `.xterm`); checked before matching/preventDefault. */
+  when?: (e: KeyboardEvent) => boolean;
 }
 
 function resolveOptions(options?: UseHotkeyOptions): ResolvedHotkeyOptions {
@@ -121,6 +125,7 @@ function resolveOptions(options?: UseHotkeyOptions): ResolvedHotkeyOptions {
     allowInInput: options?.allowInInput ?? false,
     preventDefault: options?.preventDefault ?? true,
     priority: options?.priority ?? 0,
+    when: options?.when,
   };
 }
 
@@ -149,13 +154,18 @@ export function useHotkey(
   }, []);
 
   const resolved = resolveOptions(options);
-  // Re-register when spec, os, or any option changes. Handler identity
-  // is intentionally excluded (ref-stabilized above).
-  const depsKey = `${spec}::${os ?? 'undefined'}::${resolved.enabled}::${resolved.allowInInput}::${resolved.preventDefault}::${resolved.priority}`;
+  const whenRef = useRef(options?.when);
+  whenRef.current = options?.when;
+  // Re-register when spec, os, or any option changes. Handler & predicate
+  // identities are ref-stabilized above.
+  const depsKey = `${spec}::${os ?? 'undefined'}::${resolved.enabled}::${resolved.allowInInput}::${resolved.preventDefault}::${resolved.priority}::${Boolean(options?.when)}`;
 
   useEffect(() => {
     if (!resolved.enabled) return;
-    return register(spec, stableHandler, os, resolved);
+    return register(spec, stableHandler, os, {
+      ...resolved,
+      when: whenRef.current ? (e) => whenRef.current?.(e) ?? true : undefined,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [depsKey]);
 }
@@ -181,7 +191,7 @@ export function useHotkeys(bindings: HotkeyBinding[]): void {
   const depsKey = bindings
     .map((b) => {
       const o = resolveOptions(b);
-      return `${b.spec}::${o.enabled}::${o.allowInInput}::${o.preventDefault}::${o.priority}`;
+      return `${b.spec}::${o.enabled}::${o.allowInInput}::${o.preventDefault}::${o.priority}::${Boolean(b.when)}`;
     })
     .join('||');
 
@@ -198,7 +208,12 @@ export function useHotkeys(bindings: HotkeyBinding[]): void {
             bindingsRef.current[idx]?.handler(e);
           },
           os,
-          o,
+          {
+            ...o,
+            when: b.when
+              ? (e) => bindingsRef.current[idx]?.when?.(e) ?? true
+              : undefined,
+          },
         ),
       );
     }

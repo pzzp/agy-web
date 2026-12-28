@@ -130,13 +130,22 @@ function enqueueMermaidRender(
   theme: 'light' | 'dark',
   renderId: string,
   code: string,
-): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
+  isCancelled: () => boolean,
+): Promise<string | null> {
+  return new Promise<string | null>((resolve, reject) => {
     mermaidRenderQueue = mermaidRenderQueue
       .catch(() => undefined)
       .then(async () => {
+        if (isCancelled()) {
+          resolve(null);
+          return;
+        }
         try {
           const m = await getMermaid(theme);
+          if (isCancelled()) {
+            resolve(null);
+            return;
+          }
           const result = await m.render(renderId, code);
           resolve(result.svg);
         } catch (err) {
@@ -181,9 +190,9 @@ function MermaidCodeBlock({ code }: { code: string }) {
     let cancelled = false;
     const renderId = `acp-mmd-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}-${++mermaidRenderSeq}`;
     const timer = window.setTimeout(() => {
-      void enqueueMermaidRender(theme, renderId, code.trim())
+      void enqueueMermaidRender(theme, renderId, code.trim(), () => cancelled)
         .then((renderedSvg) => {
-          if (!cancelled) {
+          if (!cancelled && renderedSvg !== null) {
             setSvg(renderedSvg);
             setRenderFailed(false);
             setChunkStale(false);

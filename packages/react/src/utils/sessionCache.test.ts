@@ -16,7 +16,8 @@ import {
 
 /** Minimal in-memory IDBFactory sufficient to exercise sessionCache.ts's IndexedDB code paths. */
 function createFakeIdbFactory(): IDBFactory {
-  const stores = new Map<string, Map<string, unknown>>();
+  const stores = new Map<string, Map<string, Record<string, unknown>>>();
+  const indexes = new Map<string, Map<string, string>>();
 
   function fireAsync(fn: () => void) {
     queueMicrotask(fn);
@@ -41,6 +42,85 @@ function createFakeIdbFactory(): IDBFactory {
     return req as unknown as IDBRequest<T>;
   }
 
+  function makeStoreProxy(name: string) {
+    let map = stores.get(name);
+    if (!map) {
+      map = new Map();
+      stores.set(name, map);
+    }
+    let idxMap = indexes.get(name);
+    if (!idxMap) {
+      idxMap = new Map();
+      indexes.set(name, idxMap);
+    }
+    return {
+      indexNames: {
+        contains: (idxName: string) => idxMap!.has(idxName),
+      },
+      createIndex: (idxName: string, keyPath: string) => {
+        idxMap!.set(idxName, keyPath);
+        return {} as IDBIndex;
+      },
+      get: (key: string) => makeReq(() => structuredClone(map!.get(key))),
+      getAll: () => makeReq(() => Array.from(map!.values()).map((v) => structuredClone(v))),
+      count: () => makeReq(() => map!.size),
+      put: (value: Record<string, unknown>) => {
+        const id = String(value.key ?? value.sessionId ?? '');
+        map!.set(id, structuredClone(value));
+        return makeReq(() => id);
+      },
+      delete: (key: string) => {
+        map!.delete(String(key));
+        return makeReq(() => undefined);
+      },
+      clear: () => {
+        map!.clear();
+        return makeReq(() => undefined);
+      },
+      index: (idxName: string) => {
+        const keyPath = idxMap!.get(idxName);
+        if (!keyPath) throw new Error(`Unknown index: ${idxName}`);
+        return {
+          openKeyCursor: (query?: unknown) => {
+            const entries = Array.from(map!.entries())
+              .map(([pk, val]) => ({ pk, idxVal: val[keyPath] }))
+              .filter(({ idxVal }) => (query === undefined ? true : idxVal === query))
+              .sort((a, b) => {
+                if (typeof a.idxVal === 'number' && typeof b.idxVal === 'number') {
+                  return a.idxVal - b.idxVal;
+                }
+                return String(a.idxVal ?? '').localeCompare(String(b.idxVal ?? ''));
+              });
+            let pos = 0;
+            const req: Record<string, unknown> = {
+              result: null,
+              error: null,
+              onsuccess: null,
+              onerror: null,
+            };
+            const advance = () => {
+              fireAsync(() => {
+                if (pos >= entries.length) {
+                  req.result = null;
+                } else {
+                  const cur = entries[pos++];
+                  req.result = {
+                    key: cur.idxVal,
+                    primaryKey: cur.pk,
+                    continue: () => advance(),
+                  };
+                }
+                if (typeof req.onsuccess === 'function') (req.onsuccess as () => void)();
+              });
+            };
+            advance();
+            return req as unknown as IDBRequest<IDBCursor | null>;
+          },
+        };
+      },
+    };
+  }
+
   function makeDb(): IDBDatabase {
     const db = {
       objectStoreNames: {
@@ -48,37 +128,17 @@ function createFakeIdbFactory(): IDBFactory {
       },
       createObjectStore: (name: string) => {
         if (!stores.has(name)) stores.set(name, new Map());
-        return {} as IDBObjectStore;
+        if (!indexes.has(name)) indexes.set(name, new Map());
+        return makeStoreProxy(name) as unknown as IDBObjectStore;
       },
       close: () => {},
       onversionchange: null,
       transaction: (storeName: string) => {
-        let map = stores.get(storeName);
-        if (!map) {
-          map = new Map();
-          stores.set(storeName, map);
-        }
         const tx: Record<string, unknown> = {
           oncomplete: null,
           onerror: null,
           onabort: null,
-          objectStore: () => ({
-            get: (key: string) => makeReq(() => structuredClone(map!.get(key))),
-            getAll: () => makeReq(() => Array.from(map!.values()).map((v) => structuredClone(v))),
-            put: (value: { key?: string; sessionId?: string }) => {
-              const id = value.key ?? value.sessionId ?? '';
-              map!.set(id, structuredClone(value));
-              return makeReq(() => id);
-            },
-            delete: (key: string) => {
-              map!.delete(key);
-              return makeReq(() => undefined);
-            },
-            clear: () => {
-              map!.clear();
-              return makeReq(() => undefined);
-            },
-          }),
+          objectStore: (name?: string) => makeStoreProxy(name ?? storeName),
         };
         setTimeout(() => {
           if (typeof tx.oncomplete === 'function') (tx.oncomplete as () => void)();
@@ -94,6 +154,9 @@ function createFakeIdbFactory(): IDBFactory {
       const db = makeDb();
       const req: Record<string, unknown> = {
         result: db,
+        transaction: {
+          objectStore: (name: string) => makeStoreProxy(name),
+        },
         error: null,
         onupgradeneeded: null,
         onsuccess: null,

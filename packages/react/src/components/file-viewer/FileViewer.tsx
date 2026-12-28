@@ -17,13 +17,12 @@ import {
   ZoomInOutlined,
   ZoomOutOutlined,
 } from '@ant-design/icons';
-import { fileViewerStore } from '@acp-components/core';
+import { acpStore, detectLanguage, fileViewerStore } from '@acp-components/core';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { gitDiffViewerStore } from '../../hooks/useGitDiffViewer';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import { openImageLightbox } from '../../hooks/useImageLightbox';
 import { showToast } from '../../hooks/useToast';
-import { acpStore } from '@acp-components/core';
 import { useCopy } from '../../hooks/useCopy';
 import { PlatformContext } from '../../context/PlatformContext';
 import { defineMonacoThemes, getMonacoTheme } from '../../utils/monacoTheme';
@@ -45,15 +44,8 @@ import styles from './file-viewer.module.scss';
 
 const EMPTY_DIRTY_CONTENTS: Record<string, string> = {};
 
-function guessLanguageFromPath(filePath: string): string {
-  const ext = filePath.toLowerCase().split('.').pop() ?? '';
-  const map: Record<string, string> = {
-    ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', mjs: 'javascript',
-    py: 'python', rs: 'rust', go: 'go', java: 'java', c: 'c', h: 'c', cc: 'cpp', cpp: 'cpp', hpp: 'cpp', cu: 'cpp',
-    json: 'json', yml: 'yaml', yaml: 'yaml', md: 'markdown', sh: 'shell', bash: 'shell',
-    css: 'css', scss: 'css', html: 'html', xml: 'xml', sql: 'sql',
-  };
-  return map[ext] ?? 'plaintext';
+function normalizeSlashes(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '');
 }
 
 const LANGUAGE_OPTIONS = [
@@ -137,11 +129,21 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const saveNoticeTimerRef = useRef<number | null>(null);
   const [imageZoom, setImageZoom] = useState<number>(1);
   const { copied: pathCopied, copy: copyPath } = useCopy();
   const activePathRef = useRef<string | null>(null);
   const isApplyingModelRef = useRef(false);
   const prevActiveFilePathRef = useRef<string | null>(activeFile?.path ?? null);
+
+  useEffect(() => {
+    return () => {
+      if (saveNoticeTimerRef.current !== null) {
+        window.clearTimeout(saveNoticeTimerRef.current);
+        saveNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Switch automatically into Diff tab whenever a new Git Diff is opened.
   useEffect(() => {
@@ -253,7 +255,11 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
       for (const f of openList) {
         if (isImagePath(f.path) || isPdfPath(f.path) || isVideoPath(f.path) || isAudioPath(f.path)) continue;
         if (changedFile && f.path !== changedFile) continue;
-        if (!changedFile && detail?.path && !f.path.startsWith(detail.path + '/')) continue;
+        if (!changedFile && detail?.path) {
+          const normDir = normalizeSlashes(detail.path);
+          const normFile = normalizeSlashes(f.path);
+          if (normFile !== normDir && !normFile.startsWith(normDir + '/')) continue;
+        }
         if (savingPathsRef.current.has(f.path)) continue; // Ignore self-triggered SSE echo during save
         if (storeState.dirtyContents?.[f.path] !== undefined) continue; // Keep unsaved user edits
         const seq = (fsReadSeqRef.current[f.path] ?? 0) + 1;
@@ -309,7 +315,13 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
         latestStore.setDirtyContent(path, currentLiveValue);
       }
       setSaveNotice(isZh ? '已保存' : 'Saved');
-      window.setTimeout(() => setSaveNotice(null), 1800);
+      if (saveNoticeTimerRef.current !== null) {
+        window.clearTimeout(saveNoticeTimerRef.current);
+      }
+      saveNoticeTimerRef.current = window.setTimeout(() => {
+        saveNoticeTimerRef.current = null;
+        setSaveNotice(null);
+      }, 1800);
     } catch (err) {
       setSaveNotice(err instanceof Error ? err.message : 'Save failed');
     } finally {
@@ -466,7 +478,7 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
       theme: getMonacoTheme(theme),
       padding: { top: 8 },
     });
-    const lang = guessLanguageFromPath(activeDiff.relPath);
+    const lang = detectLanguage(activeDiff.relPath);
     const originalModel = monaco.editor.createModel(activeDiff.original, lang);
     const modifiedModel = monaco.editor.createModel(activeDiff.modified, lang);
     diffEditor.setModel({ original: originalModel, modified: modifiedModel });
@@ -625,16 +637,48 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
     clearRevealLine,
   ]);
 
-  // Handle tab close (stop propagation & clean up unsaved dirty draft)
+  // Handle tab close (stop propagation & clean up unsaved dirty draft + cached per-path state)
   const closeTabClean = useCallback(
     (path: string) => {
       if (fileViewerStore.getState().dirtyContents?.[path] !== undefined) {
+        const name = path.replace(/\\/g, '/').split('/').pop();
         const msg = isZh
-          ? `文件 "${path.split('/').pop()}" 有未保存的改动，确定关闭并放弃修改吗？`
-          : `Discard unsaved changes to "${path.split('/').pop()}"?`;
+          ? `文件 "${name}" 有未保存的改动，确定关闭并放弃修改吗？`
+          : `Discard unsaved changes to "${name}"?`;
         if (typeof window !== 'undefined' && !window.confirm(msg)) return;
         fileViewerStore.getState().clearDirtyContent(path);
       }
+      const model = modelsMapRef.current.get(path);
+      if (model) {
+        if (currentModelPathRef.current === path && editorRef.current) {
+          if (emptyModelRef.current && !emptyModelRef.current.isDisposed()) {
+            editorRef.current.setModel(emptyModelRef.current);
+          }
+          currentModelPathRef.current = null;
+        }
+        if (!model.isDisposed()) model.dispose();
+        modelsMapRef.current.delete(path);
+      }
+      viewStatesRef.current.delete(path);
+      delete fsReadSeqRef.current[path];
+      setLanguageOverrides((prev) => {
+        if (!(path in prev)) return prev;
+        const next = { ...prev };
+        delete next[path];
+        return next;
+      });
+      setMarkdownSourceMode((prev) => {
+        if (!(path in prev)) return prev;
+        const next = { ...prev };
+        delete next[path];
+        return next;
+      });
+      setCsvSourceMode((prev) => {
+        if (!(path in prev)) return prev;
+        const next = { ...prev };
+        delete next[path];
+        return next;
+      });
       closeFile(path);
     },
     [isZh, closeFile],
@@ -817,7 +861,7 @@ export function FileViewer({ className, expanded, onToggleExpand }: FileViewerPr
                       ? `L${startLineNumber}`
                       : `L${startLineNumber}-L${endLineNumber}`;
                   const snippet = activeSel.model.getValueInRange(activeSel.sel).slice(0, 1200);
-                  const lang = guessLanguageFromPath(activeDiff.relPath);
+                  const lang = detectLanguage(activeDiff.relPath);
                   promptText = isZh
                     ? `关于 \`${activeDiff.relPath}:${lineRef}\` 的变更：\n\`\`\`${lang}\n${snippet}\n\`\`\`\n`
                     : `Regarding \`${activeDiff.relPath}:${lineRef}\`:\n\`\`\`${lang}\n${snippet}\n\`\`\`\n`;

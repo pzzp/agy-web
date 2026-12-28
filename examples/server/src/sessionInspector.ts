@@ -783,14 +783,14 @@ async function readLastTranscriptEntry(transcriptPath: string): Promise<Transcri
  * 3. Hard `agy acp` process lifetime boundary (`agentStartedAtMs`)
  * 4. Cached positional tail check of the subagent's own `transcript.jsonl`
  */
-async function inspectSessionSubagents(
-  sessionId: string,
-  liveTaskSessions: ReadonlySet<string>,
-  agentStartedAtMs: number | null,
-  agentPid?: number | null,
-): Promise<SessionSubagentInfo[]> {
-  if (!isSafeSessionId(sessionId)) return [];
-  syncDismissScope(agentPid);
+async function loadCachedSubagentDescriptors(sessionId: string): Promise<{
+  descriptors: CachedSubagentDescriptor[];
+  dirChanged: boolean;
+  subagentsDir: string;
+}> {
+  if (!isSafeSessionId(sessionId)) {
+    return { descriptors: [], dirChanged: false, subagentsDir: '' };
+  }
   const subagentsDir = join(getBrainRoot(), sessionId, '.system_generated', 'subagents');
 
   let dirStat;
@@ -798,7 +798,7 @@ async function inspectSessionSubagents(
     dirStat = await stat(subagentsDir);
   } catch {
     subagentDirCache.delete(sessionId);
-    return [];
+    return { descriptors: [], dirChanged: false, subagentsDir };
   }
 
   let dirCache = subagentDirCache.get(sessionId);
@@ -809,7 +809,7 @@ async function inspectSessionSubagents(
       names = await readdir(subagentsDir);
     } catch {
       subagentDirCache.delete(sessionId);
-      return [];
+      return { descriptors: [], dirChanged: false, subagentsDir };
     }
     const jsonNames = new Set(names.filter((n) => n.endsWith('.json')));
     const prevEntries = dirCache?.dirPath === subagentsDir ? dirCache.entries : new Map<string, CachedSubagentDescriptor>();
@@ -892,7 +892,22 @@ async function inspectSessionSubagents(
     dirCache!.lastAccess = Date.now();
   }
 
-  const descriptors = Array.from(dirCache!.entries.values());
+  return {
+    descriptors: Array.from(dirCache!.entries.values()),
+    dirChanged,
+    subagentsDir,
+  };
+}
+
+async function inspectSessionSubagents(
+  sessionId: string,
+  liveTaskSessions: ReadonlySet<string>,
+  agentStartedAtMs: number | null,
+  agentPid?: number | null,
+): Promise<SessionSubagentInfo[]> {
+  if (!isSafeSessionId(sessionId)) return [];
+  syncDismissScope(agentPid);
+  const { descriptors, dirChanged, subagentsDir } = await loadCachedSubagentDescriptors(sessionId);
   if (descriptors.length === 0) return [];
 
   const cutoff = agentStartedAtMs !== null ? agentStartedAtMs - LIFETIME_CLOCK_SKEW_MS : null;
@@ -2171,6 +2186,8 @@ export async function searchSessionsTranscripts(
   const safeIds = Array.from(new Set(sessionIds.filter(isSafeSessionId))).slice(0, 80);
   const hits: SessionSearchHit[] = [];
 
+  const MAX_FULL_READ_BYTES = 4 * 1024 * 1024;
+  const MAX_STREAM_SEARCH_BYTES = 64 * 1024 * 1024;
   const CONCURRENCY = 5;
   let nextIdx = 0;
 
@@ -2178,25 +2195,24 @@ export async function searchSessionsTranscripts(
     while (nextIdx < safeIds.length) {
       const sid = safeIds[nextIdx++];
       const transcriptPath = join(getBrainRoot(), sid, '.system_generated', 'logs', 'transcript.jsonl');
-      let raw: string;
+      let fileSize = 0;
       try {
         const info = await stat(transcriptPath);
-        if (!info.isFile() || info.size === 0 || info.size > 4 * 1024 * 1024) continue;
-        raw = await readFile(transcriptPath, 'utf-8');
+        if (!info.isFile() || info.size === 0 || info.size > MAX_STREAM_SEARCH_BYTES) continue;
+        fileSize = info.size;
       } catch {
         continue;
       }
 
       const canRawPrecheck = !/["\\\n\r\t]/.test(q);
-      if (canRawPrecheck && !raw.toLowerCase().includes(q)) continue;
-
       let count = 0;
       let firstSnippet = '';
-      for (const line of raw.split('\n')) {
-        if (!line.trim()) continue;
-        if (canRawPrecheck && !line.toLowerCase().includes(q)) continue;
+
+      const scanLine = (line: string): boolean => {
+        if (!line.trim()) return false;
+        if (canRawPrecheck && !line.toLowerCase().includes(q)) return false;
         const text = extractSearchableTextFromLine(line);
-        if (!text) continue;
+        if (!text) return false;
         const textLower = text.toLowerCase();
         let idx = textLower.indexOf(q);
         while (idx !== -1 && count < 50) {
@@ -2207,7 +2223,33 @@ export async function searchSessionsTranscripts(
           }
           idx = textLower.indexOf(q, idx + q.length);
         }
-        if (count >= 50) break;
+        return count >= 50;
+      };
+
+      if (fileSize <= MAX_FULL_READ_BYTES) {
+        let raw: string;
+        try {
+          raw = await readFile(transcriptPath, 'utf-8');
+        } catch {
+          continue;
+        }
+        if (canRawPrecheck && !raw.toLowerCase().includes(q)) continue;
+        for (const line of raw.split('\n')) {
+          if (scanLine(line)) break;
+        }
+      } else {
+        const stream = createReadStream(transcriptPath, { encoding: 'utf-8' });
+        const rl = createInterface({ input: stream, crlfDelay: Infinity });
+        try {
+          for await (const line of rl) {
+            if (scanLine(line)) break;
+          }
+        } catch {
+          // Ignore stream read errors
+        } finally {
+          rl.close();
+          stream.destroy();
+        }
       }
 
       if (count > 0) {
@@ -2324,28 +2366,12 @@ async function readActiveRules(cwd?: string): Promise<ActiveRuleFileInfo[]> {
 
 async function loadSubagentRoleMap(sessionId: string): Promise<Map<string, string>> {
   const map = new Map<string, string>();
-  if (!isSafeSessionId(sessionId)) return map;
-  const subagentsDir = join(getBrainRoot(), sessionId, '.system_generated', 'subagents');
-  let names: string[];
-  try {
-    names = await readdir(subagentsDir);
-  } catch {
-    return map;
+  const { descriptors } = await loadCachedSubagentDescriptors(sessionId);
+  for (const desc of descriptors) {
+    if (desc.childId && desc.role) {
+      map.set(desc.childId, desc.role);
+    }
   }
-  await Promise.all(
-    names
-      .filter((n) => n.endsWith('.json'))
-      .map(async (name) => {
-        try {
-          const meta = JSON.parse(await readFile(join(subagentsDir, name), 'utf-8')) as SubagentDescriptorFile;
-          const id = meta.conversationId?.trim();
-          const role = meta.subagentDescriptor?.role?.trim();
-          if (id && role) map.set(id, role);
-        } catch {
-          // Ignore malformed descriptor
-        }
-      }),
-  );
   return map;
 }
 

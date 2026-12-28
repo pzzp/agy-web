@@ -432,10 +432,12 @@ type ChangesScope = HostGitDiffScope | 'commits';
 function ChangesTabBody({
   cwd,
   sessionId,
+  active,
   onNavigate,
 }: {
   cwd: string | null;
   sessionId?: SessionId | null;
+  active: boolean;
   onNavigate?: (path: string, line?: number | null) => void;
 }) {
   const { i18n } = useI18n();
@@ -464,6 +466,9 @@ function ChangesTabBody({
   const commitFilesSeqRef = useRef<Record<string, number>>({});
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const dirtyWhileInactiveRef = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!cwd || !git) return;
@@ -525,14 +530,32 @@ function ChangesTabBody({
     }
   }, [scope, refreshCommits]);
 
+  useEffect(() => {
+    if (!active) return;
+    if (dirtyWhileInactiveRef.current) {
+      dirtyWhileInactiveRef.current = false;
+      void refresh();
+    }
+  }, [active, refresh]);
+
   // Auto-refresh on fs-changed events (debounced 500ms) and when streaming finishes.
+  // Skip background git status calls while the Changes tab is hidden; mark dirty
+  // so reopening the tab triggers a single fresh read.
   useEffect(() => {
     if (!cwd || !git) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const onFsChanged = () => {
+      if (!activeRef.current) {
+        dirtyWhileInactiveRef.current = true;
+        return;
+      }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        void refresh();
+        if (activeRef.current) {
+          void refresh();
+        } else {
+          dirtyWhileInactiveRef.current = true;
+        }
       }, 500);
     };
     window.addEventListener('acp:fs-changed', onFsChanged);
@@ -545,7 +568,11 @@ function ChangesTabBody({
   const prevStreamingRef = useRef(isStreaming);
   useEffect(() => {
     if (prevStreamingRef.current && !isStreaming) {
-      void refresh();
+      if (activeRef.current) {
+        void refresh();
+      } else {
+        dirtyWhileInactiveRef.current = true;
+      }
     }
     prevStreamingRef.current = isStreaming;
   }, [isStreaming, refresh]);
@@ -681,21 +708,27 @@ function ChangesTabBody({
   };
 
   const handleRevert = async (file: HostGitChangedFile) => {
-    if (!cwd || !git) return;
+    const capturedCwd = cwd;
+    if (!capturedCwd || !git) return;
     setReverting(file.relPath);
     try {
-      await git.revertFile(cwd, file.relPath);
+      await git.revertFile(capturedCwd, file.relPath);
+      if (cwdRef.current !== capturedCwd) return;
       setConfirmRevert(null);
-      if (gitDiffViewerStore.getState().activeDiff?.relPath === file.relPath) {
+      const diff = gitDiffViewerStore.getState().activeDiff;
+      if (diff?.relPath === file.relPath && (!diff.cwd || diff.cwd === capturedCwd)) {
         gitDiffViewerStore.getState().closeDiff();
       }
       await refresh();
       showToast({ kind: 'info', message: isZh ? `已撤销 ${file.relPath}` : `Reverted ${file.relPath}` });
     } catch (err) {
+      if (cwdRef.current !== capturedCwd) return;
       console.error('Revert failed:', err);
       showToast({ kind: 'error', message: isZh ? '撤销失败' : 'Revert failed' });
     } finally {
-      setReverting(null);
+      if (cwdRef.current === capturedCwd) {
+        setReverting(null);
+      }
     }
   };
 
@@ -1469,7 +1502,7 @@ export function SessionPanel({
         id: SESSION_VIEW_TAB_CHANGES,
         label: isZh ? '变更' : 'Changes',
         icon: <DiffOutlined />,
-        content: <ChangesTabBody cwd={cwd} sessionId={sessionId} onNavigate={resolvedNavigate} />,
+        content: null,
       });
     }
     if (hasArtifacts) {
@@ -1485,17 +1518,11 @@ export function SessionPanel({
         id: SESSION_VIEW_TAB_SEARCH,
         label: isZh ? '搜索' : 'Search',
         icon: <FileSearchOutlined />,
-        content: (
-          <SearchTabBody
-            cwd={cwd}
-            active={activeId === SESSION_VIEW_TAB_SEARCH}
-            onNavigate={resolvedNavigate}
-          />
-        ),
+        content: null,
       });
     }
     return [...builtins, ...(tabs ?? [])];
-  }, [showFilesTab, hasGit, hasArtifacts, hasSearch, isZh, tabs, cwd, sessionId, resolvedNavigate, t, activeId]);
+  }, [showFilesTab, hasGit, hasArtifacts, hasSearch, isZh, tabs, cwd, sessionId, resolvedNavigate, t]);
 
   useEffect(() => {
     if (allTabs.length === 0) return;
@@ -1651,15 +1678,35 @@ export function SessionPanel({
         >
           {allTabs
             .filter((tab) => visitedTabs.has(tab.id) || tab.id === activeId)
-            .map((tab) => (
-              <div
-                key={tab.id}
-                className={styles.acpSessionPanelTabPane}
-                style={{ display: tab.id === activeId ? 'flex' : 'none' }}
-              >
-                {tab.content}
-              </div>
-            ))}
+            .map((tab) => {
+              const isTabActive = tab.id === activeId;
+              const body =
+                tab.id === SESSION_VIEW_TAB_CHANGES ? (
+                  <ChangesTabBody
+                    cwd={cwd}
+                    sessionId={sessionId}
+                    active={isTabActive}
+                    onNavigate={resolvedNavigate}
+                  />
+                ) : tab.id === SESSION_VIEW_TAB_SEARCH ? (
+                  <SearchTabBody
+                    cwd={cwd}
+                    active={isTabActive}
+                    onNavigate={resolvedNavigate}
+                  />
+                ) : (
+                  tab.content
+                );
+              return (
+                <div
+                  key={tab.id}
+                  className={styles.acpSessionPanelTabPane}
+                  style={{ display: isTabActive ? 'flex' : 'none' }}
+                >
+                  {body}
+                </div>
+              );
+            })}
         </div>
       </section>
     </>

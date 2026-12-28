@@ -168,10 +168,6 @@ describe('WebTerminalPanel CWD, shell selection, auto-close on exit & resize gua
     }
     document.cookie = 'acp_term_shell=; max-age=0; path=/';
     workbenchUiStore.setState({
-      terminalOpen: false,
-      terminalMounted: false,
-      terminalTabs: [],
-      activeTerminalTabId: null,
       sessionTerminals: {},
       mountedTerminalSessions: [],
       terminalShell: '',

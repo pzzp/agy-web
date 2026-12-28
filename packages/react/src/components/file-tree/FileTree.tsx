@@ -349,7 +349,8 @@ const FileTreeRow = memo(function FileTreeRow({
             onClick={() => {
               const normCwd = workspaceCwd ? workspaceCwd.replace(/[/\\]+$/, '') : '';
               const rel =
-                normCwd && node.path.startsWith(normCwd + '/')
+                normCwd &&
+                (node.path.startsWith(normCwd + '/') || node.path.startsWith(normCwd + '\\'))
                   ? node.path.slice(normCwd.length + 1)
                   : node.path;
               const activeSid = acpStore.getState().activeSessionId;

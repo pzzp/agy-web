@@ -45,7 +45,10 @@ export function useSessionNotifications(): void {
       const suffix = activeLabel
         ? `${activeLabel} — ${baseTitleRef.current}`
         : baseTitleRef.current;
-      document.title = badgePrefixRef.current ? `${badgePrefixRef.current} ${suffix}` : suffix;
+      const nextTitle = badgePrefixRef.current ? `${badgePrefixRef.current} ${suffix}` : suffix;
+      if (document.title !== nextTitle) {
+        document.title = nextTitle;
+      }
     };
 
     const labels = isZh

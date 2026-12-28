@@ -1,4 +1,4 @@
-import React, { createContext, useContext } from 'react';
+import React, { createContext, useContext, useMemo } from 'react';
 
 export interface FileNavigationContextValue {
   onNavigateFile?: (path: string, line?: number | null) => void;
@@ -12,8 +12,9 @@ export function FileNavigationProvider({
   cwd,
   children,
 }: FileNavigationContextValue & { children: React.ReactNode }) {
+  const value = useMemo(() => ({ onNavigateFile, cwd }), [onNavigateFile, cwd]);
   return (
-    <FileNavigationContext.Provider value={{ onNavigateFile, cwd }}>
+    <FileNavigationContext.Provider value={value}>
       {children}
     </FileNavigationContext.Provider>
   );

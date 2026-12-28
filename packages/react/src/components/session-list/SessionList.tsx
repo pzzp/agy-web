@@ -35,6 +35,7 @@ import { useAcpStore } from '../../hooks/useAcpStore';
 import { useWorkspaces } from '../../hooks/useWorkspaces';
 import { usePlatform } from '../../context/PlatformContext';
 import type { HostSessionSearchHit } from '../../context/PlatformContext';
+import { useAcpContext } from '../../context/AcpContext';
 import { useI18n } from '../../i18n';
 import { Dropdown } from '../dropdown';
 import { DirectoryPickerModal } from '../directory-picker/DirectoryPickerModal';
@@ -42,7 +43,7 @@ import type { SessionMeta, WorkspaceState } from '@acp-components/core';
 import type { SessionId } from '@acp-components/core';
 import { getAgentName } from '../../utils/agentName';
 import { createDraftSession, discardDraftSession, isDraftSessionId } from '../../utils/draftSessions';
-import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { exportFullSessionToMarkdown } from '../../utils/exportSession';
 import { readUiPref, writeUiPref } from '../../utils/uiPrefs';
 import { SESSION_DRAG_MIME, SESSION_ORDER_DRAG_MIME, WORKSPACE_DRAG_MIME } from '../../constants';
 import styles from './session-list.module.scss';
@@ -147,12 +148,11 @@ function compareSearchedSessions(
   return compareSessions(a, b, pinnedOrderMap, orderMap);
 }
 
-function getSessionStatusSnapshot(sessionId: SessionId): SessionStatusType {
-  const data = sessionStore.getState().sessions.get(sessionId);
-  const act = sessionActivityStore.getState().bySession[sessionId];
-  const hasPendingElicitation = elicitationStore
-    .getState()
-    .pending.some((item) => item.sessionId === sessionId);
+function computeSessionStatus(
+  data: { isStreaming: boolean; isLoadingHistory: boolean; pendingPermissions: readonly unknown[]; subagents: ReadonlyMap<string, { state?: { state?: string } | null }> } | undefined,
+  act: { pendingPermission?: boolean; activePrompt?: boolean; runningTasks?: number; runningSubagents?: number } | undefined,
+  hasPendingElicitation: boolean,
+): SessionStatusType {
   if ((data && data.pendingPermissions.length > 0) || hasPendingElicitation || act?.pendingPermission) {
     return 'needs-action';
   }
@@ -160,12 +160,22 @@ function getSessionStatusSnapshot(sessionId: SessionId): SessionStatusType {
     return 'running';
   }
   if (data && !data.isLoadingHistory) {
-    const hasActiveNativeSub = Array.from(data.subagents.values()).some(
-      (sub) => sub.state?.state === 'running' || sub.state?.state === 'requires_action',
-    );
-    if (hasActiveNativeSub) return 'running';
+    for (const sub of data.subagents.values()) {
+      if (sub.state?.state === 'running' || sub.state?.state === 'requires_action') {
+        return 'running';
+      }
+    }
   }
   return null;
+}
+
+function getSessionStatusSnapshot(sessionId: SessionId): SessionStatusType {
+  const data = sessionStore.getState().sessions.get(sessionId);
+  const act = sessionActivityStore.getState().bySession[sessionId];
+  const hasPendingElicitation = elicitationStore
+    .getState()
+    .pending.some((item) => item.sessionId === sessionId);
+  return computeSessionStatus(data, act, hasPendingElicitation);
 }
 
 function useSessionStatus(sessionId: SessionId): {
@@ -175,19 +185,7 @@ function useSessionStatus(sessionId: SessionId): {
 } {
   const ref = useRef<SessionStatusType>(null);
   const storeStatus = useStore(sessionStore, (s) => {
-    const data = s.sessions.get(sessionId);
-    if (!data) return null;
-    let next: SessionStatusType = null;
-    if (data.pendingPermissions.length > 0) {
-      next = 'needs-action';
-    } else if (data.isStreaming) {
-      next = 'running';
-    } else if (!data.isLoadingHistory) {
-      const hasActiveNativeSub = Array.from(data.subagents.values()).some(
-        (sub) => sub.state?.state === 'running' || sub.state?.state === 'requires_action',
-      );
-      if (hasActiveNativeSub) next = 'running';
-    }
+    const next = computeSessionStatus(s.sessions.get(sessionId), undefined, false);
     if (next === ref.current) return ref.current;
     ref.current = next;
     return next;
@@ -299,8 +297,9 @@ function SessionItem({
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const platform = usePlatform();
+  const { getClient } = useAcpContext();
   const formatTime = useFormatTime();
-  const { selectSession, loadSession, deleteSession, forkSession, setActiveSession } = useSessions();
+  const { selectSession, deleteSession, forkSession, setActiveSession } = useSessions();
   const { type: status, runningTasks, runningSubagents } = useSessionStatus(session.id);
   const statusTitle = useMemo(() => {
     if (!status) return undefined;
@@ -385,19 +384,19 @@ function SessionItem({
 
   const handleExportMarkdown = async () => {
     try {
-      const existing = sessionStore.getState().sessions.get(session.id);
-      if (!existing || existing.messages.length === 0) {
-        await loadSession(session.id, session.cwd);
-      }
-      const loaded = sessionStore.getState().sessions.get(session.id);
-      if (!loaded || loaded.messages.length === 0) {
+      const ok = await exportFullSessionToMarkdown(session.id, {
+        title: displayTitle,
+        cwd: session.cwd,
+        agentId: session.agentId,
+        getClient,
+      });
+      if (!ok) {
         showToast({
           kind: 'warning',
           message: isZh ? '会话暂无可导出的消息' : 'No messages to export',
         });
         return;
       }
-      exportSessionToMarkdown(session.id, displayTitle);
       showToast({
         kind: 'success',
         message: isZh ? '已导出 Markdown' : 'Exported Markdown',
@@ -796,7 +795,10 @@ function WorkspaceGroup({
   const isFiltered = Boolean(searchQuery.trim() || activeOnly);
   const effectiveCollapsed = collapsed && !isFiltered;
 
-  const sessions = Array.from(workspace.sessions.values());
+  const sessions = useMemo(
+    () => Array.from(workspace.sessions.values()),
+    [workspace.sessions],
+  );
 
   // Filter by search (fuzzy title/id/cwd + optional full-text hits), active-only
   // toggle & archive mode, then sort by search relevance or manual zone order.
