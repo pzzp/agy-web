@@ -39,7 +39,10 @@ export type {
   ReconnectAgentOptions,
 } from './provider';
 export { isUserVisibleContent } from './utils/content';
-export { materializeUpdatesToMessages } from './utils/replayUpdates';
+export {
+  materializeUpdatesToMessages,
+  reconcileRoundToolCallPatches,
+} from './utils/replayUpdates';
 export {
   INITIAL_TAIL_ROUNDS,
   clientSupportsWindowedHistory,
@@ -64,7 +67,7 @@ export {
   logout,
   authenticateWithEnv,
 } from './actions/sessions';
-export type { CreateSessionOptions } from './actions/sessions';
+export type { CreateSessionOptions, FetchHistoricalRoundsOptions } from './actions/sessions';
 export {
   sendPrompt,
   cancelPrompt,

@@ -83,6 +83,52 @@ export function applyToolCallPatchesToMessages(
   return anyMsgChanged ? nextMessages : (messages as Message[]);
 }
 
+/**
+ * Reconcile cross-round `tool_call_update` patches across a map of historical
+ * rounds from newest to oldest, seeded with any already-known patches from
+ * newer rounds (e.g. `sessionStore.orphanedToolCallUpdates`).
+ *
+ * Updates `roundsByIndex` in place when a round's messages are patched and
+ * returns the remaining unresolved patches targeting rounds earlier than this
+ * set (with newer updates always taking precedence over older ones).
+ */
+export function reconcileRoundToolCallPatches(
+  roundsByIndex: Map<number, Message[]>,
+  orphanUpdatesByRound: ReadonlyMap<
+    number,
+    ReadonlyArray<readonly [string, Partial<ToolCallState>]>
+  >,
+  newerOrphans?: ReadonlyMap<string, Partial<ToolCallState>>,
+): Map<string, Partial<ToolCallState>> {
+  const pending = new Map<string, Partial<ToolCallState>>();
+  if (newerOrphans) {
+    for (const [id, patch] of newerOrphans) {
+      pending.set(id, { ...patch });
+    }
+  }
+  const descIndices = Array.from(roundsByIndex.keys()).sort((a, b) => b - a);
+  for (const idx of descIndices) {
+    const msgs = roundsByIndex.get(idx);
+    if (msgs && pending.size > 0) {
+      const patched = applyToolCallPatchesToMessages(msgs, pending);
+      if (patched !== msgs) {
+        roundsByIndex.set(idx, patched);
+      }
+    }
+    const roundOrphans = orphanUpdatesByRound.get(idx);
+    if (roundOrphans) {
+      for (const [id, olderPatch] of roundOrphans) {
+        const newerPatch = pending.get(id);
+        pending.set(
+          id,
+          newerPatch ? mergeToolCallPatch(olderPatch, newerPatch) : { ...olderPatch },
+        );
+      }
+    }
+  }
+  return pending;
+}
+
 export interface MaterializeUpdatesOptions {
   /**
    * Optional collector for `tool_call_update` patches whose creating `tool_call`

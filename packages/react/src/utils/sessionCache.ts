@@ -17,7 +17,7 @@ const DB_VERSION = 2;
 const STORE_NAME = 'snapshots';
 const ROUNDS_STORE_NAME = 'rounds';
 const SNAPSHOT_SCHEMA_VERSION = 2;
-const ROUND_SCHEMA_VERSION = 1;
+const ROUND_SCHEMA_VERSION = 2;
 
 /** Maximum number of recently active sessions retained in IndexedDB (LRU). */
 export const MAX_CACHED_SESSIONS = 20;
@@ -36,6 +36,7 @@ export interface CachedRoundRecord {
   sessionId: SessionId;
   roundIndex: number;
   messages: Message[];
+  orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
   savedAt: number;
 }
 
@@ -199,6 +200,11 @@ function isValidCachedRound(value: unknown): value is CachedRoundRecord {
   );
 }
 
+export interface GetCachedRoundsOptions {
+  /** Optional collector populated with each cached round's cross-round `tool_call_update` patches. */
+  orphanUpdatesByRound?: Map<number, Array<[string, Partial<ToolCallState>]>>;
+}
+
 /**
  * Look up cached immutable historical rounds for `sessionId` from IndexedDB.
  * Returns a map from round index to cached `Message[]` for all local hits.
@@ -206,6 +212,7 @@ function isValidCachedRound(value: unknown): value is CachedRoundRecord {
 export async function getCachedRounds(
   sessionId: SessionId,
   indices: number[],
+  options?: GetCachedRoundsOptions,
 ): Promise<Map<number, Message[]>> {
   const hits = new Map<number, Message[]>();
   if (!sessionId || sessionId.startsWith('draft:') || indices.length === 0) return hits;
@@ -229,6 +236,13 @@ export async function getCachedRounds(
         !hasUnsettledToolCall(rec.messages)
       ) {
         hits.set(idx, rec.messages);
+        if (
+          options?.orphanUpdatesByRound &&
+          Array.isArray(rec.orphanToolCallUpdates) &&
+          rec.orphanToolCallUpdates.length > 0
+        ) {
+          options.orphanUpdatesByRound.set(idx, rec.orphanToolCallUpdates);
+        }
       }
     }
   } catch {
@@ -243,7 +257,11 @@ export async function getCachedRounds(
  */
 export async function putCachedRounds(
   sessionId: SessionId,
-  rounds: Array<{ index: number; messages: Message[] }>,
+  rounds: Array<{
+    index: number;
+    messages: Message[];
+    orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
+  }>,
 ): Promise<void> {
   if (!sessionId || sessionId.startsWith('draft:') || rounds.length === 0) return;
   const now = Date.now();
@@ -263,6 +281,9 @@ export async function putCachedRounds(
       sessionId,
       roundIndex: r.index,
       messages: r.messages,
+      ...(r.orphanToolCallUpdates && r.orphanToolCallUpdates.length > 0
+        ? { orphanToolCallUpdates: r.orphanToolCallUpdates }
+        : {}),
       savedAt: now,
     };
     try {

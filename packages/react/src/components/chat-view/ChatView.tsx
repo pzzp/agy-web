@@ -77,10 +77,12 @@ import {
   fetchHistoricalRounds,
   fileViewerStore,
   findWorkspaceBySession,
+  reconcileRoundToolCallPatches,
   sendPrompt,
   sessionStore,
   setSessionConfigOption,
 } from '@acp-components/core';
+import type { ToolCallState } from '@acp-components/core';
 import { getCachedRounds, putCachedRounds } from '../../utils/sessionCache';
 import {
   createDraftSession,
@@ -990,14 +992,38 @@ export function ChatView({
 
       const task = (async () => {
         try {
-          const cached = await getCachedRounds(sid, wanted);
+          const orphanUpdatesByRound = new Map<
+            number,
+            Array<[string, Partial<ToolCallState>]>
+          >();
+          const cached = await getCachedRounds(sid, wanted, { orphanUpdatesByRound });
           const missing = wanted.filter((idx) => !cached.has(idx));
           if (missing.length === 0) return;
-          const fetched = await fetchHistoricalRounds(client, sid, missing);
+          const fetched = await fetchHistoricalRounds(client, sid, missing, {
+            orphanUpdatesByRound,
+          });
           if (fetched.size > 0) {
-            const toCache: Array<{ index: number; messages: Message[] }> = [];
             for (const [idx, msgs] of fetched) {
-              toCache.push({ index: idx, messages: msgs });
+              cached.set(idx, msgs);
+            }
+            const storeOrphans = sessionStore.getState().sessions.get(sid)?.orphanedToolCallUpdates;
+            if (orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)) {
+              reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans);
+            }
+            const toCache: Array<{
+              index: number;
+              messages: Message[];
+              orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
+            }> = [];
+            for (const idx of fetched.keys()) {
+              const msgs = cached.get(idx);
+              if (!msgs) continue;
+              const orphans = orphanUpdatesByRound.get(idx);
+              toCache.push({
+                index: idx,
+                messages: msgs,
+                ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
+              });
             }
             await putCachedRounds(sid, toCache);
           }
@@ -1047,21 +1073,51 @@ export function ChatView({
         const wanted: number[] = [];
         for (let i = target; i < currentFrom; i++) wanted.push(i);
 
-        const cached = await getCachedRounds(sid, wanted);
+        const orphanUpdatesByRound = new Map<
+          number,
+          Array<[string, Partial<ToolCallState>]>
+        >();
+        const cached = await getCachedRounds(sid, wanted, { orphanUpdatesByRound });
         const missing = wanted.filter((idx) => !cached.has(idx));
 
+        let fetchedIndices: number[] = [];
         if (missing.length > 0) {
           const client = agent ? getClient(agent.id) : null;
           if (!client) return false;
-          const fetched = await fetchHistoricalRounds(client, sid, missing);
+          const fetched = await fetchHistoricalRounds(client, sid, missing, {
+            orphanUpdatesByRound,
+          });
           if (fetched.size > 0) {
-            const toCache: Array<{ index: number; messages: Message[] }> = [];
+            fetchedIndices = Array.from(fetched.keys());
             for (const [idx, msgs] of fetched) {
               cached.set(idx, msgs);
-              toCache.push({ index: idx, messages: msgs });
             }
-            void putCachedRounds(sid, toCache);
           }
+        }
+
+        const storeOrphans = sessionStore.getState().sessions.get(sid)?.orphanedToolCallUpdates;
+        const batchUnresolvedOrphans =
+          orphanUpdatesByRound.size > 0 || (storeOrphans && storeOrphans.size > 0)
+            ? reconcileRoundToolCallPatches(cached, orphanUpdatesByRound, storeOrphans)
+            : undefined;
+
+        if (fetchedIndices.length > 0) {
+          const toCache: Array<{
+            index: number;
+            messages: Message[];
+            orphanToolCallUpdates?: Array<[string, Partial<ToolCallState>]>;
+          }> = [];
+          for (const idx of fetchedIndices) {
+            const msgs = cached.get(idx);
+            if (!msgs) continue;
+            const orphans = orphanUpdatesByRound.get(idx);
+            toCache.push({
+              index: idx,
+              messages: msgs,
+              ...(orphans && orphans.length > 0 ? { orphanToolCallUpdates: orphans } : {}),
+            });
+          }
+          void putCachedRounds(sid, toCache);
         }
 
         // Only advance `loadedFromRound` over a contiguous suffix ending at `currentFrom - 1`
@@ -1078,6 +1134,15 @@ export function ChatView({
           const msgs = cached.get(i);
           if (msgs) toPrepend.push(...msgs);
         }
+        let unresolvedOrphans = batchUnresolvedOrphans;
+        if (effectiveTarget > target && orphanUpdatesByRound.size > 0) {
+          const prependedRounds = new Map<number, Message[]>();
+          for (let i = effectiveTarget; i < currentFrom; i++) {
+            const msgs = cached.get(i);
+            if (msgs) prependedRounds.set(i, msgs);
+          }
+          unresolvedOrphans = reconcileRoundToolCallPatches(prependedRounds, orphanUpdatesByRound);
+        }
 
         // Capture exact visual anchor right before state commit so the viewport
         // stays pixel-locked across variable-height prepends.
@@ -1092,7 +1157,9 @@ export function ChatView({
           }
         }
 
-        sessionStore.getState().prependHistoricalMessages(sid, toPrepend, effectiveTarget);
+        sessionStore
+          .getState()
+          .prependHistoricalMessages(sid, toPrepend, effectiveTarget, unresolvedOrphans);
 
         // Proactively warm the NEXT batch into IndexedDB in the background so
         // continued upward scrolling hits local cache with zero wait.

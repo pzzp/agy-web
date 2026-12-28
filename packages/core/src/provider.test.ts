@@ -1580,4 +1580,57 @@ describe('createAcpProvider — reconnect sync cursor & idempotent user echo', (
 
     provider.destroy();
   });
+
+  it('buffers orphan tool_call_update during tail history load so earlier prepended rounds settle', async () => {
+    const { provider, client } = await makeProvider();
+    sessionStore.getState().resetSessionForReload(SID, { isLoadingHistory: true });
+
+    // Tail round 508 contains only the closing `tool_call_update` for a command started in round 507.
+    emitWithSync(
+      client,
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_507',
+        status: 'completed',
+      },
+      { epoch: 'ep1', generation: 1, seq: 10 },
+    );
+    await vi.advanceTimersByTimeAsync(20);
+
+    sessionStore.getState().setWindowedHistoryMeta(SID, { turnIndex: [], loadedFromRound: 508 });
+    sessionStore.getState().setIsLoadingHistory(SID, false);
+
+    // Prepending round 507 with `in_progress` tool call must be healed to `completed`.
+    sessionStore.getState().prependHistoricalMessages(
+      SID,
+      [
+        {
+          id: 'hist-r507-tc',
+          role: 'agent',
+          timestamp: 0,
+          parts: [
+            {
+              type: 'tool_calls',
+              toolCalls: [
+                {
+                  toolCallId: 'call_507',
+                  title: 'Build LLVM',
+                  kind: 'execute',
+                  status: 'in_progress',
+                  content: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      507,
+    );
+
+    const sess = sessionStore.getState().sessions.get(SID)!;
+    expect(sess.pendingToolCalls.get('call_507')?.status).toBe('completed');
+    expect(sess.orphanedToolCallUpdates.size).toBe(0);
+
+    provider.destroy();
+  });
 });

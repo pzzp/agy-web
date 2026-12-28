@@ -727,8 +727,8 @@ function setupSessionUpdateHandler(client: AcpClient, agentId?: string): () => v
         const existing = snapshot.pendingToolCalls.get(toolCallId);
         const patch = toolCallPatch(update.toolCall);
         if (update.patchMetadata && patch._meta !== undefined) patch._meta = mergeMetadata(existing?._meta, patch._meta);
-        if (existing) store.updateToolCall(sessionId, toolCallId, patch);
-        else if (update.create) store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
+        if (existing || !update.create) store.updateToolCall(sessionId, toolCallId, patch);
+        else store.upsertToolCall(sessionId, { title: 'Tool call', kind: 'other', status: 'pending', content: [], ...patch, toolCallId });
         const stepPlan = extractStepsPlan(update.toolCall);
         if (stepPlan) {
           const prevPlan = sessionStore.getState().sessions.get(sessionId)?.plan ?? [];

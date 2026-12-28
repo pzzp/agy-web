@@ -67,6 +67,7 @@ export interface SessionStoreState {
     sessionId: SessionId,
     messages: Message[],
     newLoadedFromRound: number,
+    extraOrphanToolCallUpdates?: ReadonlyMap<string, Partial<ToolCallState>>,
   ) => void;
   hydrateSessionSnapshot: (sessionId: SessionId, snapshot: SessionSnapshotData) => boolean;
   setForegroundState: (sessionId: SessionId, state: ForegroundState, error?: string | null) => void;
@@ -940,7 +941,12 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       return { sessions: next };
     }),
 
-  prependHistoricalMessages: (sessionId, messages, newLoadedFromRound) =>
+  prependHistoricalMessages: (
+    sessionId,
+    messages,
+    newLoadedFromRound,
+    extraOrphanToolCallUpdates,
+  ) =>
     set((s) => {
       const data = s.sessions.get(sessionId);
       if (!data) return s;
@@ -953,7 +959,7 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
       if (uniqueNew.length > 0 && data.orphanedToolCallUpdates.size > 0) {
         const remaining = new Map(data.orphanedToolCallUpdates);
         const patched = applyToolCallPatchesToMessages(uniqueNew, remaining);
-        if (patched !== uniqueNew) {
+        if (patched !== uniqueNew || remaining.size !== data.orphanedToolCallUpdates.size) {
           uniqueNew = patched;
           orphanedToolCallUpdates = remaining;
         }
@@ -972,6 +978,25 @@ export const sessionStore = createStore<SessionStoreState>((set) => ({
             }
           }
         }
+      }
+      if (targetFrom === 0) {
+        if (orphanedToolCallUpdates.size > 0) {
+          orphanedToolCallUpdates = new Map();
+        }
+      } else if (extraOrphanToolCallUpdates && extraOrphanToolCallUpdates.size > 0) {
+        let nextOrphans = orphanedToolCallUpdates;
+        for (const [id, olderPatch] of extraOrphanToolCallUpdates) {
+          if (pendingToolCalls.has(id)) continue;
+          if (nextOrphans === data.orphanedToolCallUpdates) {
+            nextOrphans = new Map(data.orphanedToolCallUpdates);
+          }
+          const newerPatch = nextOrphans.get(id);
+          nextOrphans.set(
+            id,
+            newerPatch ? mergeToolCallPatch(olderPatch, newerPatch) : { ...olderPatch },
+          );
+        }
+        orphanedToolCallUpdates = nextOrphans;
       }
 
       const next = new Map(s.sessions);

@@ -2,7 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { sessionStore } from '../store/sessionStore';
 import { fetchHistoricalRounds } from '../actions/sessions';
 import type { AcpClient } from '../client/AcpClient';
-import { applyToolCallPatchesToMessages, materializeUpdatesToMessages } from './replayUpdates';
+import {
+  applyToolCallPatchesToMessages,
+  materializeUpdatesToMessages,
+  reconcileRoundToolCallPatches,
+} from './replayUpdates';
 
 describe('materializeUpdatesToMessages', () => {
   it('reconstructs user image+text, thought, merged agent text, tool call updates, and notices', () => {
@@ -237,5 +241,89 @@ describe('materializeUpdatesToMessages', () => {
     );
     expect(patched[0].parts[0].type === 'tool_calls' && patched[0].parts[0].toolCalls[0].status).toBe('failed');
     expect(patches.size).toBe(0);
+  });
+
+  it('preserves newest status precedence and propagates cross-batch orphan patches to earlier rounds', () => {
+    const sid = 'sess-cross-batch-tc';
+    sessionStore.getState().resetSessionForReload(sid);
+    sessionStore.getState().setWindowedHistoryMeta(sid, { turnIndex: [], loadedFromRound: 508 });
+
+    // Tail round 508 already finalized `call_501` as `completed`.
+    sessionStore.getState().updateToolCall(sid, 'call_501', { status: 'completed' });
+
+    // Batch [502..503] contains an older intermediate `in_progress` update for `call_501`
+    // in round 502 plus a `failed` update for `call_500` in round 503.
+    const r502Orphans = new Map<string, Partial<import('../types').ToolCallState>>();
+    const r502Msgs = materializeUpdatesToMessages(
+      [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'R502' } },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_501',
+          status: 'in_progress',
+          title: 'Intermediate title',
+        },
+      ],
+      'hist-r502',
+      { orphanToolCallUpdates: r502Orphans },
+    );
+    const r503Orphans = new Map<string, Partial<import('../types').ToolCallState>>();
+    const r503Msgs = materializeUpdatesToMessages(
+      [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'R503' } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'call_500', status: 'failed' },
+      ],
+      'hist-r503',
+      { orphanToolCallUpdates: r503Orphans },
+    );
+
+    const batchRounds = new Map([
+      [502, r502Msgs],
+      [503, r503Msgs],
+    ]);
+    const orphanByRound = new Map([
+      [502, Array.from(r502Orphans.entries())],
+      [503, Array.from(r503Orphans.entries())],
+    ]);
+    const storeOrphans = sessionStore.getState().sessions.get(sid)!.orphanedToolCallUpdates;
+    const unresolved = reconcileRoundToolCallPatches(batchRounds, orphanByRound, storeOrphans);
+
+    // Newer `completed` status from tail wins over older `in_progress` intermediate update,
+    // while retaining non-conflicting fields like `title`.
+    expect(unresolved.get('call_501')).toMatchObject({
+      status: 'completed',
+      title: 'Intermediate title',
+    });
+    expect(unresolved.get('call_500')).toMatchObject({ status: 'failed' });
+
+    sessionStore.getState().prependHistoricalMessages(sid, [...r502Msgs, ...r503Msgs], 502, unresolved);
+
+    // Next scroll batch loads rounds 500 and 501; both must heal cleanly.
+    const earlierMsgs = materializeUpdatesToMessages(
+      [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'R500' } },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_500',
+          kind: 'execute',
+          title: 'Cmd 500',
+          status: 'in_progress',
+        },
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'R501' } },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_501',
+          kind: 'execute',
+          title: 'Cmd 501',
+          status: 'in_progress',
+        },
+      ],
+      'hist-r500-501',
+    );
+    sessionStore.getState().prependHistoricalMessages(sid, earlierMsgs, 500);
+    const data = sessionStore.getState().sessions.get(sid)!;
+    expect(data.pendingToolCalls.get('call_500')?.status).toBe('failed');
+    expect(data.pendingToolCalls.get('call_501')?.status).toBe('completed');
+    expect(data.orphanedToolCallUpdates.size).toBe(0);
   });
 });

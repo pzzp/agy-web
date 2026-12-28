@@ -294,4 +294,60 @@ describe('sessionCache (IndexedDB snapshot persistence)', () => {
     expect(hits.has(506)).toBe(true);
     expect(hits.has(507)).toBe(false);
   });
+
+  it('persists per-round orphanToolCallUpdates so cached rounds still heal earlier fetched rounds', async () => {
+    await putCachedRounds('sess-orphans', [
+      {
+        index: 190,
+        messages: [makeMessage('r190-u', 'Follow-up after failed deploy')],
+        orphanToolCallUpdates: [['call_189', { status: 'failed' }]],
+      },
+    ]);
+
+    const orphanUpdatesByRound = new Map<
+      number,
+      Array<[string, Partial<import('@acp-components/core').ToolCallState>]>
+    >();
+    const hits = await getCachedRounds('sess-orphans', [189, 190], { orphanUpdatesByRound });
+    expect(hits.has(189)).toBe(false);
+    expect(hits.has(190)).toBe(true);
+    expect(orphanUpdatesByRound.get(190)).toEqual([['call_189', { status: 'failed' }]]);
+  });
+
+  it('ignores legacy v1 cached round records missing cross-round orphan metadata', async () => {
+    const idb = createFakeIdbFactory();
+    setSessionCacheIdbFactoryForTests(idb);
+    // Seed a legacy schema v1 round record directly into IndexedDB.
+    const legacyDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = idb.open('acp-session-cache-v1', 2);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('snapshots')) {
+          db.createObjectStore('snapshots', { keyPath: 'sessionId' });
+        }
+        if (!db.objectStoreNames.contains('rounds')) {
+          db.createObjectStore('rounds', { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = legacyDb.transaction('rounds', 'readwrite');
+      tx.objectStore('rounds').put({
+        key: 'sess-legacy:190',
+        version: 1,
+        sessionId: 'sess-legacy',
+        roundIndex: 190,
+        messages: [makeMessage('r190-old', 'Legacy v1 round')],
+        savedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    legacyDb.close();
+
+    const hits = await getCachedRounds('sess-legacy', [190]);
+    expect(hits.size).toBe(0);
+  });
 });
