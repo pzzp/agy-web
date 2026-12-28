@@ -92,6 +92,12 @@ function parseCookies(header: string | null): Record<string, string> {
   return out;
 }
 
+function relativeToAppRoot(pathname: string, target: string): string {
+  const depth = (pathname.replace(/^\/+/, '').match(/\//g) ?? []).length;
+  const prefix = depth === 0 ? './' : '../'.repeat(depth);
+  return `${prefix}${target}`;
+}
+
 function renderLoginHtml(errorMsg?: string): string {
   return `<!doctype html>
 <html lang="en">
@@ -110,7 +116,7 @@ function renderLoginHtml(errorMsg?: string): string {
 </style>
 </head>
 <body>
-  <form class="card" method="get" action="/__login">
+  <form class="card" method="get" action="./__login">
     <h1>AGY Web</h1>
     <p>Unofficial Web UI for Google Antigravity</p>
     ${errorMsg ? `<div class="err">${errorMsg}</div>` : ''}
@@ -412,7 +418,7 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
             return new Response(null, {
               status: 302,
               headers: {
-                Location: '/',
+                Location: './',
                 'Set-Cookie': `${AUTH_COOKIE_NAME}=${encodeURIComponent(requiredAuthToken)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`,
               },
             });
@@ -432,7 +438,10 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
         if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) {
           return jsonRes({ error: 'Authentication required' }, 401, true);
         }
-        return new Response(null, { status: 302, headers: { Location: '/__login' } });
+        return new Response(null, {
+          status: 302,
+          headers: { Location: relativeToAppRoot(url.pathname, '__login') },
+        });
       }
 
       if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
