@@ -4,6 +4,11 @@
   height: 100%;
   overflow: hidden;
   background: var(--acp-color-bg-primary);
+  --acp-chat-gutter: 32px;
+
+  @media (max-width: 768px) {
+    --acp-chat-gutter: 16px;
+  }
 }
 
 // ── Header ──────────────────────────────────────────────────────────────
@@ -47,7 +52,7 @@
 .acp-virtuoso-item {
   display: flex;
   justify-content: center;
-  padding: 0 20px 36px;
+  padding: 0 var(--acp-chat-gutter) 36px;
 }
 
 .acp-virtuoso-header {
@@ -59,7 +64,7 @@
   display: flex;
   flex-direction: column;
   gap: 24px;
-  max-width: 860px;
+  max-width: var(--acp-chat-max-width, 1280px);
   width: 100%;
 }
 
@@ -256,10 +261,10 @@
 
 // ── Chat Bottom ─────────────────────────────────────────────────────────
 .acp-chat-bottom {
-  max-width: 900px;
+  max-width: calc(var(--acp-chat-max-width, 1280px) + var(--acp-chat-gutter) * 2);
   width: 100%;
   margin: 0 auto;
-  padding: 6px 20px 10px;
+  padding: 6px var(--acp-chat-gutter) 10px;
 }
 
 // ── Queued messages (pending prompts shown above the composer) ──────────
@@ -567,7 +572,7 @@
 // ── Async Running Commands / Background Tasks Bar ───────────────────────
 .acp-async-tasks-bar {
   width: 100%;
-  max-width: 860px;
+  max-width: var(--acp-chat-max-width, 1280px);
   margin: 0 auto 6px;
   border: 1px solid var(--acp-color-border-subtle);
   border-radius: var(--acp-radius-sm);
@@ -866,9 +871,9 @@
 }
 
 .acp-virtuoso-footer {
-  max-width: var(--acp-chat-max-width, 860px);
+  max-width: calc(var(--acp-chat-max-width, 1280px) + var(--acp-chat-gutter) * 2);
   margin: 0 auto;
-  padding: 6px 20px 16px;
+  padding: 6px var(--acp-chat-gutter) 16px;
 }
 
 .acp-virtuoso-footer-spacer {
@@ -898,9 +903,9 @@
 
 // ── Collapsible Internal Events (compaction, agent messages, active rules) ──
 .acp-system-rules-wrap {
-  max-width: var(--acp-chat-max-width, 860px);
+  max-width: calc(var(--acp-chat-max-width, 1280px) + var(--acp-chat-gutter) * 2);
   margin: 0 auto;
-  padding: 10px 20px 2px;
+  padding: 10px var(--acp-chat-gutter) 2px;
 }
 
 .acp-internal-event {
