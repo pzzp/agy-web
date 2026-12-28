@@ -77,23 +77,42 @@ test('partitionCachedUpdatesIntoRounds splits rounds, preserves image+text group
       sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: 'Got it!' },
     }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'state_update',
+      state: 'idle',
+      stopReason: 'end_turn',
+    }),
+    // Round 4: abnormally ended round (stopReason !== 'end_turn')
+    makeLineEntry(sid, {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Interrupted turn' },
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Partial output' },
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'state_update',
+      state: 'idle',
+      stopReason: 'cancelled',
+    }),
   ];
 
   const { rounds, turnIndex, tailMetaEntries } = partitionCachedUpdatesIntoRounds(entries);
 
-  assert.equal(rounds.length, 4);
-  assert.equal(turnIndex.length, 4);
+  assert.equal(rounds.length, 5);
+  assert.equal(turnIndex.length, 5);
 
   assert.deepEqual(turnIndex[0], {
     index: 0,
     userPreview: 'First question with image',
     agentPreview: 'First',
   });
+  // Failed tool call alone must NOT mark the round as hasError
   assert.deepEqual(turnIndex[1], {
     index: 1,
     userPreview: 'Run failing build',
     agentPreview: 'Run build',
-    hasError: true,
   });
   assert.deepEqual(turnIndex[2], {
     index: 2,
@@ -105,9 +124,15 @@ test('partitionCachedUpdatesIntoRounds splits rounds, preserves image+text group
     userPreview: 'Corrected prompt',
     agentPreview: 'Got it!',
   });
+  assert.deepEqual(turnIndex[4], {
+    index: 4,
+    userPreview: 'Interrupted turn',
+    agentPreview: 'Partial output',
+    hasError: true,
+  });
 
-  // Only latest usage_update + available_commands_update should be in tailMetaEntries
-  assert.equal(tailMetaEntries.length, 2);
+  // Latest usage_update, available_commands_update, and state_update should be in tailMetaEntries
+  assert.equal(tailMetaEntries.length, 3);
   const parsedMeta = tailMetaEntries.map((e) => JSON.parse(e.line).params.update);
   assert.equal(parsedMeta.find((u) => u.sessionUpdate === 'usage_update').used, 500);
   assert.ok(parsedMeta.some((u) => u.sessionUpdate === 'available_commands_update'));

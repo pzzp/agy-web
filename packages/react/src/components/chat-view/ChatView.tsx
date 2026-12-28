@@ -905,7 +905,7 @@ export function ChatView({
           index: i,
           userPreview: localEntry.userPreview || serverEntry?.userPreview || '',
           agentPreview: localEntry.agentPreview || serverEntry?.agentPreview || '',
-          hasError: localEntry.hasError || serverEntry?.hasError,
+          hasError: localEntry.hasError,
         });
       } else if (serverEntry) {
         merged.push({ ...serverEntry, index: i });

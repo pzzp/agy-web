@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useRef, useMemo, useState, useEffect } from 'react';
+import React, { useCallback, useContext, useRef, useMemo, useState, useEffect, useSyncExternalStore } from 'react';
 import {
   FileTextOutlined,
   FolderOutlined,
@@ -9,6 +9,9 @@ import {
   InboxOutlined,
   MessageOutlined,
   RightOutlined,
+  HistoryOutlined,
+  DeleteOutlined,
+  UploadOutlined,
 } from '@ant-design/icons';
 import type { ContentBlock, AvailableCommand, PromptCapabilities, SessionId } from '@acp-components/core';
 import { acpStore } from '@acp-components/core';
@@ -16,10 +19,22 @@ import { PlatformContext } from '../../context/PlatformContext';
 import type { HostSearchFileEntry } from '../../context/PlatformContext';
 import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
 import {
+  createAttachedFile,
   getSessionAttachments,
   setSessionAttachments,
   type ComposerAttachedFile,
 } from '../../hooks/useComposerStorage';
+import {
+  clearAttachmentHistory,
+  getAttachmentHistorySnapshot,
+  historyEntryToFile,
+  hydrateAttachmentHistory,
+  recordSentAttachments,
+  removeAttachmentHistoryItem,
+  subscribeAttachmentHistory,
+  type AttachmentHistoryEntry,
+  type AttachmentSource,
+} from '../../utils/attachmentHistory';
 import { showToast } from '../../hooks/useToast';
 import { FILE_DRAG_MIME } from '../../constants';
 import {
@@ -131,6 +146,17 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatRelativeTime(timestampMs: number, isZh: boolean): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return isZh ? '刚刚' : 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return isZh ? `${diffMin}分钟前` : `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return isZh ? `${diffHr}小时前` : `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return isZh ? `${diffDay}天前` : `${diffDay}d ago`;
 }
 
 async function fileToBase64(file: File): Promise<string> {
@@ -329,7 +355,46 @@ export function ChatComposer({
   const [mentionResults, setMentionResults] = useState<HostSearchFileEntry[]>([]);
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
   const [mentionLoading, setMentionLoading] = useState(false);
+  const [showAttachHistory, setShowAttachHistory] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'image' | 'file'>('all');
+  const attachGroupRef = useRef<HTMLDivElement>(null);
+  const historyPopoverRef = useRef<HTMLDivElement>(null);
   const lastEscTimeRef = useRef<number>(0);
+
+  const attachmentHistory = useSyncExternalStore(
+    subscribeAttachmentHistory,
+    getAttachmentHistorySnapshot,
+    getAttachmentHistorySnapshot,
+  );
+
+  useEffect(() => {
+    void hydrateAttachmentHistory();
+  }, []);
+
+  useEffect(() => {
+    if (!showAttachHistory) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (historyPopoverRef.current?.contains(target) || attachGroupRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setShowAttachHistory(false);
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowAttachHistory(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [showAttachHistory]);
 
   // Synchronously swap isolated attachments when switching sessions so
   // Session A's attachments never leak into Session B.
@@ -339,6 +404,7 @@ export function ChatComposer({
     setIsDragOver(false);
     setPaletteSuppressed(false);
     setMentionSuppressed(false);
+    setShowAttachHistory(false);
   }
 
   const setAttachedFiles = useCallback(
@@ -554,28 +620,87 @@ export function ChatComposer({
     [value, commandState, onChange]
   );
 
+  const removeSentAttachments = useCallback(
+    (capturedSessionId: SessionId | null | undefined, sentIds: Set<string>) => {
+      if (sentIds.size === 0) return;
+      const remaining = getSessionAttachments(capturedSessionId).filter((af) => !sentIds.has(af.id));
+      setSessionAttachments(capturedSessionId, remaining);
+      if (sessionIdRef.current === capturedSessionId) {
+        setAttachedFilesState((prev) => prev.filter((af) => !sentIds.has(af.id)));
+      }
+    },
+    [],
+  );
+
+  const restoreSentAttachments = useCallback(
+    (capturedSessionId: SessionId | null | undefined, sentFiles: AttachedFile[]) => {
+      if (sentFiles.length === 0) return;
+      const currentCached = getSessionAttachments(capturedSessionId);
+      const cachedIds = new Set(currentCached.map((af) => af.id));
+      const mergedCached = [
+        ...sentFiles.filter((af) => !cachedIds.has(af.id)),
+        ...currentCached,
+      ];
+      setSessionAttachments(capturedSessionId, mergedCached);
+      if (sessionIdRef.current === capturedSessionId) {
+        setAttachedFilesState((prev) => {
+          const prevIds = new Set(prev.map((af) => af.id));
+          return [...sentFiles.filter((af) => !prevIds.has(af.id)), ...prev];
+        });
+      }
+    },
+    [],
+  );
+
   const sendText = useCallback(
     async (text: string) => {
       if ((!text.trim() && attachedFiles.length === 0) || disabled) return;
       const capturedSessionId = sessionIdRef.current;
       const sentFiles = attachedFiles;
-      const blocks = await buildContentBlocks(text, sentFiles, promptCapabilities, {
-        workspaceCwd,
-        uploadFile: uploadFileFn,
-      });
-      const result = await onSend(blocks);
-      if (result === false) return;
+      const sentIds = new Set(sentFiles.map((af) => af.id));
+      setShowAttachHistory(false);
+      // Clear sent chips immediately by stable id so async preview/upload work
+      // cannot leave stale attachments behind or trigger duplicate sends.
+      removeSentAttachments(capturedSessionId, sentIds);
+      let blocks: ContentBlock[];
+      let result: void | boolean;
+      try {
+        blocks = await buildContentBlocks(text, sentFiles, promptCapabilities, {
+          workspaceCwd,
+          uploadFile: uploadFileFn,
+        });
+        result = await onSend(blocks);
+      } catch (err) {
+        restoreSentAttachments(capturedSessionId, sentFiles);
+        throw err;
+      }
+      if (result === false) {
+        restoreSentAttachments(capturedSessionId, sentFiles);
+        return;
+      }
       if (sentFiles.length > 0) {
-        const sentSet = new Set(sentFiles);
-        const remaining = getSessionAttachments(capturedSessionId).filter((af) => !sentSet.has(af));
-        setSessionAttachments(capturedSessionId, remaining);
-        if (sessionIdRef.current === capturedSessionId) {
-          setAttachedFilesState((prev) => prev.filter((af) => !sentSet.has(af)));
-        }
+        void recordSentAttachments(
+          sentFiles.map((af) => ({
+            file: af.file,
+            source: af.source ?? 'upload',
+            previewUrl: af.previewUrl,
+            sessionId: capturedSessionId,
+          })),
+        );
       }
       onSent?.(text);
     },
-    [disabled, attachedFiles, onSend, promptCapabilities, workspaceCwd, uploadFileFn, onSent]
+    [
+      disabled,
+      attachedFiles,
+      removeSentAttachments,
+      restoreSentAttachments,
+      onSend,
+      promptCapabilities,
+      workspaceCwd,
+      uploadFileFn,
+      onSent,
+    ],
   );
 
   const handleSend = useCallback(async () => {
@@ -588,30 +713,57 @@ export function ChatComposer({
     const hasInput = value.trim().length > 0 || sentFiles.length > 0;
     if (!hasInput && queuedCount === 0) return;
     const capturedSessionId = sessionIdRef.current;
-    const blocks = hasInput
-      ? await buildContentBlocks(value, sentFiles, promptCapabilities, {
-          workspaceCwd,
-          uploadFile: uploadFileFn,
-        })
-      : [];
-    if (onSteer) {
-      await onSteer(blocks);
-    } else if (hasInput) {
-      const result = await onSend(blocks);
-      if (result === false) return;
+    const sentIds = new Set(sentFiles.map((af) => af.id));
+    setShowAttachHistory(false);
+    removeSentAttachments(capturedSessionId, sentIds);
+    let blocks: ContentBlock[];
+    try {
+      blocks = hasInput
+        ? await buildContentBlocks(value, sentFiles, promptCapabilities, {
+            workspaceCwd,
+            uploadFile: uploadFileFn,
+          })
+        : [];
+      if (onSteer) {
+        await onSteer(blocks);
+      } else if (hasInput) {
+        const result = await onSend(blocks);
+        if (result === false) {
+          restoreSentAttachments(capturedSessionId, sentFiles);
+          return;
+        }
+      }
+    } catch (err) {
+      restoreSentAttachments(capturedSessionId, sentFiles);
+      throw err;
     }
     if (sentFiles.length > 0) {
-      const sentSet = new Set(sentFiles);
-      const remaining = getSessionAttachments(capturedSessionId).filter((af) => !sentSet.has(af));
-      setSessionAttachments(capturedSessionId, remaining);
-      if (sessionIdRef.current === capturedSessionId) {
-        setAttachedFilesState((prev) => prev.filter((af) => !sentSet.has(af)));
-      }
+      void recordSentAttachments(
+        sentFiles.map((af) => ({
+          file: af.file,
+          source: af.source ?? 'upload',
+          previewUrl: af.previewUrl,
+          sessionId: capturedSessionId,
+        })),
+      );
     }
     if (hasInput) {
       onSent?.(value);
     }
-  }, [disabled, value, attachedFiles, queuedCount, promptCapabilities, workspaceCwd, uploadFileFn, onSteer, onSend, onSent]);
+  }, [
+    disabled,
+    value,
+    attachedFiles,
+    queuedCount,
+    removeSentAttachments,
+    restoreSentAttachments,
+    promptCapabilities,
+    workspaceCwd,
+    uploadFileFn,
+    onSteer,
+    onSend,
+    onSent,
+  ]);
 
   useEffect(() => {
     if (!steerTriggerRef) return;
@@ -764,45 +916,51 @@ export function ChatComposer({
     autoResize();
   }, [value, autoResize]);
 
-  // Reusable attachment path shared by the file input, drag-and-drop, and paste.
-  const addFiles = useCallback((files: File[]) => {
-    if (files.length === 0) return;
-    const capturedSessionId = sessionIdRef.current;
-    const newEntries: AttachedFile[] = files.map((file) => ({
-      file,
-      previewUrl: null,
-    }));
-    setAttachedFiles((prev) => [...prev, ...newEntries]);
+  // Reusable attachment path shared by the file input, drag-and-drop, paste, and history re-attach.
+  const addFiles = useCallback(
+    (
+      files: File[],
+      source: AttachmentSource = 'upload',
+      precomputedPreviews?: ReadonlyMap<File, string | null>,
+    ) => {
+      if (files.length === 0) return;
+      const capturedSessionId = sessionIdRef.current;
+      const newEntries: AttachedFile[] = files.map((file) =>
+        createAttachedFile(file, source, precomputedPreviews?.get(file) ?? null),
+      );
+      setAttachedFiles((prev) => [...prev, ...newEntries]);
 
-    // Generate previews for image files asynchronously.
-    for (const entry of newEntries) {
-      if (entry.file.type.startsWith('image/')) {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const previewUrl = reader.result as string;
-          if (capturedSessionId) {
-            const cached = getSessionAttachments(capturedSessionId);
-            if (cached.length > 0) {
-              setSessionAttachments(
-                capturedSessionId,
-                cached.map((af) =>
-                  af.file === entry.file ? { ...af, previewUrl } : af,
-                ),
+      // Generate previews for image files asynchronously, updating strictly by
+      // entry id so already-sent/removed items are never resurrected.
+      for (const entry of newEntries) {
+        if (entry.file.type.startsWith('image/') && !entry.previewUrl) {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const previewUrl = reader.result as string;
+            const updated: AttachedFile = { ...entry, previewUrl };
+            if (capturedSessionId) {
+              const cached = getSessionAttachments(capturedSessionId);
+              if (cached.some((af) => af.id === entry.id)) {
+                setSessionAttachments(
+                  capturedSessionId,
+                  cached.map((af) => (af.id === entry.id ? updated : af)),
+                );
+              }
+            }
+            if (sessionIdRef.current === capturedSessionId) {
+              setAttachedFilesState((prev) =>
+                prev.some((af) => af.id === entry.id)
+                  ? prev.map((af) => (af.id === entry.id ? updated : af))
+                  : prev,
               );
             }
-          }
-          if (sessionIdRef.current === capturedSessionId) {
-            setAttachedFilesState((prev) =>
-              prev.map((af) =>
-                af.file === entry.file ? { ...af, previewUrl } : af
-              )
-            );
-          }
-        };
-        reader.readAsDataURL(entry.file);
+          };
+          reader.readAsDataURL(entry.file);
+        }
       }
-    }
-  }, [setAttachedFiles]);
+    },
+    [setAttachedFiles],
+  );
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     if (disabled) return;
@@ -874,24 +1032,51 @@ export function ChatComposer({
     }
     if (files.length > 0) {
       e.preventDefault();
-      addFiles(files);
+      addFiles(files, 'paste');
     }
   }, [disabled, addFiles]);
 
   const handleAttachClick = useCallback(() => {
+    setShowAttachHistory(false);
     fileInputRef.current?.click();
   }, []);
 
   const handleFilesChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
-    addFiles(files);
+    addFiles(files, 'upload');
     // Reset input so the same file can be re-selected.
     e.target.value = '';
   }, [addFiles]);
 
-  const handleRemoveFile = useCallback((index: number) => {
-    setAttachedFiles((prev) => prev.filter((_, i) => i !== index));
+  const handleReattachHistoryItem = useCallback(
+    (entry: AttachmentHistoryEntry) => {
+      const file = historyEntryToFile(entry);
+      const previews = new Map<File, string | null>([[file, entry.previewUrl]]);
+      addFiles([file], entry.source, previews);
+      setShowAttachHistory(false);
+      textareaRef.current?.focus();
+    },
+    [addFiles],
+  );
+
+  const handleRemoveFile = useCallback((id: string) => {
+    setAttachedFiles((prev) => prev.filter((af) => af.id !== id));
   }, [setAttachedFiles]);
+
+  const imageHistoryCount = useMemo(
+    () => attachmentHistory.filter((item) => item.type.startsWith('image/')).length,
+    [attachmentHistory],
+  );
+  const fileHistoryCount = attachmentHistory.length - imageHistoryCount;
+  const filteredAttachmentHistory = useMemo(() => {
+    if (historyFilter === 'image') {
+      return attachmentHistory.filter((item) => item.type.startsWith('image/'));
+    }
+    if (historyFilter === 'file') {
+      return attachmentHistory.filter((item) => !item.type.startsWith('image/'));
+    }
+    return attachmentHistory;
+  }, [attachmentHistory, historyFilter]);
 
   const prevQuery = useRef(commandState?.query);
   if (commandState?.query !== prevQuery.current) {
@@ -907,16 +1092,42 @@ export function ChatComposer({
   const hasToolbar = Boolean(toolbarLeft || toolbarRight);
 
   const attachButton = (
-    <button
-      type="button"
-      className={styles.acpChatComposerAttachBtn}
-      onClick={handleAttachClick}
-      disabled={disabled}
-      aria-label={t('composer.attachFileAriaLabel')}
-      title={t('composer.attachFile')}
-    >
-      <PaperClipOutlined />
-    </button>
+    <div ref={attachGroupRef} className={styles.acpChatComposerAttachGroup}>
+      <button
+        type="button"
+        className={styles.acpChatComposerAttachBtn}
+        onClick={handleAttachClick}
+        disabled={disabled}
+        aria-label={t('composer.attachFileAriaLabel')}
+        title={t('composer.attachFile')}
+      >
+        <PaperClipOutlined />
+      </button>
+      <button
+        type="button"
+        className={`${styles.acpChatComposerHistoryBtn}${
+          showAttachHistory ? ` ${styles.acpChatComposerHistoryBtnActive}` : ''
+        }`}
+        onClick={() => setShowAttachHistory((open) => !open)}
+        disabled={disabled}
+        aria-label={isZh ? '最近发送的文件与图片' : 'Recent files and images'}
+        aria-expanded={showAttachHistory}
+        title={
+          attachmentHistory.length > 0
+            ? isZh
+              ? `最近发送的附件 (${attachmentHistory.length})`
+              : `Recent attachments (${attachmentHistory.length})`
+            : isZh
+              ? '最近发送的文件与图片'
+              : 'Recent files & images'
+        }
+      >
+        <HistoryOutlined />
+        {attachmentHistory.length > 0 && (
+          <span className={styles.acpChatComposerHistoryCount}>{attachmentHistory.length}</span>
+        )}
+      </button>
+    </div>
   );
 
   const primaryActionButton = showCancelAction ? (
@@ -1062,12 +1273,157 @@ export function ChatComposer({
           )}
         </div>
       )}
+      {showAttachHistory && (
+        <div
+          ref={historyPopoverRef}
+          className={styles.acpAttachHistoryPopover}
+          role="dialog"
+          aria-label={isZh ? '最近发送的文件与图片' : 'Recent files and images'}
+        >
+          <div className={styles.acpAttachHistoryHeader}>
+            <span className={styles.acpAttachHistoryTitle}>
+              {isZh ? '最近发送' : 'Recent attachments'}
+            </span>
+            <div className={styles.acpAttachHistoryHeaderActions}>
+              <button
+                type="button"
+                className={styles.acpAttachHistoryActionBtn}
+                onClick={handleAttachClick}
+                title={isZh ? '选择本地文件' : 'Upload from computer'}
+              >
+                <UploadOutlined />
+                <span>{isZh ? '上传' : 'Upload'}</span>
+              </button>
+              {attachmentHistory.length > 0 && (
+                <button
+                  type="button"
+                  className={styles.acpAttachHistoryActionBtn}
+                  onClick={() => void clearAttachmentHistory()}
+                  title={isZh ? '清空附件历史' : 'Clear history'}
+                >
+                  <DeleteOutlined />
+                  <span>{isZh ? '清空' : 'Clear'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+          {attachmentHistory.length > 0 && (
+            <div className={styles.acpAttachHistoryFilters} role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={historyFilter === 'all'}
+                className={`${styles.acpAttachHistoryFilter}${
+                  historyFilter === 'all' ? ` ${styles.acpAttachHistoryFilterActive}` : ''
+                }`}
+                onClick={() => setHistoryFilter('all')}
+              >
+                {isZh ? `全部 ${attachmentHistory.length}` : `All ${attachmentHistory.length}`}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={historyFilter === 'image'}
+                className={`${styles.acpAttachHistoryFilter}${
+                  historyFilter === 'image' ? ` ${styles.acpAttachHistoryFilterActive}` : ''
+                }`}
+                onClick={() => setHistoryFilter('image')}
+              >
+                {isZh ? `图片 ${imageHistoryCount}` : `Images ${imageHistoryCount}`}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={historyFilter === 'file'}
+                className={`${styles.acpAttachHistoryFilter}${
+                  historyFilter === 'file' ? ` ${styles.acpAttachHistoryFilterActive}` : ''
+                }`}
+                onClick={() => setHistoryFilter('file')}
+              >
+                {isZh ? `文件 ${fileHistoryCount}` : `Files ${fileHistoryCount}`}
+              </button>
+            </div>
+          )}
+          <div className={styles.acpAttachHistoryList}>
+            {filteredAttachmentHistory.length === 0 ? (
+              <div className={styles.acpAttachHistoryEmpty}>
+                <span>
+                  {attachmentHistory.length === 0
+                    ? isZh
+                      ? '发送过的文件和粘贴的图片会自动保存在这里，点击即可再次附加。'
+                      : 'Sent files and pasted images are saved here for quick reuse.'
+                    : isZh
+                      ? '当前分类暂无记录'
+                      : 'No items in this category'}
+                </span>
+              </div>
+            ) : (
+              filteredAttachmentHistory.map((entry) => (
+                <div
+                  key={entry.id}
+                  role="button"
+                  tabIndex={0}
+                  className={styles.acpAttachHistoryItem}
+                  onClick={() => handleReattachHistoryItem(entry)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleReattachHistoryItem(entry);
+                    }
+                  }}
+                >
+                  {entry.previewUrl ? (
+                    <img
+                      src={entry.previewUrl}
+                      alt={entry.name}
+                      className={styles.acpAttachHistoryThumb}
+                    />
+                  ) : (
+                    <span className={styles.acpAttachHistoryThumb}>
+                      <FileTextOutlined />
+                    </span>
+                  )}
+                  <div className={styles.acpAttachHistoryMeta}>
+                    <div className={styles.acpAttachHistoryName}>{entry.name}</div>
+                    <div className={styles.acpAttachHistorySub}>
+                      <span className={styles.acpAttachHistorySource}>
+                        {entry.source === 'paste'
+                          ? isZh
+                            ? '粘贴'
+                            : 'Pasted'
+                          : isZh
+                            ? '文件'
+                            : 'File'}
+                      </span>
+                      <span>{formatFileSize(entry.size)}</span>
+                      <span>·</span>
+                      <span>{formatRelativeTime(entry.sentAt, isZh)}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={styles.acpAttachHistoryRemove}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void removeAttachmentHistoryItem(entry.id);
+                    }}
+                    aria-label={isZh ? `删除 ${entry.name}` : `Remove ${entry.name}`}
+                    title={isZh ? '从历史记录移除' : 'Remove from history'}
+                  >
+                    <CloseOutlined />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
       <div className={styles.acpChatComposerForm}>
         <div className={styles.acpChatComposerBody}>
           {attachedFiles.length > 0 && (
             <div className={styles.acpChatComposerFileList}>
-              {attachedFiles.map((af, i) => (
-                <div key={`${af.file.name}-${i}`} className={styles.acpChatComposerFileChip}>
+              {attachedFiles.map((af) => (
+                <div key={af.id} className={styles.acpChatComposerFileChip}>
                   {af.previewUrl ? (
                     <img src={af.previewUrl} alt={af.file.name} className={styles.acpChatComposerFileThumb} />
                   ) : (
@@ -1076,8 +1432,9 @@ export function ChatComposer({
                   <span className={styles.acpChatComposerFileName}>{af.file.name}</span>
                   <span className={styles.acpChatComposerFileSize}>{formatFileSize(af.file.size)}</span>
                   <button
+                    type="button"
                     className={styles.acpChatComposerFileRemove}
-                    onClick={() => handleRemoveFile(i)}
+                    onClick={() => handleRemoveFile(af.id)}
                     aria-label={t('composer.removeFileAriaLabel')}
                   >
                     <CloseOutlined />

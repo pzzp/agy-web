@@ -5,6 +5,7 @@ import { ChatComposer } from './ChatComposer';
 import type { ChatComposerProps } from './ChatComposer';
 import { PlatformContext } from '../../context/PlatformContext';
 import { __resetComposerStorageForTests } from '../../hooks/useComposerStorage';
+import { __resetAttachmentHistoryForTests } from '../../utils/attachmentHistory';
 
 /** Stateful wrapper so keyboard-driven value changes are observable. */
 function Controlled({
@@ -459,6 +460,7 @@ describe('ChatComposer — session isolation', () => {
 describe('ChatComposer — embeddedContext upload & inline text delivery', () => {
   beforeEach(() => {
     __resetComposerStorageForTests();
+    __resetAttachmentHistoryForTests();
   });
 
   it('uploads dropped text files to .acp-uploads and sends resource.text (not resource.blob)', async () => {
@@ -592,6 +594,120 @@ describe('ChatComposer — embeddedContext upload & inline text delivery', () =>
       expect(screen.queryByText('first.txt')).toBeNull();
     });
     expect(screen.getByText('second.txt')).toBeDefined();
+    unmount();
+  });
+
+  it('clears a pasted image after preview loads so it never reappears on session switch or re-sends on next turn', async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const { rerender, unmount } = render(
+      <ChatComposer
+        sessionId="sess-img-clear"
+        value="first with image"
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    const pngFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'bug.png', {
+      type: 'image/png',
+    });
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: 'file', getAsFile: () => pngFile }],
+      } as unknown as DataTransfer,
+    });
+
+    // Wait for async FileReader preview thumbnail to finish loading (this previously
+    // replaced the wrapper object and caused sessionAttachmentsCache to retain the image).
+    await vi.waitFor(() => {
+      expect(screen.getByRole('img', { name: 'bug.png' })).toBeDefined();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'composer.sendAriaLabel' }));
+    await vi.waitFor(() => {
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('bug.png')).toBeNull();
+    });
+    expect(onSend.mock.calls[0][0].some((b: { type: string }) => b.type === 'image')).toBe(true);
+
+    // Switch to another session and back: bug.png must stay cleared.
+    rerender(
+      <ChatComposer
+        sessionId="sess-other"
+        value=""
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+    rerender(
+      <ChatComposer
+        sessionId="sess-img-clear"
+        value="second text only"
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+    expect(screen.queryByText('bug.png')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'composer.sendAriaLabel' }));
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+    expect(onSend.mock.calls[1][0].some((b: { type: string }) => b.type === 'image')).toBe(false);
+    unmount();
+  });
+
+  it('remembers sent pasted images and uploaded files in the attachment history popover and allows one-click re-attach', async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const { container, unmount } = render(
+      <ChatComposer
+        sessionId="sess-hist"
+        value="send attachments"
+        onChange={() => {}}
+        onSend={onSend}
+        isStreaming={false}
+      />,
+    );
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    const root = container.firstChild as HTMLElement;
+    const imgFile = new File([new Uint8Array([1, 2, 3, 4])], 'shot.png', { type: 'image/png' });
+    const txtFile = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: 'file', getAsFile: () => imgFile }],
+      } as unknown as DataTransfer,
+    });
+    fireEvent.drop(root, {
+      dataTransfer: { files: [txtFile], types: ['Files'] } as unknown as DataTransfer,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'composer.sendAriaLabel' }));
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+
+    // Open recent attachments popover
+    const historyBtn = screen.getByRole('button', { name: /recent files|最近发送/i });
+    await vi.waitFor(() => {
+      expect(historyBtn.textContent).toContain('2');
+    });
+    fireEvent.click(historyBtn);
+
+    expect(screen.getByRole('dialog')).toBeDefined();
+    expect(screen.getByText('shot.png')).toBeDefined();
+    expect(screen.getByText('notes.txt')).toBeDefined();
+
+    // Filter to images only
+    fireEvent.click(screen.getByRole('tab', { name: /images|图片/i }));
+    expect(screen.getByText('shot.png')).toBeDefined();
+    expect(screen.queryByText('notes.txt')).toBeNull();
+
+    // Click saved image to re-attach into composer
+    fireEvent.click(screen.getByText('shot.png'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('shot.png')).toBeDefined();
     unmount();
   });
 });

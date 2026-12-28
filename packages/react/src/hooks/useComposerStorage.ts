@@ -9,8 +9,25 @@ const HISTORY_LIMIT = 50;
 const SAVE_DEBOUNCE_MS = 500;
 
 export interface ComposerAttachedFile {
+  id: string;
   file: File;
   previewUrl: string | null;
+  source?: 'paste' | 'upload';
+}
+
+let attachedFileSeq = 0;
+
+export function createAttachedFile(
+  file: File,
+  source: 'paste' | 'upload' = 'upload',
+  previewUrl: string | null = null,
+): ComposerAttachedFile {
+  return {
+    id: `att-${Date.now()}-${++attachedFileSeq}`,
+    file,
+    previewUrl,
+    source,
+  };
 }
 
 // Module-level caches shared across hook instances (drafts survive view

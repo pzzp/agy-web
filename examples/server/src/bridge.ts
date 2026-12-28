@@ -323,6 +323,15 @@ export function partitionCachedUpdatesIntoRounds(
     if (!sessionUpdate) continue;
 
     if (!TRANSCRIPT_SESSION_UPDATES.has(sessionUpdate)) {
+      if (
+        current &&
+        (sessionUpdate === 'state_update' || sessionUpdate === '_acp_prompt_finished') &&
+        typeof update!.stopReason === 'string' &&
+        update!.stopReason &&
+        update!.stopReason !== 'end_turn'
+      ) {
+        current.hasError = true;
+      }
       tailMetaByKind.set(sessionUpdate, entry);
       continue;
     }
@@ -373,16 +382,10 @@ export function partitionCachedUpdatesIntoRounds(
         r.agentPreview = formatPreviewSnippet(content.text);
       }
     } else if (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') {
-      if (update!.status === 'failed') {
-        r.hasError = true;
-      }
       if (!r.agentFallbackPreview && typeof update!.title === 'string' && update!.title.trim()) {
         r.agentFallbackPreview = formatPreviewSnippet(update!.title);
       }
     } else if (sessionUpdate === 'notice') {
-      if (update!.severity === 'error') {
-        r.hasError = true;
-      }
       if (!r.agentFallbackPreview && typeof update!.title === 'string' && update!.title.trim()) {
         r.agentFallbackPreview = formatPreviewSnippet(update!.title);
       }
