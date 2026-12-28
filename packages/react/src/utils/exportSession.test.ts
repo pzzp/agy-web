@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { sessionStore } from '@acp-components/core';
-import { buildSessionMarkdown } from './exportSession';
+import { buildSessionMarkdown, exportFullSessionToMarkdown } from './exportSession';
 
 describe('buildSessionMarkdown', () => {
   beforeEach(() => {
@@ -40,5 +40,23 @@ describe('buildSessionMarkdown', () => {
     expect(md).toContain('<summary>Thinking</summary>');
     expect(md).toContain('Read index.ts');
     expect(md).toContain('Done!');
+  });
+
+  it('refuses to export truncated markdown when earlier historical rounds fail to load', async () => {
+    sessionStore.getState().ensureSession('s-trunc');
+    sessionStore.getState().setWindowedHistoryMeta('s-trunc', { turnIndex: [], loadedFromRound: 5 });
+    sessionStore.getState().addMessage('s-trunc', {
+      id: 'u5',
+      role: 'user',
+      timestamp: 5,
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Latest only', _meta: null, annotations: null }] }],
+    });
+
+    await expect(
+      exportFullSessionToMarkdown('s-trunc', {
+        title: 'Truncated',
+        loadEarlierRounds: async () => false,
+      }),
+    ).rejects.toThrow(/Failed to load earlier session rounds/);
   });
 });

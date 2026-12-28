@@ -1492,4 +1492,44 @@ describe('createAcpProvider — reconnect sync cursor & idempotent user echo', (
 
     provider.destroy();
   });
+
+  it('assembles multi-block user_message_chunk sharing one messageId without dropping text', async () => {
+    const { provider, client } = await makeProvider();
+    const SID = 'sess-multiblock-user';
+    sessionStore.getState().ensureSession(SID);
+
+    for (const h of client.onSessionUpdateHandlers) {
+      h({
+        sessionId: SID,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u-shared-1',
+          content: { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+        },
+      });
+      h({
+        sessionId: SID,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u-shared-1',
+          content: { type: 'text', text: 'Explain this screenshot' },
+        },
+      });
+    }
+    await vi.advanceTimersByTimeAsync(20);
+
+    const userMsgs = sessionStore
+      .getState()
+      .sessions.get(SID)!
+      .messages.filter((m) => m.role === 'user');
+    expect(userMsgs).toHaveLength(1);
+    expect(userMsgs[0].id).toBe('u-shared-1');
+    const blocks = userMsgs[0].parts
+      .filter((p) => p.type === 'content')
+      .flatMap((p) => p.content);
+    expect(blocks.some((b) => b.type === 'image')).toBe(true);
+    expect(blocks.some((b) => b.type === 'text' && b.text === 'Explain this screenshot')).toBe(true);
+
+    provider.destroy();
+  });
 });

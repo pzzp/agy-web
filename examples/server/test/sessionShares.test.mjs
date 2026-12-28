@@ -280,3 +280,79 @@ test('renderShareShellHtml escapes $ replacement sequences and serializes concur
     assert.equal(await getPublicSessionShare(created.shareId), null);
   });
 });
+
+test('sessionShares rejects SVG images, refuses to wipe corrupt index.json, and returns 400 on malformed URI params', async () => {
+  await withTempSharesDir(async (dir) => {
+    // 1. SVG data URLs are stripped while raster PNG images are preserved
+    const share = await createSessionShare({
+      sessionId: 'sess-img',
+      title: 'Images',
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          text: 'Check image',
+          images: [
+            { mimeType: 'image/svg+xml', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' },
+            { mimeType: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=' },
+          ],
+        },
+      ],
+    });
+    const pub = await getPublicSessionShare(share.shareId);
+    assert.equal(pub?.messages[0].images?.length, 1);
+    assert.equal(pub?.messages[0].images?.[0].mimeType, 'image/png');
+
+    // 2. Corrupt index.json must NOT be silently overwritten on next create
+    const { writeFileSync, readFileSync } = await import('node:fs');
+    const indexPath = join(dir, 'index.json');
+    writeFileSync(indexPath, '{corrupt', 'utf-8');
+    await assert.rejects(() =>
+      createSessionShare({
+        sessionId: 'sess-img2',
+        title: 'Should fail',
+        messages: [{ id: 'm2', role: 'user', text: 'Hi' }],
+      }),
+    );
+    assert.equal(readFileSync(indexPath, 'utf-8'), '{corrupt');
+
+    // 3. Malformed %ZZ route param yields HTTP 400 (not 500)
+    const browserBridge = new BrowserBridge();
+    const watchPool = createWorkspaceWatchPool();
+    try {
+      const handler = createApiHandler({
+        serviceName: 'agy-web',
+        mode: 'embedded',
+        buildInfo: { version: '0.1.0', commit: 'test', buildDate: '', compiled: false, runtime: 'node', platform: 'linux-x64' },
+        defaultCwd: dir,
+        getAgyBin: () => 'agy',
+        setAgyBin: () => {},
+        daemon: {
+          queryHealth: async () => ({ reachable: true, agentPid: null }),
+          queryActiveSessionState: async () => ({
+            agentPid: null,
+            agentStartedAtMs: null,
+            activePromptIds: [],
+            pendingPermissionIds: [],
+          }),
+          discoverSessionCwds: async () => [],
+          triggerBackgroundCwdsRefresh: () => {},
+          notifyActivityRefresh: () => {},
+          notifyDismissSubagent: async () => {},
+          notifyDismissSchedule: async () => {},
+          reloadAgent: async () => true,
+        },
+        browserBridge,
+        watchPool,
+        extensionZipPath: join(dir, 'none.zip'),
+        serveFile: serveNodeDiskFile,
+      });
+      const badUrl = new URL('http://127.0.0.1:31004/api/shares/%ZZ');
+      const res = await handler(new Request(badUrl), badUrl, '127.0.0.1');
+      assert.equal(res?.status, 400);
+    } finally {
+      watchPool.shutdown();
+      browserBridge.shutdown();
+    }
+  });
+});

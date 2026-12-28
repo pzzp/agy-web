@@ -58,4 +58,36 @@ describe('v2 timeline content', () => {
     expect(screen.getByText('Read foo.ts')).toBeDefined();
     expect(screen.getByText('Edit foo.ts')).toBeDefined();
   });
+
+  it('renders resource URIs containing literal unescaped % and Windows backslashes without crashing', () => {
+    render(
+      <MessageBubble
+        sessionId="s1"
+        messages={[
+          {
+            id: 'm-res',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              {
+                type: 'content',
+                content: [
+                  {
+                    type: 'resource',
+                    resource: { uri: 'file:///tmp/100%_report.txt', text: 'ok' },
+                  },
+                  {
+                    type: 'resource',
+                    resource: { uri: 'C:\\work\\50%_summary.md', text: 'ok' },
+                  },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText('100%_report.txt')).toBeDefined();
+    expect(screen.getByText('50%_summary.md')).toBeDefined();
+  });
 });

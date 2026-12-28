@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import {
   buildAgySubprocessEnv,
+  ensureLoopbackNoProxyInProcess,
   getEffectiveProxySummary,
   loadAgyWebConfig,
   mergeNoProxyList,
@@ -13,6 +14,7 @@ import {
   updateAgyWebConfig,
   validateProxyUrl,
 } from '../dist/agyWebConfig.js';
+import { parseUsageOutput, stripTerminalControlChars } from '../dist/agySettings.js';
 
 test('validateProxyUrl accepts http, https, and socks5 proxy URLs and rejects invalid ones', () => {
   assert.equal(validateProxyUrl(''), '');
@@ -149,5 +151,45 @@ test('resolveDataFilePath honors env overrides and primary AGY_WEB_CONFIG_DIR', 
     if (prevCustom === undefined) delete process.env.TEST_CUSTOM_DATA_FILE;
     else process.env.TEST_CUSTOM_DATA_FILE = prevCustom;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stripTerminalControlChars and parseUsageOutput preserve Windows CRLF lines and strip spinner frames', () => {
+  const winOutput =
+    '\x1b[32mQuota:\x1b[0m\r\n' +
+    'Loading...\rGemini Neon   Requests   85%   2026-12-29\r\n' +
+    'Gemini Carbon   Tokens   100%\r\n';
+  const cleaned = stripTerminalControlChars(winOutput);
+  assert.equal(cleaned.includes('Gemini Neon'), true);
+  assert.equal(cleaned.includes('Loading...'), false);
+  const rows = parseUsageOutput(winOutput);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0], {
+    model: 'Gemini Neon',
+    metric: 'Requests',
+    percent: '85%',
+    resetAt: '2026-12-29',
+  });
+  assert.deepEqual(rows[1], {
+    model: 'Gemini Carbon',
+    metric: 'Tokens',
+    percent: '100%',
+  });
+});
+
+test('ensureLoopbackNoProxyInProcess enforces loopback hosts without injecting arbitrary custom entries', () => {
+  const prevUpper = process.env.NO_PROXY;
+  const prevLower = process.env.no_proxy;
+  try {
+    delete process.env.NO_PROXY;
+    delete process.env.no_proxy;
+    ensureLoopbackNoProxyInProcess();
+    assert.equal(process.env.NO_PROXY?.includes('127.0.0.1'), true);
+    assert.equal(process.env.NO_PROXY?.includes('localhost'), true);
+  } finally {
+    if (prevUpper === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = prevUpper;
+    if (prevLower === undefined) delete process.env.no_proxy;
+    else process.env.no_proxy = prevLower;
   }
 });

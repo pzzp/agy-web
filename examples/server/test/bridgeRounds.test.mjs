@@ -255,3 +255,51 @@ test('coalesceDeltaLinesForSync merges consecutive text/thought chunks and keeps
   assert.equal(p[3].update.content.text, '!');
   assert.equal(p[3]._meta.acpSync.seq, 6);
 });
+
+test('partitionCachedUpdatesIntoRounds splits unkeyed user-only round followed by keyed user_message_chunk', () => {
+  const sid = 's-keyed-split';
+  const { rounds, turnIndex } = partitionCachedUpdatesIntoRounds([
+    makeLineEntry(sid, {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'Cancelled unkeyed prompt' },
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'user_message_chunk',
+      messageId: 'u-keyed-2',
+      content: { type: 'text', text: 'Follow-up keyed prompt' },
+    }),
+    makeLineEntry(sid, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Answer to follow-up' },
+    }),
+  ]);
+
+  assert.equal(rounds.length, 2);
+  assert.equal(turnIndex[0].userPreview, 'Cancelled unkeyed prompt');
+  assert.equal(turnIndex[1].userPreview, 'Follow-up keyed prompt');
+  assert.equal(turnIndex[1].agentPreview, 'Answer to follow-up');
+});
+
+test('coalesceDeltaLinesForSync preserves chunks carrying extra non-acpSync _meta keys', () => {
+  const l1 = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: 's1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A' } },
+      _meta: { acpSync: { epoch: 'ep1', generation: 1, seq: 1 }, customTag: 'keep-me' },
+    },
+  });
+  const l2 = JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: 's1',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'B' } },
+      _meta: { acpSync: { epoch: 'ep1', generation: 1, seq: 2 } },
+    },
+  });
+  const out = coalesceDeltaLinesForSync([l1, l2]);
+  assert.equal(out.length, 2);
+  assert.equal(JSON.parse(out[0]).params._meta.customTag, 'keep-me');
+});

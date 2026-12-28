@@ -371,4 +371,31 @@ describe('materializeUpdatesToMessages', () => {
       },
     ]);
   });
+
+  it('extracts update_steps tool_call plans during offline round materialization', () => {
+    const messages = materializeUpdatesToMessages(
+      [
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-steps-1',
+          title: 'Run update_steps',
+          status: 'completed',
+          rawInput: {
+            steps: [
+              { title: 'Inspect contracts', status: 'done' },
+              { title: 'Implement fix', status: 'in_progress' },
+            ],
+          },
+        },
+      ],
+      'hist-steps',
+    );
+
+    const planParts = messages.flatMap((m) => m.parts).filter((p) => p.type === 'plan');
+    expect(planParts).toHaveLength(1);
+    expect(planParts[0].plan).toEqual([
+      { content: 'Inspect contracts', priority: 'medium', status: 'completed' },
+      { content: 'Implement fix', priority: 'medium', status: 'in_progress' },
+    ]);
+  });
 });

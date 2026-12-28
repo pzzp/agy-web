@@ -10,6 +10,7 @@ import {
   inspectSessionsActivity,
   isSubagentTranscriptEntryTerminal,
   parseAgyChildEnviron,
+  selectWindowsKillTarget,
 } from '../dist/sessionInspector.js';
 import { PersistentAcpBridge } from '../dist/bridge.js';
 
@@ -448,6 +449,98 @@ test('concurrent transcript tail reads do not duplicate compaction events or dou
     assert.equal(evA.events[0].stepIndex, 15);
     assert.equal(evA.events[0].kind, 'compaction');
     assert.equal(evA.events[0].userTurnIndex, 1);
+  } finally {
+    if (prevBrain === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrain;
+    fixture.cleanup();
+  }
+});
+
+test('selectWindowsKillTarget allows unique unambiguous command match and refuses conflicts', () => {
+  const children = [
+    { pid: 101, cmdText: 'powershell.exe -Command "pnpm run dev-server-alpha"', liveTask: null },
+    { pid: 102, cmdText: 'powershell.exe -Command "python train_model.py --epochs 50"', liveTask: null },
+  ];
+
+  // Unique match with no sibling conflict -> selects exact target
+  const hit = selectWindowsKillTarget('sess-a', 'python train_model.py --epochs 50', children, [
+    { sessionId: 'sess-b', taskId: 'task-1', summary: 'dev', commandLine: 'pnpm run dev-server-alpha', createdAtMs: Date.now() },
+  ]);
+  assert.equal(hit.ambiguous, false);
+  assert.equal(hit.target?.pid, 102);
+
+  // Zero matches -> already exited (not ambiguous)
+  const gone = selectWindowsKillTarget('sess-a', 'cargo test --workspace', children);
+  assert.equal(gone.ambiguous, false);
+  assert.equal(gone.target, undefined);
+
+  // Sibling session owns matching command -> ambiguous refusal
+  const conflict = selectWindowsKillTarget('sess-a', 'python train_model.py --epochs 50', children, [
+    { sessionId: 'sess-b', taskId: 'task-2', summary: 'train', commandLine: 'python train_model.py --epochs 50', createdAtMs: Date.now() },
+  ]);
+  assert.equal(conflict.ambiguous, true);
+  assert.equal(conflict.target, undefined);
+
+  // Duplicate child processes matching same command -> ambiguous refusal
+  const dup = selectWindowsKillTarget('sess-a', 'python train_model.py --epochs 50', [
+    children[1],
+    { pid: 103, cmdText: 'powershell.exe -Command "python train_model.py --epochs 50"', liveTask: null },
+  ]);
+  assert.equal(dup.ambiguous, true);
+  assert.equal(dup.target, undefined);
+});
+
+test('authority dismissedSchedules/dismissedSubagents and activePromptIds override stale status consistently', async () => {
+  const fixture = makeBrainFixture();
+  const prevBrain = process.env.AGY_BRAIN_DIR;
+  try {
+    process.env.AGY_BRAIN_DIR = fixture.root;
+    const now = Date.now();
+    const agentStartedAtMs = now - 60_000;
+    const parentId = 'parent-auth-01';
+
+    // Historical subagent older than agentStartedAtMs, now directly prompted
+    fixture.writeSubagentMeta(
+      parentId,
+      'sub-hist-0001',
+      { subagentDescriptor: { role: 'Historical Worker', typeName: 'self' }, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 1 },
+      agentStartedAtMs - 120_000,
+    );
+    fixture.writeSessionTranscript(
+      'sub-hist-0001',
+      [{ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [] }],
+      agentStartedAtMs - 110_000,
+    );
+
+    // Active subagent dismissed via daemon authority
+    fixture.writeSubagentMeta(
+      parentId,
+      'sub-dism-0002',
+      { subagentDescriptor: { role: 'Dismissed Worker', typeName: 'self' }, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 2 },
+      now - 5_000,
+    );
+    fixture.writeSessionTranscript(
+      'sub-dism-0002',
+      [{ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file' }] }],
+      now - 2_000,
+    );
+
+    const rt = await inspectSessionRuntime(parentId, false, {
+      agentPid: 99999,
+      agentStartedAtMs,
+      liveTasks: [],
+      activePromptIds: new Set(['sub-hist-0001']),
+      dismissedSubagents: new Set([`${parentId}:sub-dism-0002`]),
+      dismissedSchedules: new Set([`${parentId}:task-999`]),
+      trackedTasks: [
+        { sessionId: parentId, taskId: 'task-999', summary: 'Timer: ping', isSchedule: true, createdAtMs: now - 1000 },
+      ],
+    });
+
+    const subMap = new Map(rt.subagents.map((s) => [s.sessionId, s.status]));
+    assert.equal(subMap.get('sub-hist-0001'), 'running');
+    assert.equal(subMap.get('sub-dism-0002'), 'completed');
+    assert.equal(rt.tasks.some((t) => t.taskId === 'task-999'), false);
   } finally {
     if (prevBrain === undefined) delete process.env.AGY_BRAIN_DIR;
     else process.env.AGY_BRAIN_DIR = prevBrain;

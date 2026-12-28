@@ -6,6 +6,7 @@ import { PlatformContext } from '../context/PlatformContext';
 import type { Platform } from '../context/PlatformContext';
 import {
   __resetComposerStorageForTests,
+  clearComposerDraft,
   seedComposerDraft,
   useComposerStorage,
 } from './useComposerStorage';
@@ -209,6 +210,38 @@ describe('useComposerStorage', () => {
     expect(renderObservations.every((o) => o.sid === 's3' && o.draft === '')).toBe(true);
     expect(effectObservations).toEqual([{ sid: 's3', draft: '' }]);
 
+    unmount();
+  });
+
+  it('prevents clearComposerDraft called before hydration from being resurrected by late hydration', async () => {
+    let resolveLoad!: (val: string | null) => void;
+    const backed = new Map<string, string>();
+    const storageImpl: PlatformStorage = {
+      getItem: vi.fn(() => new Promise<string | null>((r) => { resolveLoad = r; })),
+      setItem: vi.fn(async (key: string, val: string) => {
+        backed.set(key, val);
+      }),
+      removeItem: vi.fn(async () => {}),
+    };
+
+    const { result, unmount } = renderHook(() => useComposerStorage('s-cleared'), {
+      wrapper: makeWrapper(storageImpl),
+    });
+
+    // Clear the draft BEFORE hydration resolves
+    act(() => {
+      clearComposerDraft('s-cleared');
+    });
+
+    // Late hydration returns an old persisted draft for `s-cleared`
+    await act(async () => {
+      resolveLoad(JSON.stringify({ 's-cleared': 'stale draft', 's-other': 'keep me' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.draft).toBe('');
+    expect(backed.get('composer-drafts')).toBe(JSON.stringify({ 's-other': 'keep me' }));
     unmount();
   });
 });

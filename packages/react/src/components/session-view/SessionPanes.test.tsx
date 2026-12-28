@@ -1287,4 +1287,35 @@ describe('SessionPanes drop targeting', () => {
     // Runtime refresh starts immediately in parallel instead of blocking on isLoadingHistory
     expect(getRuntime).toHaveBeenCalledWith('s2');
   });
+
+  it('syncs acpStore activeSessionId to surviving pane when active split-pane session is removed', async () => {
+    seedStore(['s1', 's2']);
+    sessionStore.getState().ensureSession('s1');
+    sessionStore.getState().ensureSession('s2');
+    window.sessionStorage.setItem(
+      'acp:split-panes',
+      JSON.stringify({ panes: ['s1', 's2'], widths: [50, 50], activePane: 1 }),
+    );
+    acpStore.getState().setActiveSession('s2');
+
+    const { rerender } = render(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId="s2" />
+      </AcpContext.Provider>,
+    );
+
+    // Simulate deleting s2 from sidebar -> acpStore removes s2 and sets activeSessionId = null
+    act(() => {
+      acpStore.getState().removeSession('s2');
+    });
+    rerender(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId={null} />
+      </AcpContext.Provider>,
+    );
+
+    await vi.waitFor(() => {
+      expect(acpStore.getState().activeSessionId).toBe('s1');
+    });
+  });
 });

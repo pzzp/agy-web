@@ -265,6 +265,51 @@ describe('useSessionActivity & sessionActivityStore', () => {
     unmount();
   });
 
+  it('keeps HTTP polling suppressed beyond 20s while WS agent stays connected, and resumes immediately on disconnect', async () => {
+    seedSessions(['s1']);
+    acpStore.getState().addAgent({
+      id: 'a',
+      name: 'Agent A',
+      status: 'connected',
+      agentInfo: null,
+      capabilities: null,
+      authMethods: [],
+    });
+    const getSessionsActivity = vi.fn(async () => ({}));
+    const inspector = {
+      getRuntime: vi.fn(),
+      getSessionsActivity,
+    } as unknown as PlatformSessionInspector;
+
+    const { unmount } = renderHook(() => usePollSessionsActivity(inspector));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getSessionsActivity).toHaveBeenCalledTimes(1);
+
+    // Bridge pushes initial snapshot on WS connect
+    act(() => {
+      emitHostActivityUpdate({});
+    });
+
+    // Steady state for 60s (> old 20s timeout) must NOT resume HTTP polling while connected
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(getSessionsActivity).toHaveBeenCalledTimes(1);
+
+    // Agent disconnects -> polling must automatically resume
+    act(() => {
+      acpStore.getState().updateAgent('a', { status: 'disconnected' });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(getSessionsActivity).toHaveBeenCalledTimes(2);
+
+    unmount();
+  });
+
   it('extractCurrentTurnToolCalls excludes unsettled tool calls from earlier historical turns', () => {
     const currentTurn = extractCurrentTurnToolCalls([
       {

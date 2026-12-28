@@ -602,4 +602,61 @@ describe('steerPrompt', () => {
     expect(updatedAt).toBeDefined();
     expect(Date.parse(updatedAt!)).toBeGreaterThan(Date.parse('2020-01-01T00:00:00.000Z'));
   });
+
+  it('queuePrompt preserves FIFO order when idle with a paused queue', async () => {
+    setQueueFlushMode('one-by-one');
+    const sentTexts: string[] = [];
+    const client = {
+      prompt: vi.fn(async (_sid: string, blocks: ContentBlock[]) => {
+        const text = blocks.find((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')?.text ?? '';
+        sentTexts.push(text);
+        return { stopReason: 'end_turn' } as PromptResponse;
+      }),
+      cancel: vi.fn(),
+    };
+    sessionStore.getState().ensureSession(sid);
+    sessionStore.getState().enqueueMessage(sid, {
+      id: 'q-1',
+      content: [{ type: 'text', text: 'first-queued', _meta: null, annotations: null }],
+      queuedAt: 1,
+    });
+    sessionStore.getState().setQueuePaused(sid, true);
+
+    await queuePrompt(client as unknown as QueueClient, sid, [
+      { type: 'text', text: 'second-new', _meta: null, annotations: null },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(sentTexts[0]).toBe('first-queued');
+    expect(sentTexts[1]).toBe('second-new');
+  });
+
+  it('steerPrompt removes pendingSteer on non-cancel failure instead of committing a phantom bubble', async () => {
+    const deferreds: Array<{ resolve: (v: PromptResponse) => void; reject: (e: Error) => void }> = [];
+    const client = {
+      prompt: vi.fn(
+        () =>
+          new Promise<PromptResponse>((resolve, reject) => {
+            deferreds.push({ resolve, reject });
+          }),
+      ),
+      cancel: vi.fn(),
+    };
+    const first = sendPrompt(client as unknown as QueueClient, sid, [textBlock]);
+    const steerText: ContentBlock = { type: 'text', text: 'failed steer', _meta: null, annotations: null };
+    const steered = steerPrompt(client as unknown as QueueClient, sid, [steerText]);
+
+    expect(sessionStore.getState().sessions.get(sid)!.pendingSteers).toHaveLength(1);
+    deferreds[1].reject(new Error('network dropped'));
+    await expect(steered).rejects.toThrow('network dropped');
+
+    const sess = sessionStore.getState().sessions.get(sid)!;
+    expect(sess.pendingSteers).toHaveLength(0);
+    // Only the initial user prompt bubble exists — the failed steer was NOT committed as sent
+    expect(sess.messages.filter((m) => m.role === 'user')).toHaveLength(1);
+
+    deferreds[0].resolve({ stopReason: 'end_turn' } as PromptResponse);
+    await first;
+  });
 });

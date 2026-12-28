@@ -154,3 +154,26 @@ test('extracts all config options, validates select/boolean specs, and infers fr
     await rm(brainDir, { recursive: true, force: true });
   }
 });
+
+test('refuses to overwrite existing session-config.json on non-ENOENT read/parse failure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'acp-session-cfg-corrupt-'));
+  const filePath = join(dir, 'session-config.json');
+  const prevEnv = process.env.ACP_SESSION_CONFIG_FILE;
+  process.env.ACP_SESSION_CONFIG_FILE = filePath;
+  resetSessionConfigStoreCacheForTests();
+
+  try {
+    const corruptPayload = '{not valid json';
+    await writeFile(filePath, corruptPayload, 'utf-8');
+
+    await assert.rejects(() => saveSessionConfig('sess-new', { model: 'gemini-4-carbon' }));
+    // Corrupt file must NOT have been wiped/overwritten with a single-session store
+    const { readFile } = await import('node:fs/promises');
+    assert.equal(await readFile(filePath, 'utf-8'), corruptPayload);
+  } finally {
+    if (prevEnv === undefined) delete process.env.ACP_SESSION_CONFIG_FILE;
+    else process.env.ACP_SESSION_CONFIG_FILE = prevEnv;
+    resetSessionConfigStoreCacheForTests();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
