@@ -1,19 +1,34 @@
-import React, { useCallback, useContext, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   ReloadOutlined,
   SyncOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
+import { useStore } from 'zustand/react';
 import { SessionList } from '../session-list';
-import { acpStore } from '@acp-components/core';
+import { acpStore, sessionStore } from '@acp-components/core';
 import type { SessionMeta } from '@acp-components/core';
 import { SettingsMenu } from '../settings-menu/SettingsMenu';
 import { QuotaBattery } from '../status-bar/QuotaBattery';
 import { AcpContext } from '../../context/AcpContext';
+import { usePlatform } from '../../context/PlatformContext';
 import { useAllAgentStatuses } from '../../hooks/useConnectionStatus';
+import { useSessions } from '../../hooks/useSessions';
+import {
+  QUICK_CHAT_DRAFT_ID,
+  getQuickChatActiveSegment,
+  isQuickChatSessionId,
+  prepareQuickChatSession,
+  quickChatStore,
+  resolveQuickChatAgentId,
+} from '../../hooks/useQuickChat';
+import { sessionActivityStore } from '../../hooks/useSessionActivity';
+import { sessionUnreadStore } from '../../hooks/useSessionUnread';
 import { showToast } from '../../hooks/useToast';
 import { useI18n } from '../../i18n';
+import { SESSION_DRAG_MIME } from '../../constants';
 import styles from './sidebar.module.scss';
 
 // ---------------------------------------------------------------------------
@@ -231,6 +246,94 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
+  const platform = usePlatform();
+  const { activeSessionId, selectSession } = useSessions();
+  const quickChatCwd = quickChatStore((s) => s.cwd);
+  const quickChatSegments = quickChatStore((s) => s.segments);
+  const hasQuickChat = Boolean(platform.quickChat || quickChatCwd);
+
+  useEffect(() => {
+    if (!platform.quickChat) return;
+    void quickChatStore.getState().hydrateFromServer(platform.quickChat);
+  }, [platform.quickChat]);
+
+  const quickChatActiveSeg = useMemo(
+    () => getQuickChatActiveSegment(quickChatSegments),
+    [quickChatSegments],
+  );
+  const activeSegId = quickChatActiveSeg?.sessionId ?? null;
+  const isAnyNavItemActive = navItems.some((item) => item.id === activeView);
+  const isQuickChatActive =
+    !isAnyNavItemActive && isQuickChatSessionId(activeSessionId, quickChatSegments);
+  const isQuickChatStreaming = useStore(sessionStore, (s) =>
+    activeSegId ? Boolean(s.sessions.get(activeSegId)?.isStreaming) : false,
+  );
+  const quickChatHostActivity = sessionActivityStore((s) =>
+    activeSegId ? s.bySession[activeSegId] : undefined,
+  );
+  const isQuickChatRunning = Boolean(
+    isQuickChatStreaming ||
+      quickChatHostActivity?.activePrompt ||
+      (quickChatHostActivity?.runningTasks ?? 0) > 0 ||
+      (quickChatHostActivity?.runningSubagents ?? 0) > 0,
+  );
+  const isQuickChatUnread = sessionUnreadStore((s) =>
+    Boolean(activeSegId && !isQuickChatActive && s.unreadIds.has(activeSegId)),
+  );
+
+  const handleOpenQuickChat = useCallback(async () => {
+    let cwd = quickChatStore.getState().cwd;
+    let segs = quickChatStore.getState().segments;
+    if (platform.quickChat) {
+      const loaded = await quickChatStore.getState().hydrateFromServer(platform.quickChat);
+      if (loaded) {
+        cwd = loaded.cwd;
+        segs = loaded.segments;
+      }
+    }
+    if (!cwd) {
+      showToast({
+        kind: 'error',
+        message: isZh ? '临时会话尚未就绪，请稍后重试' : 'Quick Chat is not ready yet',
+      });
+      return;
+    }
+    const agentId = resolveQuickChatAgentId();
+    if (!agentId) {
+      showToast({
+        kind: 'warning',
+        message: isZh ? '暂无可用的 Agent 连接' : 'No agent available',
+      });
+      return;
+    }
+    const targetId = prepareQuickChatSession(cwd, segs, agentId);
+    const meta = acpStore.getState().workspaces.get(cwd)?.sessions.get(targetId);
+    if (targetId === QUICK_CHAT_DRAFT_ID) {
+      acpStore.getState().setActiveSession(QUICK_CHAT_DRAFT_ID);
+    } else {
+      void selectSession(targetId);
+    }
+    if (meta) {
+      onSelectSession?.(meta);
+    }
+  }, [platform.quickChat, isZh, selectSession, onSelectSession]);
+
+  const handleQuickChatDragStart = useCallback(
+    (e: React.DragEvent) => {
+      if (!quickChatCwd) return;
+      const agentId = resolveQuickChatAgentId();
+      if (!agentId) return;
+      const targetId = prepareQuickChatSession(quickChatCwd, quickChatSegments, agentId);
+      e.dataTransfer.setData(SESSION_DRAG_MIME, targetId);
+      e.dataTransfer.effectAllowed = 'copyMove';
+    },
+    [quickChatCwd, quickChatSegments],
+  );
+
+  const quickChatLabel = isZh ? '临时会话' : 'Quick Chat';
+  const quickChatTitle = isZh
+    ? '临时会话：独立于工作区，可随时清除远程上下文并保留历史'
+    : 'Quick Chat: outside workspaces, clear context anytime while keeping history';
 
   if (collapsed) {
     return (
@@ -264,6 +367,36 @@ export function Sidebar({
               onClick={() => !item.disabled && onActiveViewChange(item.id)}
             />
           ))}
+          {hasQuickChat && (
+            <button
+              type="button"
+              className={`${styles.acpSidebarNavBtn} ${styles.acpSidebarNavBtnCollapsed}${
+                isQuickChatActive ? ` ${styles.acpSidebarNavBtnActive}` : ''
+              }`}
+              aria-current={isQuickChatActive ? 'page' : undefined}
+              aria-label={quickChatLabel}
+              title={quickChatTitle}
+              draggable={Boolean(quickChatCwd)}
+              onDragStart={handleQuickChatDragStart}
+              onClick={() => void handleOpenQuickChat()}
+            >
+              <span
+                className={`${styles.acpSidebarNavBtnIcon}${
+                  isQuickChatRunning ? ` ${styles.acpSidebarQuickChatIconRunning}` : ''
+                }`}
+                aria-hidden="true"
+              >
+                {isQuickChatRunning ? (
+                  <span className={styles.acpSidebarQuickChatSpinner} />
+                ) : (
+                  <ThunderboltOutlined />
+                )}
+              </span>
+              {isQuickChatUnread && (
+                <span className={styles.acpSidebarQuickChatRailDot} aria-hidden="true" />
+              )}
+            </button>
+          )}
         </nav>
         <div className={styles.acpSidebarRailSpacer} />
         <div className={`${styles.acpSidebarFooter} ${styles.acpSidebarFooterCollapsed}`}>
@@ -277,27 +410,96 @@ export function Sidebar({
 
   return (
     <div className={`${styles.acpSidebar}${className ? ` ${className}` : ''}`}>
-      {(navItems.length > 0 || onToggleCollapse) && (
+      {(navItems.length > 0 || hasQuickChat || onToggleCollapse) && (
         <div className={styles.acpSidebarTopBar}>
           <nav
             className={styles.acpSidebarNav}
             role="tablist"
             aria-label={t('sidebar.navAriaLabel')}
           >
-            {navItems.map((item) => (
-              <NavButton
-                key={item.id}
-                icon={item.icon}
-                label={item.label}
-                active={activeView === item.id}
-                disabled={item.disabled}
-                onClick={() =>
-                  !item.disabled && onActiveViewChange(item.id)
-                }
-              />
-            ))}
+            {navItems.map((item, idx) =>
+              idx === 0 && onToggleCollapse ? (
+                <div key={item.id} className={styles.acpSidebarTopRow}>
+                  <NavButton
+                    icon={item.icon}
+                    label={item.label}
+                    active={activeView === item.id}
+                    disabled={item.disabled}
+                    onClick={() => !item.disabled && onActiveViewChange(item.id)}
+                  />
+                  <button
+                    type="button"
+                    className={styles.acpSidebarCollapseBtn}
+                    onClick={onToggleCollapse}
+                    aria-label={isZh ? '折叠侧边栏 (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+                    title={isZh ? '折叠侧边栏 (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+                  >
+                    <MenuFoldOutlined />
+                  </button>
+                </div>
+              ) : (
+                <NavButton
+                  key={item.id}
+                  icon={item.icon}
+                  label={item.label}
+                  active={activeView === item.id}
+                  disabled={item.disabled}
+                  onClick={() => !item.disabled && onActiveViewChange(item.id)}
+                />
+              ),
+            )}
+            {hasQuickChat && (
+              <div className={styles.acpSidebarTopRow}>
+                <button
+                  type="button"
+                  className={`${styles.acpSidebarNavBtn}${
+                    isQuickChatActive ? ` ${styles.acpSidebarNavBtnActive}` : ''
+                  }`}
+                  aria-current={isQuickChatActive ? 'page' : undefined}
+                  draggable={Boolean(quickChatCwd)}
+                  onDragStart={handleQuickChatDragStart}
+                  onClick={() => void handleOpenQuickChat()}
+                  title={quickChatTitle}
+                >
+                  <span
+                    className={`${styles.acpSidebarNavBtnIcon}${
+                      isQuickChatRunning ? ` ${styles.acpSidebarQuickChatIconRunning}` : ''
+                    }`}
+                    aria-hidden="true"
+                  >
+                    {isQuickChatRunning ? (
+                      <span className={styles.acpSidebarQuickChatSpinner} />
+                    ) : (
+                      <ThunderboltOutlined />
+                    )}
+                  </span>
+                  <span className={styles.acpSidebarNavBtnLabel}>{quickChatLabel}</span>
+                  {isQuickChatRunning ? (
+                    <span className={styles.acpSidebarQuickChatStatus}>
+                      {isZh ? '运行中' : 'Running'}
+                    </span>
+                  ) : isQuickChatUnread ? (
+                    <span
+                      className={styles.acpSidebarQuickChatUnread}
+                      aria-label={isZh ? '有新回复' : 'Unread reply'}
+                    />
+                  ) : null}
+                </button>
+                {navItems.length === 0 && onToggleCollapse && (
+                  <button
+                    type="button"
+                    className={styles.acpSidebarCollapseBtn}
+                    onClick={onToggleCollapse}
+                    aria-label={isZh ? '折叠侧边栏 (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+                    title={isZh ? '折叠侧边栏 (Ctrl+B)' : 'Collapse sidebar (Ctrl+B)'}
+                  >
+                    <MenuFoldOutlined />
+                  </button>
+                )}
+              </div>
+            )}
           </nav>
-          {onToggleCollapse && (
+          {navItems.length === 0 && !hasQuickChat && onToggleCollapse && (
             <button
               type="button"
               className={styles.acpSidebarCollapseBtn}

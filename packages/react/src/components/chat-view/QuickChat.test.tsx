@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { acpStore, sessionStore } from '@acp-components/core';
 import type { AcpClient, SessionConfigOption } from '@acp-components/core';
 import { AcpContext } from '../../context/AcpContext';
+import { SettingsContext } from '../../context/SettingsContext';
 import {
   PlatformContext,
   type HostQuickChatState,
@@ -20,7 +21,7 @@ import {
 import { useSessionNotifications } from '../../hooks/useSessionNotifications';
 import { __resetDraftSessionsForTests } from '../../utils/draftSessions';
 import { PlatformWorkspacesAuto } from '../platform/PlatformWorkspacesAuto';
-import { SessionList } from '../session-list/SessionList';
+import { Sidebar } from '../sidebar/Sidebar';
 import { SessionPanes } from '../session-view/SessionPanes';
 import { ChatView } from './ChatView';
 
@@ -151,7 +152,7 @@ describe('Quick Chat end-to-end behavior', () => {
     vi.restoreAllMocks();
   });
 
-  it('pins Quick Chat in SessionList, hides internal workspace/segments, and sets clean document title', async () => {
+  it('places Quick Chat in Sidebar top nav outside workspaces, hides internal segments, and sets clean document title', async () => {
     const qcState: HostQuickChatState = {
       version: 1,
       cwd: QC_DIR,
@@ -197,10 +198,17 @@ describe('Quick Chat end-to-end behavior', () => {
     render(
       <PlatformContext.Provider value={makePlatform({ quickChat: quickChatAdapter })}>
         <I18nProvider defaultLocale="en-US">
-          <AcpContext.Provider value={makeAcpContext()}>
-            <NotificationProbe />
-            <SessionList onSelectSession={onSelectSession} />
-          </AcpContext.Provider>
+          <SettingsContext.Provider value={{ theme: 'dark', setTheme: vi.fn() }}>
+            <AcpContext.Provider value={makeAcpContext()}>
+              <NotificationProbe />
+              <Sidebar
+                activeView="sessions"
+                onActiveViewChange={vi.fn()}
+                navItems={[{ id: 'new-session', label: 'New Session' }]}
+                onSelectSession={onSelectSession}
+              />
+            </AcpContext.Provider>
+          </SettingsContext.Provider>
         </I18nProvider>
       </PlatformContext.Provider>,
     );
@@ -209,9 +217,11 @@ describe('Quick Chat end-to-end behavior', () => {
     expect(document.title).toContain('Quick Chat');
     expect(document.title).not.toContain('draft:');
 
-    // Pinned entry is visible
+    // Quick Chat entry is in the top navigation outside the workspaces listbox
     const quickChatBtn = screen.getByRole('button', { name: /Quick Chat/i });
+    const sessionsListbox = screen.getByRole('listbox');
     expect(quickChatBtn).toBeTruthy();
+    expect(sessionsListbox.contains(quickChatBtn)).toBe(false);
 
     // Normal workspace and session remain visible
     expect(screen.getByText('project-alpha')).toBeTruthy();
