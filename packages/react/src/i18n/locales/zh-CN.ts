@@ -115,6 +115,14 @@
   // DiffView
   'diff.title': '差异',
   'diff.emptyState': '无差异可显示',
+  'diff.modeAuto': '自动',
+  'diff.modeSplit': '双栏',
+  'diff.modeUnified': '单栏',
+  'diff.modeAutoSplitHint': '自动（当前：双栏）',
+  'diff.modeAutoUnifiedHint': '自动（当前：单栏）',
+  'diff.occurrences': '×{count} 处替换',
+  'diff.truncatedNotice': '改动跨度较大，已简化展示部分区块',
+  'diff.noChanges': '无文本变更',
 
   // AcpProvider
   'loading.connecting': '正在连接智能体...',

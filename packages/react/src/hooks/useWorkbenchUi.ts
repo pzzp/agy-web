@@ -5,6 +5,7 @@ import { readUiPref, writeUiPref } from '../utils/uiPrefs';
 
 export type RightPanelTabId = 'files' | 'changes' | 'artifacts' | 'search';
 export type WorkDetailsMode = 'compact' | 'standard' | 'detailed' | 'verbose';
+export type DiffViewMode = 'auto' | 'split' | 'unified';
 export type { QueueFlushMode };
 
 export interface PersistedTerminalTab {
@@ -64,6 +65,8 @@ const WORK_DETAILS_ORDER: readonly WorkDetailsMode[] = [
   'detailed',
   'verbose',
 ];
+
+const DIFF_VIEW_MODES: readonly DiffViewMode[] = ['auto', 'split', 'unified'];
 
 const SESSION_TERMINALS_STORAGE_KEY = 'acp:session-terminals:v1';
 const SESSION_FILE_PANELS_STORAGE_KEY = 'acp:session-files:v1';
@@ -434,6 +437,7 @@ export interface WorkbenchUiState {
   chatSearchRequest: ChatSearchRequest | null;
   composerInsert: ComposerInsertRequest | null;
   workDetailsMode: WorkDetailsMode;
+  diffViewMode: DiffViewMode;
   queueFlushMode: QueueFlushMode;
   desktopNotifications: boolean;
   terminalFontSize: number;
@@ -492,6 +496,7 @@ export interface WorkbenchUiState {
   clearComposerInsert: (seq: number) => void;
   setWorkDetailsMode: (mode: WorkDetailsMode) => void;
   cycleWorkDetailsMode: () => WorkDetailsMode;
+  setDiffViewMode: (mode: DiffViewMode) => void;
   setQueueFlushMode: (mode: QueueFlushMode) => void;
   setDesktopNotifications: (enabled: boolean) => void;
   setTerminalFontSize: (size: number) => void;
@@ -529,6 +534,12 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     'acp:ui:work-details',
     'standard',
     WORK_DETAILS_ORDER,
+  ),
+  diffViewMode: readUiPref(
+    'acp_diff_view_mode',
+    'acp:ui:diff-view-mode',
+    'auto',
+    DIFF_VIEW_MODES,
   ),
   queueFlushMode: initialQueueFlushMode,
   desktopNotifications: readBoolPref('acp_desktop_notify', 'acp:ui:desktop-notify', true),
@@ -957,6 +968,11 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
     writeUiPref('acp_work_details', 'acp:ui:work-details', next);
     set({ workDetailsMode: next });
     return next;
+  },
+
+  setDiffViewMode: (mode) => {
+    writeUiPref('acp_diff_view_mode', 'acp:ui:diff-view-mode', mode);
+    set({ diffViewMode: mode });
   },
 
   setQueueFlushMode: (mode) => {

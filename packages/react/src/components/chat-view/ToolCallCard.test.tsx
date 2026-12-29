@@ -60,4 +60,98 @@ describe('ToolCallCard file locations', () => {
     expect(screen.getByText('$ pnpm test')).toBeDefined();
     expect(screen.getByText('PASS all tests')).toBeDefined();
   });
+
+  it('renders real edit diff and exact stats for completed edit_file', () => {
+    const oldText = 'const a = 1;\nconst width = 1280;\nconst b = 2;\n';
+    const newText = 'const a = 1;\nconst width = 1120;\nconst b = 2;\n';
+    const editTool: ToolCallState = {
+      toolCallId: 'edit-ok-1',
+      title: 'File src/config.ts',
+      name: 'edit_file',
+      kind: 'edit',
+      status: 'completed',
+      rawInput: { Path: '/repo/src/config.ts', Target: '1280', Replacement: '1120' },
+      content: [{ type: 'diff', path: '/repo/src/config.ts', oldText, newText }],
+    };
+
+    render(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={editTool}
+        expanded
+        onExpandedChange={() => {}}
+      />,
+    );
+
+    // Exact +1 -1 stats appear in header & diff bar; unchanged lines are not dumped
+    expect(screen.getAllByText('+1').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('-1').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/const a = 1;/)).toBeNull();
+    expect(screen.getByText('1280')).toBeDefined();
+    expect(screen.getByText('1120')).toBeDefined();
+  });
+
+  it('does not render diff viewer or fake +/- stats when edit_file fails or is in progress', () => {
+    const failedEdit: ToolCallState = {
+      toolCallId: 'edit-fail-1',
+      title: 'File src/config.ts',
+      name: 'edit_file',
+      kind: 'edit',
+      status: 'failed',
+      rawInput: { Path: '/repo/src/config.ts', Target: 'missing', Replacement: 'new' },
+      rawOutput: 'target content not found in the file',
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'target content not found in the file' },
+        },
+      ],
+    };
+
+    const { container } = render(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={failedEdit}
+        expanded
+        onExpandedChange={() => {}}
+      />,
+    );
+
+    expect(screen.getByText('target content not found in the file')).toBeDefined();
+    expect(screen.queryByText('+1')).toBeNull();
+    expect(screen.queryByText('-1')).toBeNull();
+    expect(container.querySelector('[data-diff-layout]')).toBeNull();
+  });
+
+  it('renders write_file as a plain file preview without diff viewer or +/- stats', () => {
+    const writeTool: ToolCallState = {
+      toolCallId: 'write-1',
+      title: 'File src/new.ts',
+      name: 'write_file',
+      kind: 'edit',
+      status: 'completed',
+      rawInput: { Path: '/repo/src/new.ts', Content: 'export const x = 1;\nexport const y = 2;\n' },
+      content: [
+        {
+          type: 'diff',
+          path: '/repo/src/new.ts',
+          newText: 'export const x = 1;\nexport const y = 2;\n',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={writeTool}
+        expanded
+        onExpandedChange={() => {}}
+      />,
+    );
+
+    expect(screen.getByText('2 lines')).toBeDefined();
+    expect(screen.getByText(/export const x = 1;/)).toBeDefined();
+    expect(screen.queryByText('+2')).toBeNull();
+    expect(container.querySelector('[data-diff-layout]')).toBeNull();
+  });
 });

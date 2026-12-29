@@ -115,6 +115,14 @@ export const enUS = {
   // DiffView
   'diff.title': 'Diff',
   'diff.emptyState': 'No diffs to display',
+  'diff.modeAuto': 'Auto',
+  'diff.modeSplit': 'Split',
+  'diff.modeUnified': 'Unified',
+  'diff.modeAutoSplitHint': 'Auto (currently: Split)',
+  'diff.modeAutoUnifiedHint': 'Auto (currently: Unified)',
+  'diff.occurrences': '×{count} replacements',
+  'diff.truncatedNotice': 'Large edit span simplified to block diff',
+  'diff.noChanges': 'No text changes',
 
   // AcpProvider
   'loading.connecting': 'Connecting to agents...',

@@ -17,7 +17,14 @@ import {
 } from '@ant-design/icons';
 import type { ToolCallState, SessionId } from '@acp-components/core';
 import type { ToolCallLocation } from '@acp-components/core';
-import { DiffView } from '../diff-view';
+import {
+  DiffView,
+  extractEditActionsFromRawInput,
+  getComputedDiff,
+  isWriteOnlyTool,
+  type ComputedDiff,
+  type DiffEntry,
+} from '../diff-view';
 import { useSessionTerminals } from '../../hooks/useSession';
 import { useCopy } from '../../hooks/useCopy';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
@@ -72,55 +79,80 @@ function formatStructuredPayload(val: unknown): string {
   }
 }
 
-function computeEditStats(toolCall: ToolCallState): { added: number; removed: number } | null {
-  let added = 0;
-  let removed = 0;
-  let found = false;
+interface ResolvedDiffBlock {
+  itemIndex: number;
+  entries: DiffEntry[];
+  added: number;
+  removed: number;
+}
 
-  for (const item of toolCall.content ?? []) {
-    if (item.type === 'diff') {
-      if (item.patch?.text) {
-        found = true;
-        for (const line of item.patch.text.split('\n')) {
-          if (line.startsWith('+') && !line.startsWith('+++')) added++;
-          else if (line.startsWith('-') && !line.startsWith('---')) removed++;
-        }
-      } else if (item.oldText != null || item.newText != null) {
-        found = true;
-        const oldLines = item.oldText ? item.oldText.split('\n').length : 0;
-        const newLines = item.newText ? item.newText.split('\n').length : 0;
-        if (newLines >= oldLines) {
-          added += newLines - oldLines;
-        } else {
-          removed += oldLines - newLines;
-        }
-      }
+function resolveCompletedEditDiffs(toolCall: ToolCallState): Map<number, ResolvedDiffBlock> {
+  const result = new Map<number, ResolvedDiffBlock>();
+  if (toolCall.status !== 'completed') return result;
+  if (isWriteOnlyTool(toolCall.name, toolCall.rawInput)) return result;
+
+  const content = toolCall.content ?? [];
+  if (content.length === 0) return result;
+  const editActions = extractEditActionsFromRawInput(toolCall.rawInput);
+
+  for (let i = 0; i < content.length; i++) {
+    const item = content[i];
+    if (item.type !== 'diff') continue;
+
+    // Pure file creation without oldText, edit actions, or unified patch renders as a preview, not a diff.
+    const hasPatch = Boolean(item.patch?.text);
+    const hasOldText = item.oldText != null;
+    if (!hasPatch && !hasOldText && editActions.length === 0) {
+      continue;
     }
+
+    const changes = item.changes ?? [];
+    const baseEntries =
+      changes.length > 0
+        ? changes.map((change, changeIdx) => ({
+            path: change.path ?? change.oldPath ?? item.path ?? 'diff',
+            oldText: changeIdx === 0 ? (item.oldText ?? undefined) : undefined,
+            newText: changeIdx === 0 ? (item.newText ?? '') : '',
+            patchText: changeIdx === 0 ? item.patch?.text : undefined,
+            edits: changeIdx === 0 && editActions.length > 0 ? editActions : undefined,
+            fileType: change.fileType ?? undefined,
+          }))
+        : [
+            {
+              path: item.path ?? 'diff',
+              oldText: item.oldText ?? undefined,
+              newText: item.newText ?? '',
+              patchText: item.patch?.text,
+              edits: editActions.length > 0 ? editActions : undefined,
+            },
+          ];
+
+    let added = 0;
+    let removed = 0;
+    const entries: DiffEntry[] = baseEntries.map((entry, entryIdx) => {
+      const computed: ComputedDiff = getComputedDiff(
+        {
+          oldText: entry.oldText,
+          newText: entry.newText,
+          patchText: entry.patchText,
+          edits: entry.edits,
+        },
+        item,
+        `entry:${entryIdx}:${entry.path}`,
+      );
+      added += computed.stats.added;
+      removed += computed.stats.removed;
+      return {
+        ...entry,
+        cacheOwner: item,
+        computed,
+      };
+    });
+
+    result.set(i, { itemIndex: i, entries, added, removed });
   }
 
-  if (!found) {
-    const inp = asRecord(toolCall.rawInput);
-    if (inp) {
-      if (typeof inp.Target === 'string' || typeof inp.Replacement === 'string') {
-        found = true;
-        removed += typeof inp.Target === 'string' && inp.Target ? inp.Target.split('\n').length : 0;
-        added += typeof inp.Replacement === 'string' && inp.Replacement ? inp.Replacement.split('\n').length : 0;
-      } else if (Array.isArray(inp.Edits)) {
-        found = true;
-        for (const e of inp.Edits) {
-          const rec = asRecord(e);
-          if (!rec) continue;
-          if (typeof rec.Target === 'string' && rec.Target) removed += rec.Target.split('\n').length;
-          if (typeof rec.Replacement === 'string' && rec.Replacement) added += rec.Replacement.split('\n').length;
-        }
-      } else if (typeof inp.Content === 'string') {
-        found = true;
-        added += inp.Content ? inp.Content.split('\n').length : 0;
-      }
-    }
-  }
-
-  return found && (added > 0 || removed > 0) ? { added, removed } : null;
+  return result;
 }
 
 function extractCommandString(toolCall: ToolCallState): string | null {
@@ -236,7 +268,18 @@ export const ToolCallCard = React.memo(function ToolCallCard({
 
   const commandStr = useMemo(() => (isShell ? extractCommandString(toolCall) : null), [isShell, toolCall]);
   const searchQuery = useMemo(() => (isSearch ? extractSearchQuery(toolCall) : null), [isSearch, toolCall]);
-  const editStats = useMemo(() => computeEditStats(toolCall), [toolCall]);
+  const resolvedDiffs = useMemo(() => resolveCompletedEditDiffs(toolCall), [toolCall]);
+  const editStats = useMemo(() => {
+    let added = 0;
+    let removed = 0;
+    for (const block of resolvedDiffs.values()) {
+      added += block.added;
+      removed += block.removed;
+    }
+    return added > 0 || removed > 0 ? { added, removed } : null;
+  }, [resolvedDiffs]);
+  const hasEditDiffBlocks = resolvedDiffs.size > 0;
+  const isFailed = toolCall.status === 'failed';
   const subagentRole = useMemo(() => {
     if (!isSubagent) return null;
     const inp = asRecord(toolCall.rawInput);
@@ -310,45 +353,58 @@ export const ToolCallCard = React.memo(function ToolCallCard({
       )}
 
       {expanded && (hasContent || showRawFallback) && (
-        <div className={styles.acpToolCallBody}>
+        <div
+          className={`${styles.acpToolCallBody}${
+            hasEditDiffBlocks && !showRawFallback ? ` ${styles.acpToolCallBodyDiff}` : ''
+          }`}
+        >
           {hasContent && toolCall.content!.map((item, i) => {
             switch (item.type) {
               case 'content': {
                 return item.content.type === 'text' ? (
-                  <pre key={i} className={styles.acpToolCallContentText}>
+                  <pre
+                    key={i}
+                    className={`${styles.acpToolCallContentText}${
+                      isFailed ? ` ${styles.acpToolCallContentTextError}` : ''
+                    }`}
+                  >
                     {stripAnsi(item.content.text)}
                   </pre>
                 ) : null;
               }
               case 'diff': {
-                const d = item;
-                type DiffItem = {
-                  path: string;
-                  oldText?: string;
-                  newText: string;
-                  fileType?: string;
-                };
-                const changes = d.changes ?? [];
-                const diffItems: DiffItem[] = changes.length > 0
-                  ? changes.map((change) => ({
-                    path: change.path ?? change.oldPath ?? 'unknown path',
-                    newText: '',
-                    fileType: change.fileType ?? undefined,
-                  }))
-                  : d.path
-                    ? [{ path: d.path, oldText: d.oldText ?? undefined, newText: d.newText ?? '' }]
-                    : [{ path: 'diff', newText: '' }];
+                if (toolCall.status !== 'completed') {
+                  return null;
+                }
+                const resolved = resolvedDiffs.get(i);
+                if (resolved) {
+                  return (
+                    <DiffView
+                      key={i}
+                      embedded
+                      diffs={resolved.entries}
+                      onNavigate={onNavigate}
+                    />
+                  );
+                }
+                // Write-only / new-file creation: render a clean code preview instead of a fake diff.
+                const previewText = item.newText ?? '';
+                if (!previewText) return null;
+                const previewPath = item.path ?? 'file';
+                const previewBasename = previewPath.replace(/\\/g, '/').split('/').pop() || previewPath;
+                const lineCount = previewText.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').length;
                 return (
-                  <DiffView
-                    key={i}
-                    diffs={diffItems.map((change, changeIndex) => ({
-                      path: change.path,
-                      oldText: 'oldText' in change ? change.oldText : undefined,
-                      newText: change.newText,
-                      patchText: changeIndex === 0 ? d.patch?.text : undefined,
-                      fileType: change.fileType,
-                    }))}
-                  />
+                  <div key={i} className={styles.acpToolCallFilePreview}>
+                    <div className={styles.acpToolCallFilePreviewHeader}>
+                      <span className={styles.acpToolCallFilePreviewName} title={previewPath}>
+                        {previewBasename}
+                      </span>
+                      <span className={styles.acpToolCallFilePreviewMeta}>
+                        {lineCount} {lineCount === 1 ? 'line' : 'lines'}
+                      </span>
+                    </div>
+                    <pre className={styles.acpToolCallFilePreviewCode}>{previewText}</pre>
+                  </div>
                 );
               }
               case 'terminal': {
