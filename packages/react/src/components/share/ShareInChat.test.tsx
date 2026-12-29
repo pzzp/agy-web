@@ -188,13 +188,17 @@ describe('In-chat share selection & ShareViewer', () => {
       selectedBlockIds: ['user:u1', 'tg-a1-1', 'part:a1-2'],
     });
 
-    // Public read-only URL appears inline in the bottom bar
-    const urlInput = await screen.findByLabelText('分享链接');
-    expect((urlInput as HTMLInputElement).value).toContain('/share/ShareInChat1234567890');
+    // Public read-only URL appears inline in the bottom bar as a directly clickable link
+    const urlLink = (await screen.findByRole('link', { name: '分享链接' })) as HTMLAnchorElement;
+    expect(urlLink.getAttribute('href')).toContain('/share/ShareInChat1234567890');
+    expect(urlLink.getAttribute('target')).toBe('_blank');
 
-    // Existing shares popover lists the newly created share and supports revoking it
+    // Existing shares popover lists the newly created share as a clickable link and supports revoking it
     fireEvent.click(screen.getByRole('button', { name: /已分享 \(1\)/ }));
     expect(screen.getByText('已生成的只读分享')).toBeTruthy();
+    const existingItemLink = screen.getByRole('link', { name: /Fix summary/ }) as HTMLAnchorElement;
+    expect(existingItemLink.getAttribute('href')).toContain('/share/ShareInChat1234567890');
+    expect(existingItemLink.getAttribute('target')).toBe('_blank');
     fireEvent.click(screen.getByRole('button', { name: '撤销分享' }));
     await waitFor(() => expect(removeMock).toHaveBeenCalledWith('ShareInChat1234567890'));
   });

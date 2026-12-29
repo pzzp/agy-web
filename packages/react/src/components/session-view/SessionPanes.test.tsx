@@ -1410,10 +1410,13 @@ describe('SessionPanes drop targeting', () => {
     // No separate "Shares 1" / "分享 1" status chip exists
     expect(screen.queryByRole('button', { name: /^(Shares 1|分享 1)$/i })).toBeNull();
 
-    // Clicking opens the Shared Links popover instead of jumping straight into share mode
+    // Clicking opens the Shared Links popover instead of jumping straight into share mode,
+    // and clicking the share item itself opens the public share page in a new tab
     fireEvent.click(shareBtnWithCount);
     expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('false');
-    expect(screen.getByText('Benchmark Notes')).toBeDefined();
+    const shareItemLink = screen.getByRole('link', { name: /Benchmark Notes/ });
+    expect(shareItemLink.getAttribute('href')).toContain('/share/ShareBtnMerge12345678');
+    expect(shareItemLink.getAttribute('target')).toBe('_blank');
     expect(screen.getByText(/No title|无标题/i)).toBeDefined();
 
     // Clicking "New Share" inside the popover enters share mode, and clicking the header button exits it

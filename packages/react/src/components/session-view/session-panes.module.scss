@@ -421,6 +421,17 @@
   gap: 2px;
 }
 
+.acp-header-share-link {
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
+
+  &:hover .acp-header-task-label {
+    color: var(--acp-color-accent-text, var(--acp-color-accent));
+    text-decoration: underline;
+  }
+}
+
 .acp-header-task-label {
   font-size: 12px;
   font-weight: 500;

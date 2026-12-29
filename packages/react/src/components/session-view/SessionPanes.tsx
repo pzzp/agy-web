@@ -1873,8 +1873,18 @@ const Pane = memo(function Pane({
                         return (
                           <div key={item.shareId} className={styles.acpHeaderTaskCard}>
                             <div className={styles.acpHeaderTaskRow}>
-                              <div className={styles.acpHeaderTaskInfo}>
-                                <div className={styles.acpHeaderTaskLabel} title={item.title}>
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={`${styles.acpHeaderTaskInfo} ${styles.acpHeaderShareLink}`}
+                                title={
+                                  isZh
+                                    ? `${item.title}（点击在新窗口打开）`
+                                    : `${item.title} (open in new tab)`
+                                }
+                              >
+                                <div className={styles.acpHeaderTaskLabel}>
                                   {item.title}
                                 </div>
                                 <div className={styles.acpHeaderTaskSub}>
@@ -1894,7 +1904,7 @@ const Pane = memo(function Pane({
                                     <span>{isZh ? '无标题' : 'No title'}</span>
                                   )}
                                 </div>
-                              </div>
+                              </a>
                               <div className={styles.acpHeaderTaskActions}>
                                 {platform?.shares?.update && (
                                   <button

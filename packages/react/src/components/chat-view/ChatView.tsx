@@ -3958,8 +3958,18 @@ export function ChatView({
                                   isEditingThis ? ` ${styles.acpShareHistoryItemActive}` : ''
                                 }`}
                               >
-                                <div className={styles.acpShareHistoryMeta}>
-                                  <div className={styles.acpShareHistoryTitle} title={item.title}>
+                                <a
+                                  href={url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={styles.acpShareHistoryMeta}
+                                  title={
+                                    isZh
+                                      ? `${item.title}（点击在新窗口打开）`
+                                      : `${item.title} (open in new tab)`
+                                  }
+                                >
+                                  <div className={styles.acpShareHistoryTitle}>
                                     {item.title}
                                   </div>
                                   <div className={styles.acpShareHistorySub}>
@@ -3983,7 +3993,7 @@ export function ChatView({
                                       </>
                                     )}
                                   </div>
-                                </div>
+                                </a>
                                 <div className={styles.acpShareHistoryActions}>
                                   {platform?.shares?.update && (
                                     <button
@@ -4260,14 +4270,19 @@ export function ChatView({
                           : 'Read-only link ready'}
                     </span>
                   </span>
-                  <input
-                    type="text"
-                    readOnly
+                  <a
+                    href={buildPublicShareUrl(createdShare.shareId)}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className={styles.acpShareResultUrl}
-                    value={buildPublicShareUrl(createdShare.shareId)}
-                    onFocus={(e) => e.currentTarget.select()}
                     aria-label={isZh ? '分享链接' : 'Share URL'}
-                  />
+                    title={isZh ? '点击在新窗口打开查看' : 'Click to open in new tab'}
+                  >
+                    <span className={styles.acpShareResultUrlText}>
+                      {buildPublicShareUrl(createdShare.shareId)}
+                    </span>
+                    <ExportOutlined aria-hidden="true" className={styles.acpShareResultUrlIcon} />
+                  </a>
                 </div>
                 <div className={styles.acpShareResultActions}>
                   <button
