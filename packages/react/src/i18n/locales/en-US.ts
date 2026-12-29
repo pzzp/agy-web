@@ -198,6 +198,7 @@ export const enUS = {
   'settingsView.back': 'Back to Session',
   'settingsView.sectionAppearance': 'Appearance',
   'settingsView.sectionAntigravity': 'Antigravity',
+  'settingsView.sectionSkills': 'Skills',
   'settingsView.sectionAgents': 'Agents',
   'settingsView.theme': 'Theme',
   'settingsView.themeDark': 'Dark',

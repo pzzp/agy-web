@@ -2779,7 +2779,6 @@ export function ChatView({
     [],
   );
 
-  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const [shareSelectedIds, setShareSelectedIds] = useState<Set<string>>(() => new Set());
   const [shareBlockSplits, setShareBlockSplits] = useState<Record<string, number[]>>({});
   const shareBlockSplitsRef = useRef(shareBlockSplits);
@@ -2829,10 +2828,8 @@ export function ChatView({
         }
       }
     }
-    return extractShareableBlocks(chunks, {
-      splitToolCalls: workDetailsMode === 'verbose',
-    });
-  }, [shareMode, rounds, internalEventsByRound, workDetailsMode]);
+    return extractShareableBlocks(chunks);
+  }, [shareMode, rounds, internalEventsByRound]);
 
   const baseShareBlocksRef = useRef(baseShareBlocks);
   baseShareBlocksRef.current = baseShareBlocks;

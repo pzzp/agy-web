@@ -27,7 +27,6 @@ import {
 } from '../diff-view';
 import { useSessionTerminals } from '../../hooks/useSession';
 import { useCopy } from '../../hooks/useCopy';
-import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import styles from './tool-call.module.scss';
 
 export interface ToolCallCardProps {
@@ -249,7 +248,6 @@ export const ToolCallCard = React.memo(function ToolCallCard({
   expanded,
   onExpandedChange,
 }: ToolCallCardProps) {
-  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const { copied: cmdCopied, copy: copyCmd } = useCopy();
   const hasContent = Boolean(toolCall.content && toolCall.content.length > 0);
   const terminals = useSessionTerminals(sessionId);
@@ -289,7 +287,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({
   const rawInputText = useMemo(() => formatStructuredPayload(toolCall.rawInput), [toolCall.rawInput]);
   const rawOutputText = useMemo(() => formatStructuredPayload(toolCall.rawOutput), [toolCall.rawOutput]);
   const hasRawData = Boolean(rawInputText || rawOutputText);
-  const showRawFallback = (!hasContent && hasRawData) || (workDetailsMode === 'verbose' && hasRawData);
+  const showRawFallback = !hasContent && hasRawData;
 
   return (
     <div className={styles.acpToolCall}>

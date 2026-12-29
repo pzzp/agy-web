@@ -706,20 +706,6 @@
   }
 }
 
-.acp-split-pane__mode-btn {
-  width: auto;
-  padding: 0 6px;
-  gap: 3px;
-}
-
-.acp-split-pane__mode-badge {
-  font-family: var(--acp-font-mono);
-  font-size: 9.5px;
-  font-weight: 700;
-  line-height: 1;
-  color: var(--acp-color-accent-text);
-}
-
 // ---------------------------------------------------------------------------
 // Pane body — holds the ChatView (header hidden)
 // ---------------------------------------------------------------------------

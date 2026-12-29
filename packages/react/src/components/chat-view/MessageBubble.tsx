@@ -19,14 +19,11 @@ import { sessionStore, isUserVisibleContent } from '@acp-components/core';
 import { useOptionalFileNavigation } from '../../context/FileNavigationContext';
 import { useCopy } from '../../hooks/useCopy';
 import { openImageLightbox } from '../../hooks/useImageLightbox';
-import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
-import type { WorkDetailsMode } from '../../hooks/useWorkbenchUi';
 import { useI18n } from '../../i18n';
 import { parseFileLink, safeDecode } from '../../utils/fileLink';
 import {
   buildAgentBubbleSegments,
   extractPartRawMarkdown,
-  getToolCallShareBlockId,
   sliceMarkdownUnits,
   splitMarkdownUnits,
   type ShareSelectionController,
@@ -348,17 +345,15 @@ function collectEditedFiles(messages: Message[]): string[] {
 function ToolCallGroup({
   sessionId,
   toolCalls,
-  workDetailsMode,
   onNavigateFile,
 }: {
   sessionId: SessionId | null;
   toolCalls: ToolCallState[];
-  workDetailsMode: WorkDetailsMode;
   onNavigateFile?: (path: string, line?: number | null) => void;
 }) {
   const { i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
-  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   const runningCalls = toolCalls.filter(
     (tc) => tc.status === 'in_progress' || tc.status === 'pending',
@@ -368,16 +363,12 @@ function ToolCallGroup({
   const summary = useMemo(() => summarizeToolKinds(toolCalls, isZh), [toolCalls, isZh]);
   const activeTitle = runningCalls[runningCalls.length - 1]?.title;
 
-  const autoExpanded =
-    workDetailsMode === 'detailed' && (runningCalls.length > 0 || failedCount > 0);
-  const expanded = manualExpanded ?? autoExpanded;
-
   return (
     <div className={styles.acpToolGroup}>
       <button
         type="button"
         className={styles.acpToolGroupHeader}
-        onClick={() => setManualExpanded(!expanded)}
+        onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
       >
         <span className={`${styles.acpToolGroupChevron}${expanded ? ` ${styles.acpToolGroupChevronOpen}` : ''}`}>
@@ -413,25 +404,19 @@ function ToolCallGroup({
       </button>
       {expanded && (
         <div className={styles.acpToolGroupBody}>
-          {toolCalls.map((tc) => {
-            const tcExpanded =
-              tc.expanded ??
-              (workDetailsMode === 'detailed' &&
-                (tc.status === 'in_progress' || tc.status === 'failed'));
-            return (
-              <ToolCallCard
-                key={tc.toolCallId}
-                sessionId={sessionId}
-                toolCall={tc}
-                onNavigate={onNavigateFile}
-                expanded={tcExpanded}
-                onExpandedChange={(value) => {
-                  if (!sessionId) return;
-                  sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
-                }}
-              />
-            );
-          })}
+          {toolCalls.map((tc) => (
+            <ToolCallCard
+              key={tc.toolCallId}
+              sessionId={sessionId}
+              toolCall={tc}
+              onNavigate={onNavigateFile}
+              expanded={Boolean(tc.expanded)}
+              onExpandedChange={(value) => {
+                if (!sessionId) return;
+                sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+              }}
+            />
+          ))}
         </div>
       )}
     </div>
@@ -441,7 +426,6 @@ function ToolCallGroup({
 export const MessageBubble = React.memo(function MessageBubble({ sessionId, messages, isStreaming = false, onNavigateFile, onRetry, shareSelection }: MessageBubbleProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
-  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const navCtx = useOptionalFileNavigation();
   const resolvedNavigateFile = onNavigateFile ?? navCtx?.onNavigateFile;
   const resolvedCwd = navCtx?.cwd;
@@ -485,61 +469,14 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
       <div className={styles.acpMessageBubbleContent}>
         {segments.map((seg) => {
           if (seg.kind === 'tool_group') {
-            if (workDetailsMode === 'verbose') {
-              return (
-                <React.Fragment key={seg.key}>
-                  {seg.toolCalls.map((tc, idx) => {
-                    const blockId = getToolCallShareBlockId(seg.shareBlockId, tc.toolCallId, idx);
-                    const card = (
-                      <ToolCallCard
-                        key={tc.toolCallId}
-                        sessionId={sessionId}
-                        toolCall={tc}
-                        onNavigate={resolvedNavigateFile}
-                        expanded={tc.expanded ?? true}
-                        onExpandedChange={(value) => {
-                          if (!sessionId) return;
-                          sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
-                        }}
-                      />
-                    );
-                    const label = isZh
-                      ? `选择工具调用：${tc.title || tc.name || '工具'}`
-                      : `Select tool call: ${tc.title || tc.name || 'tool'}`;
-                    return wrapSelectable(blockId, label, card, 'center');
-                  })}
-                </React.Fragment>
-              );
-            }
-            const toolNode =
-              seg.toolCalls.length === 1 && workDetailsMode !== 'compact' ? (
-                <ToolCallCard
-                  key={seg.toolCalls[0].toolCallId}
-                  sessionId={sessionId}
-                  toolCall={seg.toolCalls[0]}
-                  onNavigate={resolvedNavigateFile}
-                  expanded={
-                    seg.toolCalls[0].expanded ??
-                    (workDetailsMode === 'detailed' &&
-                      (seg.toolCalls[0].status === 'in_progress' ||
-                        seg.toolCalls[0].status === 'failed'))
-                  }
-                  onExpandedChange={(value) => {
-                    if (!sessionId) return;
-                    sessionStore
-                      .getState()
-                      .setToolCallExpanded(sessionId, seg.toolCalls[0].toolCallId, value);
-                  }}
-                />
-              ) : (
-                <ToolCallGroup
-                  key={seg.key}
-                  sessionId={sessionId}
-                  toolCalls={seg.toolCalls}
-                  workDetailsMode={workDetailsMode}
-                  onNavigateFile={resolvedNavigateFile}
-                />
-              );
+            const toolNode = (
+              <ToolCallGroup
+                key={seg.key}
+                sessionId={sessionId}
+                toolCalls={seg.toolCalls}
+                onNavigateFile={resolvedNavigateFile}
+              />
+            );
             const toolLabel = isZh
               ? `选择工具调用（${seg.toolCalls.length} 项）`
               : `Select tool calls (${seg.toolCalls.length})`;

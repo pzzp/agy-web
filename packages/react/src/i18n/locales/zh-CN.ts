@@ -198,6 +198,7 @@
   'settingsView.back': '返回会话',
   'settingsView.sectionAppearance': '外观',
   'settingsView.sectionAntigravity': 'Antigravity 配置',
+  'settingsView.sectionSkills': '技能',
   'settingsView.sectionAgents': '智能体',
   'settingsView.theme': '主题',
   'settingsView.themeDark': '深色',

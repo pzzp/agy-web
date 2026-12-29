@@ -24,7 +24,6 @@ import {
   DownloadOutlined,
   EditOutlined,
   ExportOutlined,
-  EyeOutlined,
   FileTextOutlined,
   ForkOutlined,
   LinkOutlined,
@@ -434,7 +433,6 @@ const Pane = memo(function Pane({
   const { getClient } = useAcpContext();
   const platform = useContext(PlatformContext);
   const { openFile: openFileAction } = useFileViewer();
-  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const navigateFile = onNavigateFile ?? openFileAction;
   const { forkSession, setActiveSession } = useSessions();
   const [isForking, setIsForking] = useState(false);
@@ -1525,25 +1523,6 @@ const Pane = memo(function Pane({
                 <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
               </button>
             )}
-            <button
-              type="button"
-              className={`${styles.acpSplitPaneBtn} ${styles.acpSplitPaneModeBtn}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                const next = workbenchUiStore.getState().cycleWorkDetailsMode();
-                showToast({
-                  kind: 'info',
-                  message: isZh ? `过程详情：${next}` : `Work details: ${next}`,
-                });
-              }}
-              aria-label={isZh ? `切换过程详情粒度 (${workDetailsMode})` : `Work details mode (${workDetailsMode})`}
-              title={isZh ? `过程详情粒度：${workDetailsMode}（点击切换）` : `Work details: ${workDetailsMode} (click to cycle)`}
-            >
-              <EyeOutlined />
-              <span className={styles.acpSplitPaneModeBadge} aria-hidden="true">
-                {workDetailsMode[0].toUpperCase()}
-              </span>
-            </button>
             <button
               type="button"
               className={styles.acpSplitPaneBtn}

@@ -49,6 +49,7 @@ export {
   SETTINGS_SECTIONS,
   SETTINGS_SECTION_APPEARANCE,
   SETTINGS_SECTION_ANTIGRAVITY,
+  SETTINGS_SECTION_SKILLS,
   SETTINGS_SECTION_SHORTCUTS,
   SETTINGS_SECTION_AGENTS,
 } from './components/settings-view/SettingsView';
@@ -150,7 +151,6 @@ export {
 export type {
   WorkbenchUiState,
   RightPanelTabId,
-  WorkDetailsMode,
   QueueFlushMode,
   PersistedTerminalTab,
 } from './hooks/useWorkbenchUi';

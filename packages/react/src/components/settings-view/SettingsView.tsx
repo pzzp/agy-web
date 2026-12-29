@@ -1,6 +1,14 @@
 import React from 'react';
-import { BgColorsOutlined, ControlOutlined, KeyOutlined, RobotOutlined } from '@ant-design/icons';
+import {
+  AppstoreOutlined,
+  BgColorsOutlined,
+  ControlOutlined,
+  KeyOutlined,
+  RobotOutlined,
+} from '@ant-design/icons';
 import { useI18n } from '../../i18n';
+import { SkillView } from '../skill-view/SkillView';
+import type { Skill } from '../skill-view/SkillView';
 import { AppearancePanel } from './AppearancePanel';
 import { AntigravityPanel } from './AntigravityPanel';
 import { AgentsPanel } from './AgentsPanel';
@@ -14,6 +22,8 @@ import styles from './settings-view.module.scss';
 export interface SettingsViewProps {
   /** Active sub-section id (must match a `SETTINGS_SECTIONS` id). Defaults to appearance. */
   activeSection?: string;
+  /** Called when a skill card is selected inside the Skills settings section. */
+  onSelectSkill?: (skill: Skill) => void;
   /** Extra class on the root */
   className?: string;
 }
@@ -38,6 +48,7 @@ export interface SettingsSectionDef {
 export const SETTINGS_SECTIONS: SettingsSectionDef[] = [
   { id: 'appearance', labelKey: 'settingsView.sectionAppearance', icon: <BgColorsOutlined /> },
   { id: 'antigravity', labelKey: 'settingsView.sectionAntigravity', icon: <ControlOutlined /> },
+  { id: 'skills', labelKey: 'settingsView.sectionSkills', icon: <AppstoreOutlined /> },
   { id: 'agents', labelKey: 'settingsView.sectionAgents', icon: <RobotOutlined /> },
   { id: 'shortcuts', labelKey: 'settingsView.sectionShortcuts', icon: <KeyOutlined /> },
 ];
@@ -46,6 +57,8 @@ export const SETTINGS_SECTIONS: SettingsSectionDef[] = [
 export const SETTINGS_SECTION_APPEARANCE = 'appearance';
 /** The Antigravity CLI configuration & quota section id. */
 export const SETTINGS_SECTION_ANTIGRAVITY = 'antigravity';
+/** The Skills catalog section id. */
+export const SETTINGS_SECTION_SKILLS = 'skills';
 
 /** The Agents management section id. WorkbenchShell jumps here from the
  * sidebar's Agents nav item. */
@@ -62,7 +75,11 @@ export const SETTINGS_SECTION_SHORTCUTS = 'shortcuts';
 // selects which panel renders here. Add new sections by appending to
 // SETTINGS_SECTIONS + a panel branch in `renderPanel`.
 // ---------------------------------------------------------------------------
-export function SettingsView({ activeSection = SETTINGS_SECTION_APPEARANCE, className }: SettingsViewProps) {
+export function SettingsView({
+  activeSection = SETTINGS_SECTION_APPEARANCE,
+  onSelectSkill,
+  className,
+}: SettingsViewProps) {
   const { t } = useI18n();
 
   const rootCls = [styles.acpSettingsView, className || ''].filter(Boolean).join(' ');
@@ -74,6 +91,8 @@ export function SettingsView({ activeSection = SETTINGS_SECTION_APPEARANCE, clas
     switch (activeSection) {
       case SETTINGS_SECTION_ANTIGRAVITY:
         return <AntigravityPanel />;
+      case SETTINGS_SECTION_SKILLS:
+        return <SkillView onSelect={onSelectSkill} />;
       case SETTINGS_SECTION_AGENTS:
         return <AgentsPanel />;
       case SETTINGS_SECTION_SHORTCUTS:

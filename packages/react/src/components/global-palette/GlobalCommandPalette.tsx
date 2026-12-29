@@ -5,7 +5,6 @@ import {
   CodeOutlined,
   DiffOutlined,
   DownloadOutlined,
-  EyeOutlined,
   FileSearchOutlined,
   FileTextOutlined,
   FolderOutlined,
@@ -75,7 +74,6 @@ export function GlobalCommandPalette({
   const quickChatCwd = quickChatStore((s) => s.cwd);
   const quickChatSegments = quickChatStore((s) => s.segments);
   const activeIsQuickChat = isQuickChatSessionId(activeSessionId, quickChatSegments);
-  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const supportsFork = useAcpStore((s) => {
     if (!activeSessionId) return false;
     for (const ws of s.workspaces.values()) {
@@ -306,21 +304,6 @@ export function GlobalCommandPalette({
         run: () => workbenchUiStore.getState().toggleSidebarCollapsed(),
       },
       {
-        id: 'act-work-details',
-        section: isZh ? '快捷操作' : 'Actions',
-        label: isZh
-          ? `切换过程详情粒度（当前：${workDetailsMode}）`
-          : `Cycle Work Details Mode (${workDetailsMode})`,
-        icon: <EyeOutlined />,
-        run: () => {
-          const next = workbenchUiStore.getState().cycleWorkDetailsMode();
-          showToast({
-            kind: 'info',
-            message: isZh ? `过程详情粒度：${next}` : `Work details: ${next}`,
-          });
-        },
-      },
-      {
         id: 'act-skills',
         section: isZh ? '快捷操作' : 'Actions',
         label: isZh ? '查看 Skills' : 'Open Skills',
@@ -401,7 +384,6 @@ export function GlobalCommandPalette({
     platform?.sessionInspector?.getArtifacts,
     supportsFork,
     activeIsQuickChat,
-    workDetailsMode,
     theme,
     setTheme,
     sessions,

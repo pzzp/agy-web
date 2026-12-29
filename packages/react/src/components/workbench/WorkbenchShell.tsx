@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AppstoreOutlined, PlusOutlined } from '@ant-design/icons';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PlusOutlined } from '@ant-design/icons';
 import type { SessionId } from '@acp-components/core';
 import { useActions } from '../../context/HotkeysContext';
 import { Workbench } from './Workbench';
@@ -8,12 +8,14 @@ import { Sidebar } from '../sidebar/Sidebar';
 import type { SidebarNavItem, SidebarViewId } from '../sidebar/Sidebar';
 import { SessionView } from '../session-view/SessionView';
 import { SkillView } from '../skill-view/SkillView';
+import type { Skill } from '../skill-view/SkillView';
 import { NewSessionView } from '../new-session-view';
 import {
   SettingsView,
   SettingsSidebar,
   SETTINGS_SECTION_AGENTS,
   SETTINGS_SECTION_APPEARANCE,
+  SETTINGS_SECTION_SKILLS,
 } from '../settings-view';
 import { useAcpStore } from '../../hooks/useAcpStore';
 import { usePollSessionsActivity } from '../../hooks/useSessionActivity';
@@ -202,7 +204,10 @@ export function WorkbenchShell({
       {
         id: 'skills',
         shortcut: 'Mod+2',
-        handler: () => setCurrent(SIDEBAR_VIEW_SKILLS),
+        handler: () => {
+          setSettingsSection(SETTINGS_SECTION_SKILLS);
+          setCurrent(SIDEBAR_VIEW_SETTINGS);
+        },
         label: t('shortcuts.skills'),
         submenu: t('shortcuts.file'),
       },
@@ -294,11 +299,6 @@ export function WorkbenchShell({
         label: t('sidebar.navNewSession'),
         icon: <PlusOutlined />,
       },
-      {
-        id: SIDEBAR_VIEW_SKILLS,
-        label: t('sidebar.navSkills'),
-        icon: <AppstoreOutlined />,
-      },
       ...navItems.map((it) => ({
         id: it.id,
         label: it.label,
@@ -309,6 +309,22 @@ export function WorkbenchShell({
     [navItems, t],
   );
 
+  const handleSelectSkill = useCallback(
+    (skill: Skill) => {
+      const cmd = `/${skill.name} `;
+      if (resolvedSessionId) {
+        workbenchUiStore.getState().insertToComposer(resolvedSessionId, cmd, 'append');
+        setCurrent(SIDEBAR_VIEW_SESSIONS);
+        showToast({ kind: 'info', message: `Inserted /${skill.name}` });
+      } else {
+        void platform.clipboard?.writeText(cmd).catch(() => {});
+        showToast({ kind: 'info', message: `Copied /${skill.name}` });
+        setCurrent(SIDEBAR_VIEW_NEW_SESSION);
+      }
+    },
+    [resolvedSessionId, platform],
+  );
+
   // ── Main area: resolve the non-session view when `current` is not sessions ─
   const secondaryContent = useMemo(() => {
     if (current === SIDEBAR_VIEW_SESSIONS) return null;
@@ -316,18 +332,7 @@ export function WorkbenchShell({
       return (
         <SkillView
           className={styles.acpWorkbenchShellMainSkillView}
-          onSelect={(skill) => {
-            const cmd = `/${skill.name} `;
-            if (resolvedSessionId) {
-              workbenchUiStore.getState().insertToComposer(resolvedSessionId, cmd, 'append');
-              setCurrent(SIDEBAR_VIEW_SESSIONS);
-              showToast({ kind: 'info', message: `Inserted /${skill.name}` });
-            } else {
-              void platform.clipboard?.writeText(cmd).catch(() => {});
-              showToast({ kind: 'info', message: `Copied /${skill.name}` });
-              setCurrent(SIDEBAR_VIEW_NEW_SESSION);
-            }
-          }}
+          onSelect={handleSelectSkill}
         />
       );
     }
@@ -346,6 +351,7 @@ export function WorkbenchShell({
       return (
         <SettingsView
           activeSection={settingsSection}
+          onSelectSkill={handleSelectSkill}
           className={styles.acpWorkbenchShellMainSettingsView}
         />
       );
@@ -355,10 +361,9 @@ export function WorkbenchShell({
     return injected?.content ?? null;
   }, [
     current,
-    resolvedSessionId,
     navItems,
     settingsSection,
-    platform,
+    handleSelectSkill,
   ]);
 
   // ── Sidebar: pick the dedicated settings sidebar while in settings mode,
@@ -384,7 +389,6 @@ export function WorkbenchShell({
         onOpenSettings={() => setCurrent(SIDEBAR_VIEW_SETTINGS)}
         collapsed={effectiveSidebarCollapsed}
         onToggleCollapse={isMobileViewport ? undefined : toggleSidebarCollapsed}
-        onOpenCommandPalette={() => setGlobalPaletteOpen(true)}
       />
     );
 
@@ -432,8 +436,10 @@ export function WorkbenchShell({
         onClose={() => setGlobalPaletteOpen(false)}
         onNavigateView={(view) => {
           if (view === 'new-session') setCurrent(SIDEBAR_VIEW_NEW_SESSION);
-          else if (view === 'skills') setCurrent(SIDEBAR_VIEW_SKILLS);
-          else if (view === 'settings') setCurrent(SIDEBAR_VIEW_SETTINGS);
+          else if (view === 'skills') {
+            setSettingsSection(SETTINGS_SECTION_SKILLS);
+            setCurrent(SIDEBAR_VIEW_SETTINGS);
+          } else if (view === 'settings') setCurrent(SIDEBAR_VIEW_SETTINGS);
           else setCurrent(SIDEBAR_VIEW_SESSIONS);
         }}
       />

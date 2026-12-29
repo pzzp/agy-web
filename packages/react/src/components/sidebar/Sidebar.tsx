@@ -3,7 +3,6 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   ReloadOutlined,
-  SearchOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
 import { SessionList } from '../session-list';
@@ -16,9 +15,6 @@ import { useAllAgentStatuses } from '../../hooks/useConnectionStatus';
 import { showToast } from '../../hooks/useToast';
 import { useI18n } from '../../i18n';
 import styles from './sidebar.module.scss';
-
-const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
-const MOD_KBD = IS_MAC ? '⌘K' : 'Ctrl+K';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -61,8 +57,6 @@ export interface SidebarProps {
   collapsed?: boolean;
   /** Toggle collapsed state */
   onToggleCollapse?: () => void;
-  /** Open the global command palette (Ctrl+K) */
-  onOpenCommandPalette?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +228,6 @@ export function Sidebar({
   onOpenSettings,
   collapsed = false,
   onToggleCollapse,
-  onOpenCommandPalette,
 }: SidebarProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
@@ -271,19 +264,6 @@ export function Sidebar({
               onClick={() => !item.disabled && onActiveViewChange(item.id)}
             />
           ))}
-          {onOpenCommandPalette && (
-            <button
-              type="button"
-              className={`${styles.acpSidebarNavBtn} ${styles.acpSidebarNavBtnCollapsed}`}
-              onClick={onOpenCommandPalette}
-              aria-label={isZh ? '命令面板 (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
-              title={isZh ? '命令面板 (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
-            >
-              <span className={styles.acpSidebarNavBtnIcon} aria-hidden="true">
-                <SearchOutlined />
-              </span>
-            </button>
-          )}
         </nav>
         <div className={styles.acpSidebarRailSpacer} />
         <div className={`${styles.acpSidebarFooter} ${styles.acpSidebarFooterCollapsed}`}>
@@ -297,7 +277,7 @@ export function Sidebar({
 
   return (
     <div className={`${styles.acpSidebar}${className ? ` ${className}` : ''}`}>
-      {(navItems.length > 0 || onToggleCollapse || onOpenCommandPalette) && (
+      {(navItems.length > 0 || onToggleCollapse) && (
         <div className={styles.acpSidebarTopBar}>
           <nav
             className={styles.acpSidebarNav}
@@ -316,22 +296,6 @@ export function Sidebar({
                 }
               />
             ))}
-            {onOpenCommandPalette && (
-              <button
-                type="button"
-                className={styles.acpSidebarNavBtn}
-                onClick={onOpenCommandPalette}
-                title={isZh ? '全局搜索与命令 (Ctrl+K)' : 'Command Palette (Ctrl+K)'}
-              >
-                <span className={styles.acpSidebarNavBtnIcon} aria-hidden="true">
-                  <SearchOutlined />
-                </span>
-                <span className={styles.acpSidebarNavBtnLabel}>
-                  {isZh ? '快捷命令' : 'Quick Open'}
-                </span>
-                <kbd className={styles.acpSidebarKbd}>{MOD_KBD}</kbd>
-              </button>
-            )}
           </nav>
           {onToggleCollapse && (
             <button

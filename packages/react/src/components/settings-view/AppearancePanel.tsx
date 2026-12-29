@@ -4,7 +4,6 @@ import {
   BgColorsOutlined,
   CodeOutlined,
   ColumnWidthOutlined,
-  EyeOutlined,
   FileTextOutlined,
   FontSizeOutlined,
   GlobalOutlined,
@@ -14,7 +13,7 @@ import { useI18n } from '../../i18n';
 import { useSettings } from '../../context/SettingsContext';
 import { usePlatform } from '../../context/PlatformContext';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
-import type { WorkDetailsMode, QueueFlushMode } from '../../hooks/useWorkbenchUi';
+import type { QueueFlushMode } from '../../hooks/useWorkbenchUi';
 import { showToast } from '../../hooks/useToast';
 import { readUiPref, setUiCookie, writeUiPref } from '../../utils/uiPrefs';
 import styles from './appearance-panel.module.scss';
@@ -53,8 +52,6 @@ export function AppearancePanel() {
   const [sizePreset, setSizePreset] = useState<SizePreset>(() =>
     readUiPref('acp_font_size', 'acp:ui:font-size', 'md', ['sm', 'md', 'lg'] as const),
   );
-  const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
-  const setWorkDetailsMode = workbenchUiStore((s) => s.setWorkDetailsMode);
   const queueFlushMode = workbenchUiStore((s) => s.queueFlushMode);
   const setQueueFlushMode = workbenchUiStore((s) => s.setQueueFlushMode);
   const desktopNotifications = workbenchUiStore((s) => s.desktopNotifications);
@@ -248,34 +245,6 @@ export function AppearancePanel() {
               className={`${styles.acpSettingsViewLangBtn}${sizePreset === id ? ` ${styles.acpSettingsViewLangBtnActive}` : ''}`}
               onClick={() => applySize(id)}
               aria-pressed={sizePreset === id}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Work Details Granularity */}
-      <div className={styles.acpSettingsViewRow}>
-        <span className={styles.acpSettingsViewRowIcon} aria-hidden="true">
-          <EyeOutlined />
-        </span>
-        <span className={styles.acpSettingsViewRowLabel}>
-          {isZh ? '过程详情粒度' : 'Work Details'}
-        </span>
-        <div className={styles.acpSettingsViewLangOptions} role="group" aria-label="Work Details">
-          {([
-            ['compact', isZh ? '精简' : 'Compact'],
-            ['standard', isZh ? '标准' : 'Standard'],
-            ['detailed', isZh ? '详细' : 'Detailed'],
-            ['verbose', isZh ? '完整' : 'Verbose'],
-          ] as ReadonlyArray<[WorkDetailsMode, string]>).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`${styles.acpSettingsViewLangBtn}${workDetailsMode === id ? ` ${styles.acpSettingsViewLangBtnActive}` : ''}`}
-              onClick={() => setWorkDetailsMode(id)}
-              aria-pressed={workDetailsMode === id}
             >
               {label}
             </button>

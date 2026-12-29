@@ -90,4 +90,43 @@ describe('v2 timeline content', () => {
     expect(screen.getByText('100%_report.txt')).toBeDefined();
     expect(screen.getByText('50%_summary.md')).toBeDefined();
   });
+
+  it('keeps thoughts and single tool calls collapsed by default and expands them on click', () => {
+    render(
+      <MessageBubble
+        sessionId="s1"
+        messages={[
+          {
+            id: 'm-collapse',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              { type: 'thought', thought: [{ type: 'text', text: 'Hidden reasoning body' }] },
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  {
+                    toolCallId: 'tc-single',
+                    name: 'read_file',
+                    kind: 'read',
+                    title: 'Read README.md',
+                    status: 'completed',
+                    content: [],
+                  },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    // Both thought content and individual tool call card start collapsed
+    expect(screen.queryByText('Hidden reasoning body')).toBeNull();
+    expect(screen.queryByText('Read README.md')).toBeNull();
+
+    // Clicking the tool group summary expands the individual tool card
+    fireEvent.click(screen.getByRole('button', { name: /1 tool call|已执行 1 项工具调用/i }));
+    expect(screen.getByText('Read README.md')).toBeDefined();
+  });
 });

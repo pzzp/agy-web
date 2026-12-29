@@ -4,7 +4,6 @@ import type { QueueFlushMode } from '@acp-components/core';
 import { readUiPref, writeUiPref } from '../utils/uiPrefs';
 
 export type RightPanelTabId = 'files' | 'changes' | 'artifacts' | 'search';
-export type WorkDetailsMode = 'compact' | 'standard' | 'detailed' | 'verbose';
 export type DiffViewMode = 'auto' | 'split' | 'unified';
 export type { QueueFlushMode };
 
@@ -57,13 +56,6 @@ const RIGHT_PANEL_TABS: readonly RightPanelTabId[] = [
   'changes',
   'artifacts',
   'search',
-];
-
-const WORK_DETAILS_ORDER: readonly WorkDetailsMode[] = [
-  'compact',
-  'standard',
-  'detailed',
-  'verbose',
 ];
 
 const DIFF_VIEW_MODES: readonly DiffViewMode[] = ['auto', 'split', 'unified'];
@@ -436,7 +428,6 @@ export interface WorkbenchUiState {
   sessionFilePanels: Record<string, SessionFilePanelState>;
   chatSearchRequest: ChatSearchRequest | null;
   composerInsert: ComposerInsertRequest | null;
-  workDetailsMode: WorkDetailsMode;
   diffViewMode: DiffViewMode;
   queueFlushMode: QueueFlushMode;
   desktopNotifications: boolean;
@@ -494,8 +485,6 @@ export interface WorkbenchUiState {
   requestChatSearch: (sessionId?: string) => void;
   insertToComposer: (sessionId: string | null, text: string, mode?: 'quote' | 'append') => void;
   clearComposerInsert: (seq: number) => void;
-  setWorkDetailsMode: (mode: WorkDetailsMode) => void;
-  cycleWorkDetailsMode: () => WorkDetailsMode;
   setDiffViewMode: (mode: DiffViewMode) => void;
   setQueueFlushMode: (mode: QueueFlushMode) => void;
   setDesktopNotifications: (enabled: boolean) => void;
@@ -529,12 +518,6 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
   sessionFilePanels: initialSessionFilePanels,
   chatSearchRequest: null,
   composerInsert: null,
-  workDetailsMode: readUiPref(
-    'acp_work_details',
-    'acp:ui:work-details',
-    'standard',
-    WORK_DETAILS_ORDER,
-  ),
   diffViewMode: readUiPref(
     'acp_diff_view_mode',
     'acp:ui:diff-view-mode',
@@ -956,19 +939,6 @@ export const workbenchUiStore = create<WorkbenchUiState>((set, get) => ({
 
   clearComposerInsert: (seq) =>
     set((s) => (s.composerInsert?.seq === seq ? { composerInsert: null } : s)),
-
-  setWorkDetailsMode: (mode) => {
-    writeUiPref('acp_work_details', 'acp:ui:work-details', mode);
-    set({ workDetailsMode: mode });
-  },
-  cycleWorkDetailsMode: () => {
-    const cur = get().workDetailsMode;
-    const idx = WORK_DETAILS_ORDER.indexOf(cur);
-    const next = WORK_DETAILS_ORDER[(idx + 1) % WORK_DETAILS_ORDER.length];
-    writeUiPref('acp_work_details', 'acp:ui:work-details', next);
-    set({ workDetailsMode: next });
-    return next;
-  },
 
   setDiffViewMode: (mode) => {
     writeUiPref('acp_diff_view_mode', 'acp:ui:diff-view-mode', mode);
