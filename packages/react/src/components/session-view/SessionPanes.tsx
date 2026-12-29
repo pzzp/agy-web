@@ -26,7 +26,6 @@ import {
   ExportOutlined,
   FileTextOutlined,
   ForkOutlined,
-  LinkOutlined,
   MinusCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -1393,7 +1392,7 @@ const Pane = memo(function Pane({
         </div>
 
         <div className={styles.acpSplitPaneHeaderRight}>
-          {(plan.length > 0 || taskItems.length > 0 || sessionShares.length > 0) && (
+          {(plan.length > 0 || taskItems.length > 0) && (
             <div
               className={styles.acpSplitPaneStatusGroup}
               role="group"
@@ -1467,30 +1466,6 @@ const Pane = memo(function Pane({
                       : isZh
                         ? `任务 ${taskItems.length}`
                         : `Tasks ${taskItems.length}`}
-                  </span>
-                </button>
-              )}
-
-              {platform?.shares && sessionShares.length > 0 && (
-                <button
-                  type="button"
-                  className={`${styles.acpStatusChip}${
-                    openPopover?.kind === 'shares' ? ` ${styles.acpStatusChipOpen}` : ''
-                  }`}
-                  aria-expanded={openPopover?.kind === 'shares'}
-                  aria-haspopup="dialog"
-                  onClick={(e) => togglePopover({ kind: 'shares' }, e)}
-                  title={
-                    isZh
-                      ? `当前会话已生成 ${sessionShares.length} 个分享链接（点击查看、更新或撤销）`
-                      : `${sessionShares.length} share link(s) for this conversation`
-                  }
-                >
-                  <span className={styles.acpStatusChipIcon}>
-                    <LinkOutlined />
-                  </span>
-                  <span className={styles.acpStatusChipText}>
-                    {isZh ? `分享 ${sessionShares.length}` : `Shares ${sessionShares.length}`}
                   </span>
                 </button>
               )}
@@ -1574,32 +1549,63 @@ const Pane = memo(function Pane({
               <button
                 type="button"
                 className={`${styles.acpSplitPaneBtn}${
-                  shareSelectMode ? ` ${styles.acpSplitPaneBtnActive}` : ''
+                  sessionShares.length > 0 ? ` ${styles.acpSplitPaneBtnWithCount}` : ''
+                }${
+                  shareSelectMode || openPopover?.kind === 'shares'
+                    ? ` ${styles.acpSplitPaneBtnActive}`
+                    : ''
                 }`}
                 onClick={(e) => {
-                  e.stopPropagation();
-                  setOpenPopover(null);
                   if (shareSelectMode) {
+                    e.stopPropagation();
+                    setOpenPopover(null);
                     setShareSelectMode(false);
                     setEditingShareId(null);
+                  } else if (sessionShares.length > 0) {
+                    togglePopover({ kind: 'shares' }, e);
                   } else {
+                    e.stopPropagation();
+                    setOpenPopover(null);
                     setEditingShareId(null);
                     setShareSelectMode(true);
                   }
                 }}
-                aria-pressed={shareSelectMode}
-                aria-label={isZh ? '分享会话' : 'Share conversation'}
+                aria-expanded={
+                  !shareSelectMode && sessionShares.length > 0
+                    ? openPopover?.kind === 'shares'
+                    : undefined
+                }
+                aria-haspopup={!shareSelectMode && sessionShares.length > 0 ? 'dialog' : undefined}
+                aria-pressed={
+                  shareSelectMode || sessionShares.length === 0 ? shareSelectMode : undefined
+                }
+                aria-label={
+                  sessionShares.length > 0
+                    ? isZh
+                      ? `分享会话（已分享 ${sessionShares.length} 个）`
+                      : `Share conversation (${sessionShares.length} shared)`
+                    : isZh
+                      ? '分享会话'
+                      : 'Share conversation'
+                }
                 title={
                   shareSelectMode
                     ? isZh
                       ? '退出分享选择模式'
                       : 'Exit share selection mode'
-                    : isZh
-                      ? '分享当前会话（在对话内勾选内容生成只读链接）'
-                      : 'Share conversation (select items in chat)'
+                    : sessionShares.length > 0
+                      ? isZh
+                        ? `已生成 ${sessionShares.length} 个分享链接（点击查看、更新、撤销或新建）`
+                        : `${sessionShares.length} share link(s) — click to manage or create a new share`
+                      : isZh
+                        ? '分享当前会话（在对话内勾选内容生成只读链接）'
+                        : 'Share conversation (select items in chat)'
                 }
               >
                 <ShareAltOutlined />
+                {sessionShares.length > 0 && (
+                  <span className={styles.acpSplitPaneBtnCount}>{sessionShares.length}</span>
+                )}
               </button>
             )}
             {supportsFork && !isQuickChat && effectiveSubagentPath.length === 0 && (
@@ -1884,6 +1890,9 @@ const Pane = memo(function Pane({
                                       ? `${item.messageCount} 条`
                                       : `${item.messageCount} msg`}
                                   </span>
+                                  {item.showTitle === false && (
+                                    <span>{isZh ? '无标题' : 'No title'}</span>
+                                  )}
                                 </div>
                               </div>
                               <div className={styles.acpHeaderTaskActions}>

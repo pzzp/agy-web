@@ -684,6 +684,19 @@
     color: var(--acp-color-text-primary);
   }
 
+  &--with-count {
+    width: auto;
+    gap: 4px;
+    padding: 0 7px;
+    background: color-mix(in srgb, var(--acp-color-accent-muted) 45%, transparent);
+    color: var(--acp-color-accent-text, var(--acp-color-accent));
+
+    &:hover {
+      background: var(--acp-color-accent-muted);
+      color: var(--acp-color-accent);
+    }
+  }
+
   &--active {
     background: var(--acp-color-accent-muted);
     color: var(--acp-color-accent);
@@ -704,6 +717,13 @@
     cursor: not-allowed;
     opacity: 0.4;
   }
+}
+
+.acp-split-pane__btn-count {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 // ---------------------------------------------------------------------------

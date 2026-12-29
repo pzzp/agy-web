@@ -15,10 +15,23 @@ import {
 } from '../../hooks/useSessionActivity';
 import { SessionPanes } from './SessionPanes';
 
-// Stub ChatView: expose which session each pane is showing via a data attribute.
+// Stub ChatView: expose which session and share state each pane is showing via data attributes.
 vi.mock('../chat-view/ChatView', () => ({
-  ChatView: ({ sessionId }: { sessionId: SessionId }) => (
-    <div data-testid="acp-pane-chat" data-session={sessionId} />
+  ChatView: ({
+    sessionId,
+    shareMode,
+    editingShareId,
+  }: {
+    sessionId: SessionId;
+    shareMode?: boolean;
+    editingShareId?: string | null;
+  }) => (
+    <div
+      data-testid="acp-pane-chat"
+      data-session={sessionId}
+      data-share-mode={shareMode ? 'true' : 'false'}
+      data-editing-share={editingShareId ?? ''}
+    />
   ),
 }));
 
@@ -1317,5 +1330,96 @@ describe('SessionPanes drop targeting', () => {
     await vi.waitFor(() => {
       expect(acpStore.getState().activeSessionId).toBe('s1');
     });
+  });
+
+  it('merges share button and shared count into a single adaptive header control', async () => {
+    seedStore(['s1']);
+    sessionStore.getState().ensureSession('s1');
+
+    // Case 1: 0 existing shares -> clicking the single Share button directly enters/exits share mode
+    const emptyPlatform: Platform = {
+      platform: 'web',
+      os: 'linux',
+      storage: () => ({
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+      }),
+      shares: {
+        create: vi.fn(),
+        list: vi.fn(async () => []),
+        remove: vi.fn(async () => true),
+      },
+    };
+
+    const { unmount } = render(
+      <PlatformContext.Provider value={emptyPlatform}>
+        <AcpContext.Provider value={mockAcpContext}>
+          <SessionPanes sessionId="s1" />
+        </AcpContext.Provider>
+      </PlatformContext.Provider>,
+    );
+
+    const shareBtnZero = screen.getByRole('button', { name: /Share conversation|分享会话/i });
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('false');
+    fireEvent.click(shareBtnZero);
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('true');
+    // Clicking again while in share mode exits cleanly
+    fireEvent.click(shareBtnZero);
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('false');
+    unmount();
+
+    // Case 2: >=1 existing shares -> no separate status-group chip; single button shows count and opens management popover
+    const existingPlatform: Platform = {
+      platform: 'web',
+      os: 'linux',
+      storage: () => ({
+        getItem: async () => null,
+        setItem: async () => {},
+        removeItem: async () => {},
+      }),
+      shares: {
+        create: vi.fn(),
+        update: vi.fn(),
+        list: vi.fn(async () => [
+          {
+            shareId: 'ShareBtnMerge12345678',
+            sessionId: 's1',
+            title: 'Benchmark Notes',
+            showTitle: false,
+            createdAt: '2026-12-29T09:00:00.000Z',
+            messageCount: 3,
+          },
+        ]),
+        remove: vi.fn(async () => true),
+      },
+    };
+
+    render(
+      <PlatformContext.Provider value={existingPlatform}>
+        <AcpContext.Provider value={mockAcpContext}>
+          <SessionPanes sessionId="s1" />
+        </AcpContext.Provider>
+      </PlatformContext.Provider>,
+    );
+
+    const shareBtnWithCount = await screen.findByRole('button', {
+      name: /Share conversation \(1 shared\)|分享会话（已分享 1 个）/i,
+    });
+    expect(shareBtnWithCount.textContent).toContain('1');
+    // No separate "Shares 1" / "分享 1" status chip exists
+    expect(screen.queryByRole('button', { name: /^(Shares 1|分享 1)$/i })).toBeNull();
+
+    // Clicking opens the Shared Links popover instead of jumping straight into share mode
+    fireEvent.click(shareBtnWithCount);
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('false');
+    expect(screen.getByText('Benchmark Notes')).toBeDefined();
+    expect(screen.getByText(/No title|无标题/i)).toBeDefined();
+
+    // Clicking "New Share" inside the popover enters share mode, and clicking the header button exits it
+    fireEvent.click(screen.getByRole('button', { name: /New Share|新建分享/i }));
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('true');
+    fireEvent.click(shareBtnWithCount);
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('false');
   });
 });
