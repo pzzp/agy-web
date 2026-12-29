@@ -6,6 +6,13 @@ import { AcpContext } from '../../context/AcpContext';
 import { PlatformContext, type Platform } from '../../context/PlatformContext';
 import { I18nProvider } from '../../i18n';
 import { ChatView } from './ChatView';
+import {
+  alignViewportBottomAnchor,
+  captureViewportBottomAnchor,
+  clearSessionScrollStates,
+  getSessionScrollState,
+  setSessionScrollState,
+} from './scrollAnchor';
 
 interface MockVirtuosoHarness {
   scroller: HTMLDivElement | null;
@@ -28,6 +35,8 @@ vi.mock('react-virtuoso', () => ({
       scrollerRef,
       atBottomStateChange,
       totalListHeightChanged,
+      context,
+      components,
     }: {
       data: unknown[];
       itemContent: (index: number, item: unknown) => React.ReactNode;
@@ -35,6 +44,8 @@ vi.mock('react-virtuoso', () => ({
       scrollerRef?: (el: HTMLElement | Window | null) => void;
       atBottomStateChange?: (atBottom: boolean) => void;
       totalListHeightChanged?: (height: number) => void;
+      context?: unknown;
+      components?: { Header?: React.ComponentType<{ context?: unknown }> };
     },
     ref,
   ) {
@@ -43,6 +54,7 @@ vi.mock('react-virtuoso', () => ({
     useImperativeHandle(ref, () => ({
       scrollToIndex: mockHarness.scrollToIndex,
     }));
+    const Header = components?.Header;
     return (
       <div
         data-testid="mock-virtuoso-scroller"
@@ -51,6 +63,7 @@ vi.mock('react-virtuoso', () => ({
           scrollerRef?.(node);
         }}
       >
+        {Header ? <Header context={context} /> : null}
         {data.map((item, idx) => (
           <div key={idx}>{itemContent(firstItemIndex + idx, item)}</div>
         ))}
@@ -164,6 +177,7 @@ function renderChat(sessionId: string) {
 describe('ChatView scroll-to-bottom button', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    clearSessionScrollStates();
     mockHarness.scroller = null;
     mockHarness.atBottomStateChange = undefined;
     mockHarness.totalListHeightChanged = undefined;
@@ -319,5 +333,312 @@ describe('ChatView scroll-to-bottom button', () => {
     });
     expect(geom.getScrollTop()).toBe(2100);
     expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
+  });
+
+  it('preserves scrolled position when switching to a subagent and back, and follows latest output when returned to bottom', () => {
+    const mainSid = 'sess-main-scroll';
+    const subSid = 'sess-sub-scroll';
+    seedSession(mainSid, { streaming: true });
+    seedSession(subSid);
+
+    const { rerender } = render(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-1" sessionId={mainSid} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    const mainScroller1 = mockHarness.scroller!;
+    const mainGeom1 = configureScrollerGeometry(mainScroller1, {
+      scrollHeight: 2400,
+      clientHeight: 500,
+      scrollTop: 1900,
+    });
+    fireEvent.scroll(mainScroller1);
+
+    // User scrolls up in main session -> scroll-to-bottom button appears & state becomes 'scrolled'
+    fireEvent.wheel(mainScroller1, { deltaY: -160 });
+    mainGeom1.setScrollTop(760);
+    fireEvent.scroll(mainScroller1);
+    expect(screen.getByRole('button', { name: 'Scroll to bottom' })).toBeTruthy();
+    expect(getSessionScrollState(`pane-1:${mainSid}`)?.mode).toBe('scrolled');
+
+    // Drill into subagent -> starts fresh at bottom with no scroll-to-bottom button
+    rerender(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-1" sessionId={subSid} isSubagent={true} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
+
+    // Background model output arrives on main session while viewing subagent
+    act(() => {
+      sessionStore.getState().addMessage(mainSid, {
+        id: 'a2',
+        role: 'agent',
+        timestamp: 3000,
+        parts: [{ type: 'content', content: [{ type: 'text', text: 'New streamed reply' }] }],
+      });
+    });
+
+    // Return to main session -> stays in 'scrolled' state with scroll-to-bottom button visible
+    rerender(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-1" sessionId={mainSid} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    expect(screen.getByRole('button', { name: 'Scroll to bottom' })).toBeTruthy();
+    const restoredState = getSessionScrollState(`pane-1:${mainSid}`);
+    expect(restoredState?.mode).toBe('scrolled');
+    if (restoredState?.mode === 'scrolled') {
+      expect(restoredState.anchor.fallbackScrollTop).toBe(760);
+    }
+
+    // Click scroll-to-bottom button -> state transitions back to 'bottom'
+    const mainScroller2 = mockHarness.scroller!;
+    const mainGeom2 = configureScrollerGeometry(mainScroller2, {
+      scrollHeight: 2800,
+      clientHeight: 500,
+      scrollTop: 760,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Scroll to bottom' }));
+    expect(mainGeom2.getScrollTop()).toBe(2300);
+    expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
+    expect(getSessionScrollState(`pane-1:${mainSid}`)?.mode).toBe('bottom');
+
+    // Switch away and back while in 'bottom' mode -> opens pinned at latest bottom
+    rerender(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-1" sessionId={subSid} isSubagent={true} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    rerender(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-1" sessionId={mainSid} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
+  });
+
+  it('keeps split panes viewing the same session completely independent', () => {
+    const sid = 'sess-split-independent';
+    seedSession(sid);
+
+    render(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <div>
+              <ChatView paneId="pane-a" sessionId={sid} />
+              <ChatView paneId="pane-b" sessionId={sid} />
+            </div>
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    const scrollers = screen.getAllByTestId('mock-virtuoso-scroller') as HTMLDivElement[];
+    expect(scrollers).toHaveLength(2);
+    const geomA = configureScrollerGeometry(scrollers[0], {
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 1500,
+    });
+    configureScrollerGeometry(scrollers[1], {
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 1500,
+    });
+    fireEvent.scroll(scrollers[0]);
+    fireEvent.scroll(scrollers[1]);
+
+    // Scroll pane-a up while leaving pane-b at bottom
+    fireEvent.wheel(scrollers[0], { deltaY: -120 });
+    geomA.setScrollTop(600);
+    fireEvent.scroll(scrollers[0]);
+
+    expect(getSessionScrollState(`pane-a:${sid}`)?.mode).toBe('scrolled');
+    expect(getSessionScrollState(`pane-b:${sid}`)?.mode).toBe('bottom');
+    // Only pane-a shows the scroll-to-bottom button
+    expect(screen.getAllByRole('button', { name: 'Scroll to bottom' })).toHaveLength(1);
+  });
+
+  it('pins the bottom-right visible character across viewport reflow/resize and enforces LRU cap', () => {
+    const scroller = document.createElement('div');
+    const round = document.createElement('div');
+    round.setAttribute('data-acp-round-index', '3');
+    const para = document.createElement('p');
+    const textNode = document.createTextNode('ABCDEFGHIJ');
+    para.appendChild(textNode);
+    round.appendChild(para);
+    scroller.appendChild(round);
+    document.body.appendChild(scroller);
+
+    let scrollTop = 500;
+    const scrollHeight = 2000;
+    const clientHeight = 400;
+    Object.defineProperty(scroller, 'scrollHeight', { get: () => scrollHeight, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = Math.max(0, Math.min(v, scrollHeight - clientHeight));
+      },
+      configurable: true,
+    });
+
+    const mkRect = (top: number, height: number): DOMRect =>
+      ({
+        top,
+        bottom: top + height,
+        left: 0,
+        right: 300,
+        width: 300,
+        height,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    // Viewport spans y=[100, 500]; simulate reflow shifting text down by `reflowShift`.
+    let reflowShift = 0;
+    scroller.getBoundingClientRect = () => mkRect(100, 400);
+    round.getBoundingClientRect = () => mkRect(200 + reflowShift - (scrollTop - 500), 400);
+    para.getBoundingClientRect = () => mkRect(260 + reflowShift - (scrollTop - 500), 300);
+
+    // Mock Range.getBoundingClientRect: each character sits on its own 40px line.
+    const origCreateRange = document.createRange.bind(document);
+    vi.spyOn(document, 'createRange').mockImplementation(() => {
+      const r = origCreateRange();
+      let startOff = 0;
+      let endOff = 10;
+      const origSetStart = r.setStart.bind(r);
+      const origSetEnd = r.setEnd.bind(r);
+      const origSelect = r.selectNodeContents.bind(r);
+      r.setStart = (node, off) => {
+        startOff = off;
+        origSetStart(node, off);
+      };
+      r.setEnd = (node, off) => {
+        endOff = off;
+        origSetEnd(node, off);
+      };
+      r.selectNodeContents = (node) => {
+        startOff = 0;
+        endOff = node.nodeValue?.length ?? 10;
+        origSelect(node);
+      };
+      r.getBoundingClientRect = () => {
+        const deltaScroll = scrollTop - 500;
+        if (endOff - startOff === 1) {
+          // Char i sits at y = 260 + i * 40 + reflowShift - deltaScroll (height 36)
+          return mkRect(260 + startOff * 40 + reflowShift - deltaScroll, 36);
+        }
+        return mkRect(260 + reflowShift - deltaScroll, 400);
+      };
+      return r;
+    });
+
+    // At scrollTop=500, viewport bottom=500: char 5 has bottom = 260 + 200 + 36 = 496 (<= 500),
+    // char 6 has bottom = 536 (> 500). Anchor must lock onto charOffset=5, offset=-4.
+    const anchor = captureViewportBottomAnchor(scroller);
+    expect(anchor).not.toBeNull();
+    expect(anchor!.roundIndex).toBe(3);
+    expect(anchor!.blockIndex).toBe(0);
+    expect(anchor!.charOffset).toBe(5);
+    expect(anchor!.offsetFromViewportBottom).toBe(-4);
+
+    // Narrow viewport wraps lines above char 5, pushing char 5 down by +180px.
+    reflowShift = 180;
+    const alignResult = alignViewportBottomAnchor(scroller, anchor!);
+    expect(alignResult).toBe('adjusted');
+    // scrollTop compensated by +180px so char 5 returns to exact viewport bottom - 4px!
+    expect(scrollTop).toBe(680);
+
+    // LRU cap evicts oldest beyond 64 entries and keeps recently read keys hot.
+    clearSessionScrollStates();
+    for (let i = 0; i < 65; i++) {
+      if (i === 2) {
+        // Touch key-0 after key-1 is inserted so key-1 becomes oldest
+        getSessionScrollState('p:0');
+      }
+      setSessionScrollState(`p:${i}`, { mode: 'bottom' });
+    }
+    expect(getSessionScrollState('p:0')).toEqual({ mode: 'bottom' });
+    expect(getSessionScrollState('p:1')).toBeUndefined();
+
+    document.body.removeChild(scroller);
+  });
+
+  it('displays persisted web systemPromptAppend in subagent views and omits it when server reports null', async () => {
+    vi.useRealTimers();
+    const subSid = 'sub-with-prompt';
+    const cliSid = 'main-cli-without-prompt';
+    seedSession(subSid);
+    seedSession(cliSid);
+
+    const subPlatform: Platform = {
+      ...makePlatform(),
+      system: { getLocale: () => 'zh-CN' },
+      sessionInspector: {
+        getRuntime: vi.fn(async () => ({ subagents: [], tasks: [] })),
+        getInternalEvents: vi.fn(async (sid) => ({
+          events: [],
+          rules: [],
+          systemPromptAppend:
+            sid === subSid ? 'Persisted web prompt inherited by subagent.' : null,
+        })),
+      },
+    };
+
+    const { rerender } = render(
+      <PlatformContext.Provider value={subPlatform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView sessionId={subSid} isSubagent={true} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    const headerBtn = await screen.findByRole('button', { name: /系统规则与提示词 \(1\)/ });
+    fireEvent.click(headerBtn);
+    const webBtn = screen.getByRole('button', { name: /网页端附加系统提示词/ });
+    fireEvent.click(webBtn);
+    expect(screen.getByText('Persisted web prompt inherited by subagent.')).toBeTruthy();
+
+    // Main session whose DB has systemPromptAppend: null must not falsely display browser default
+    rerender(
+      <PlatformContext.Provider value={subPlatform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView sessionId={cliSid} isSubagent={false} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('button', { name: /系统规则与提示词/ })).toBeNull();
   });
 });

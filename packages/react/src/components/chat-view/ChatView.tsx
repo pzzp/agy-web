@@ -149,10 +149,15 @@ import {
 } from './scrollVisibility';
 import {
   alignRoundToViewportTop,
+  alignViewportBottomAnchor,
   captureScrollAnchor,
+  captureViewportBottomAnchor,
   findTopVisibleRoundIndex,
+  getSessionScrollState,
   restoreScrollAnchor,
+  setSessionScrollState,
   type ScrollAnchorSnapshot,
+  type ViewportBottomAnchor,
 } from './scrollAnchor';
 
 export interface ChatViewProps {
@@ -195,6 +200,8 @@ export interface ChatViewProps {
   onSessionSharesChange?: (sessionId: SessionId, shares: HostSessionShareSummary[]) => void;
   /** Whether this ChatView belongs to the active split pane (defaults to true). */
   isActivePane?: boolean;
+  /** Stable identifier of the host split pane so split panes maintain independent scroll state. */
+  paneId?: string;
 }
 
 const INITIAL_VISIBLE_ROUNDS = 4;
@@ -204,7 +211,6 @@ const SCROLL_PREFETCH_LOOKAHEAD_ROUNDS = 3;
 const VIRTUOSO_BASE_INDEX = 100000;
 const VIRTUOSO_OVERSCAN = { top: 900, bottom: 400 };
 const AT_BOTTOM_THRESHOLD_PX = 40;
-const AUTO_FOLLOW_REENGAGE_PX = 16;
 const OFF_BOTTOM_SETTLE_MS = 200;
 
 interface Round {
@@ -545,6 +551,7 @@ export function ChatView({
   onChangeEditingShareId,
   onSessionSharesChange,
   isActivePane = true,
+  paneId = 'default',
 }: ChatViewProps) {
   const { t, i18n } = useI18n();
   const isZh = i18n.language?.startsWith('zh');
@@ -558,6 +565,10 @@ export function ChatView({
   const listScopeKey = isQuickChat ? 'quick-chat' : sessionId;
   const listScopeKeyRef = useRef<string | null>(listScopeKey);
   listScopeKeyRef.current = listScopeKey;
+  const scrollStateKey = listScopeKey ? `${paneId}:${listScopeKey}` : null;
+  const scrollStateKeyRef = useRef<string | null>(scrollStateKey);
+  scrollStateKeyRef.current = scrollStateKey;
+  const savedScrollState = getSessionScrollState(scrollStateKey);
   const precedingQuickChatSegments = useMemo(
     () =>
       isQuickChat
@@ -587,15 +598,25 @@ export function ChatView({
   loadedFromRoundRef.current = loadedFromRound;
   const isPrependingRef = useRef(false);
   const isJumpingRef = useRef(false);
+  const isRestoringScrollRef = useRef(false);
+  const isCompensatingResizeRef = useRef(false);
   const jumpTokenRef = useRef(0);
   const jumpRafIdRef = useRef<number | null>(null);
+  const restoreTokenRef = useRef(0);
+  const restoreRafIdRef = useRef<number | null>(null);
   const focusComposerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingJumpRef = useRef<{
     token: number;
     sessionId: string | null;
     roundIdx: number;
   } | null>(null);
+  const pendingRestoreAnchorRef = useRef<{
+    token: number;
+    key: string;
+    anchor: ViewportBottomAnchor;
+  } | null>(null);
   const [jumpRequestSeq, setJumpRequestSeq] = useState(0);
+  const [restoreRequestSeq, setRestoreRequestSeq] = useState(0);
 
   useEffect(() => {
     return () => {
@@ -613,6 +634,16 @@ export function ChatView({
     if (jumpRafIdRef.current !== null && typeof window !== 'undefined') {
       window.cancelAnimationFrame(jumpRafIdRef.current);
       jumpRafIdRef.current = null;
+    }
+  }, []);
+
+  const cancelActiveRestore = useCallback(() => {
+    restoreTokenRef.current += 1;
+    pendingRestoreAnchorRef.current = null;
+    isRestoringScrollRef.current = false;
+    if (restoreRafIdRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(restoreRafIdRef.current);
+      restoreRafIdRef.current = null;
     }
   }, []);
   const pendingPrependAnchorRef = useRef<{
@@ -634,13 +665,32 @@ export function ChatView({
   const setQueueFlushMode = workbenchUiStore((s) => s.setQueueFlushMode);
   const webRichPromptEnabled = workbenchUiStore((s) => s.webRichPromptEnabled);
   const webCustomPrompt = workbenchUiStore((s) => s.webCustomPrompt);
-  const webPromptAppend = useMemo(
-    () =>
-      isSubagent
+  const [sessionSystemPromptAppend, setSessionSystemPromptAppend] = useState<
+    string | null | undefined
+  >(undefined);
+  const webPromptAppend = useMemo(() => {
+    if (sessionId && isDraftSessionId(sessionId)) {
+      return isSubagent
         ? undefined
-        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt),
-    [isSubagent, webRichPromptEnabled, webCustomPrompt],
-  );
+        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt);
+    }
+    if (sessionSystemPromptAppend !== undefined) {
+      return sessionSystemPromptAppend || undefined;
+    }
+    if (!sessionInspector?.getInternalEvents) {
+      return isSubagent
+        ? undefined
+        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt);
+    }
+    return undefined;
+  }, [
+    sessionId,
+    isSubagent,
+    sessionSystemPromptAppend,
+    sessionInspector,
+    webRichPromptEnabled,
+    webCustomPrompt,
+  ]);
   const hostActivity = sessionActivityStore((s) => (sessionId ? s.bySession[sessionId] : undefined));
   const [interruptingSteer, setInterruptingSteer] = useState(false);
   const [confirmInterruptSteer, setConfirmInterruptSteer] = useState(false);
@@ -804,6 +854,7 @@ export function ChatView({
     setHostTasks([]);
     setInternalEvents([]);
     setActiveRules([]);
+    setSessionSystemPromptAppend(undefined);
     setTasksExpanded(false);
     setConfirmKillTaskId(null);
     setKillingTaskIds(new Set());
@@ -1043,13 +1094,13 @@ export function ChatView({
 
   const pendingScrollToBottomRef = useRef(false);
 
-  // Derive scroll-to-bottom button visibility from actual DOM scroll geometry
-  // rather than relying on Virtuoso's edge-triggered, debounced atBottomStateChange
-  // (whose initial state is false and which drops edges during prepends/desyncs).
+  // Derive scroll-to-bottom button visibility and per-pane/session scroll state
+  // ('bottom' | 'scrolled' with bottom-edge anchor) from a single DOM geometry
+  // source of truth so button presence and anchored state never diverge.
   const syncBottomStateFromDom = useCallback(
     (opts?: { reengageAutoFollow?: boolean }) => {
       const scroller = scrollerElRef.current;
-      if (!scroller || isPrependingRef.current) return;
+      if (!scroller || isPrependingRef.current || isRestoringScrollRef.current) return;
 
       const distanceFromBottom = getScrollDistanceFromBottom(scroller);
       if (distanceFromBottom <= AT_BOTTOM_THRESHOLD_PX) {
@@ -1058,8 +1109,11 @@ export function ChatView({
           showBtnTimerRef.current = null;
         }
         setIsAtBottom(true);
-        if (opts?.reengageAutoFollow && distanceFromBottom <= AUTO_FOLLOW_REENGAGE_PX) {
+        if (opts?.reengageAutoFollow) {
           userScrolledUpRef.current = false;
+        }
+        if (!userScrolledUpRef.current) {
+          setSessionScrollState(scrollStateKeyRef.current, { mode: 'bottom' });
         }
         return;
       }
@@ -1070,6 +1124,12 @@ export function ChatView({
           showBtnTimerRef.current = null;
         }
         setIsAtBottom(false);
+        if (!isJumpingRef.current && !isCompensatingResizeRef.current) {
+          const anchor = captureViewportBottomAnchor(scroller);
+          if (anchor) {
+            setSessionScrollState(scrollStateKeyRef.current, { mode: 'scrolled', anchor });
+          }
+        }
         return;
       }
 
@@ -1082,8 +1142,18 @@ export function ChatView({
         showBtnTimerRef.current = setTimeout(() => {
           showBtnTimerRef.current = null;
           const el = scrollerElRef.current;
-          if (!el || isPrependingRef.current) return;
-          setIsAtBottom(getScrollDistanceFromBottom(el) <= AT_BOTTOM_THRESHOLD_PX);
+          if (!el || isPrependingRef.current || isRestoringScrollRef.current) return;
+          const atBottomNow = getScrollDistanceFromBottom(el) <= AT_BOTTOM_THRESHOLD_PX;
+          setIsAtBottom(atBottomNow);
+          if (atBottomNow) {
+            setSessionScrollState(scrollStateKeyRef.current, { mode: 'bottom' });
+          } else {
+            userScrolledUpRef.current = true;
+            const anchor = captureViewportBottomAnchor(el);
+            if (anchor) {
+              setSessionScrollState(scrollStateKeyRef.current, { mode: 'scrolled', anchor });
+            }
+          }
         }, OFF_BOTTOM_SETTLE_MS);
       }
     },
@@ -1107,12 +1177,14 @@ export function ChatView({
       lastRoundServerIdxRef.current + 1,
     );
     if (endVisible) {
+      cancelActiveRestore();
       userScrolledUpRef.current = false;
       if (showBtnTimerRef.current) {
         clearTimeout(showBtnTimerRef.current);
         showBtnTimerRef.current = null;
       }
       setIsAtBottom(true);
+      setSessionScrollState(scrollStateKeyRef.current, { mode: 'bottom' });
       pendingScrollToBottomRef.current = true;
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         window.requestAnimationFrame(() => {
@@ -1127,7 +1199,7 @@ export function ChatView({
       syncBottomStateFromDom();
     }
     return endVisible;
-  }, [scrollConversationToBottom, syncBottomStateFromDom]);
+  }, [cancelActiveRestore, scrollConversationToBottom, syncBottomStateFromDom]);
 
   const turnNavEntries = useMemo<TurnNavigatorEntry[]>(() => {
     const pickFirstText = (msg?: Message): string => {
@@ -1472,8 +1544,23 @@ export function ChatView({
     (windowAnchor.wasLoading && !isLoadingHistory) ||
     (windowAnchor.hiddenCount > 0 && windowAnchor.hiddenCount >= rounds.length);
 
+  const defaultHiddenCount = Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS);
+  let resetHiddenCount = defaultHiddenCount;
+  if (
+    shouldResetWindow &&
+    savedScrollState?.mode === 'scrolled' &&
+    savedScrollState.anchor.roundIndex >= 0
+  ) {
+    const targetLocalIdx = rounds.findIndex(
+      (r) => r.serverIndex >= savedScrollState.anchor.roundIndex,
+    );
+    if (targetLocalIdx >= 0 && targetLocalIdx < defaultHiddenCount) {
+      resetHiddenCount = targetLocalIdx;
+    }
+  }
+
   const hiddenRoundCount = shouldResetWindow
-    ? Math.max(0, rounds.length - INITIAL_VISIBLE_ROUNDS)
+    ? resetHiddenCount
     : windowAnchor.hiddenCount;
 
   useLayoutEffect(() => {
@@ -1528,6 +1615,24 @@ export function ChatView({
     }
 
     if (
+      savedScrollState?.mode === 'scrolled' &&
+      savedScrollState.anchor.quickChatSegmentId &&
+      precedingQuickChatSegments.some(
+        (s) => s.sessionId === savedScrollState.anchor.quickChatSegmentId,
+      )
+    ) {
+      const targetSegId = savedScrollState.anchor.quickChatSegmentId;
+      const targetIdx = precedingQuickChatSegments.findIndex((s) => s.sessionId === targetSegId);
+      const curIdx = earliestPrecedingId
+        ? precedingQuickChatSegments.findIndex((s) => s.sessionId === earliestPrecedingId)
+        : -1;
+      if (curIdx < 0 || targetIdx < curIdx) {
+        setEarliestPrecedingId(targetSegId);
+        return;
+      }
+    }
+
+    if (
       precedingQuickChatSegments.length > 0 &&
       !earliestPrecedingId &&
       (sessionId === QUICK_CHAT_DRAFT_ID ||
@@ -1545,6 +1650,7 @@ export function ChatView({
     isLoadingHistory,
     loadedFromRound,
     rounds.length,
+    savedScrollState,
   ]);
 
   const { visiblePrecedingSegments, unloadedPrecedingCount } = useMemo(() => {
@@ -1827,6 +1933,7 @@ export function ChatView({
   const jumpToMatchedRound = useCallback(
     (roundIdx: number) => {
       cancelActiveJump();
+      cancelActiveRestore();
       const token = jumpTokenRef.current;
       // Always pause auto-follow to bottom when jumping to a round's start
       // (even for the latest round, whose model reply may be taller than the viewport).
@@ -1874,7 +1981,7 @@ export function ChatView({
       }
       setJumpRequestSeq((n) => n + 1);
     },
-    [cancelActiveJump, loadedFromRound, hiddenRoundCount, loadRoundRange, rounds, sessionId],
+    [cancelActiveJump, cancelActiveRestore, loadedFromRound, hiddenRoundCount, loadRoundRange, rounds, sessionId],
   );
 
   // Align the target round's `<UserMessage>` cleanly to the top of the viewport
@@ -1927,6 +2034,12 @@ export function ChatView({
       });
     } else if (scrollerElRef.current) {
       prevScrollTopRef.current = scrollerElRef.current.scrollTop;
+      if (getScrollDistanceFromBottom(scrollerElRef.current) > AT_BOTTOM_THRESHOLD_PX) {
+        const anchor = captureViewportBottomAnchor(scrollerElRef.current);
+        if (anchor) {
+          setSessionScrollState(scrollStateKeyRef.current, { mode: 'scrolled', anchor });
+        }
+      }
     }
     syncBottomStateFromDom();
 
@@ -1934,6 +2047,7 @@ export function ChatView({
       if (jumpTokenRef.current === token) {
         isJumpingRef.current = false;
       }
+      syncBottomStateFromDom();
       return;
     }
 
@@ -2128,6 +2242,9 @@ export function ChatView({
         if (cancelled) return;
         setInternalEvents(res.events ?? []);
         setActiveRules(res.rules ?? []);
+        setSessionSystemPromptAppend(
+          res.systemPromptAppend !== undefined ? res.systemPromptAppend : undefined,
+        );
       })
       .catch(() => {
         // Non-fatal
@@ -2512,13 +2629,17 @@ export function ChatView({
 
     let touchStartY = 0;
     prevScrollTopRef.current = scroller.scrollTop;
+    let lastWidth = scroller.clientWidth;
+    let lastHeight = scroller.clientHeight;
+    let resizeReleaseRafId: number | null = null;
 
     const handleWheel = (e: WheelEvent) => {
       if (e.deltaY < 0) {
         userScrolledUpRef.current = true;
+        prevScrollTopRef.current = scroller.scrollTop;
       } else if (
         e.deltaY > 0 &&
-        getScrollDistanceFromBottom(scroller) <= AUTO_FOLLOW_REENGAGE_PX
+        getScrollDistanceFromBottom(scroller) <= AT_BOTTOM_THRESHOLD_PX
       ) {
         userScrolledUpRef.current = false;
       }
@@ -2527,6 +2648,9 @@ export function ChatView({
       }
       if (isJumpingRef.current) {
         cancelActiveJump();
+      }
+      if (isRestoringScrollRef.current) {
+        cancelActiveRestore();
       }
     };
 
@@ -2547,11 +2671,18 @@ export function ChatView({
       if (isJumpingRef.current && Math.abs(deltaY) > 3) {
         cancelActiveJump();
       }
+      if (isRestoringScrollRef.current && Math.abs(deltaY) > 3) {
+        cancelActiveRestore();
+      }
     };
 
     let activeTurnRafId: number | null = null;
     const handleScroll = () => {
       const curTop = scroller.scrollTop;
+      if (isCompensatingResizeRef.current || isRestoringScrollRef.current) {
+        prevScrollTopRef.current = curTop;
+        return;
+      }
       const scrolledDown = curTop > prevScrollTopRef.current;
       if (!isPrependingRef.current && !isJumpingRef.current && curTop < prevScrollTopRef.current - 4) {
         // Catches scrollbar drags, PageUp/Home, and keyboard scroll upward too.
@@ -2583,7 +2714,55 @@ export function ChatView({
     const resizeObserver =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
-            syncBottomStateFromDom();
+            const nextWidth = scroller.clientWidth;
+            const nextHeight = scroller.clientHeight;
+            const sizeChanged = nextWidth !== lastWidth || nextHeight !== lastHeight;
+            lastWidth = nextWidth;
+            lastHeight = nextHeight;
+
+            if (
+              !sizeChanged ||
+              isPrependingRef.current ||
+              isJumpingRef.current ||
+              isRestoringScrollRef.current
+            ) {
+              syncBottomStateFromDom();
+              return;
+            }
+
+            const curState = getSessionScrollState(scrollStateKeyRef.current);
+            if (curState?.mode === 'scrolled') {
+              isCompensatingResizeRef.current = true;
+              alignViewportBottomAnchor(scroller, curState.anchor);
+              prevScrollTopRef.current = scroller.scrollTop;
+              const release = () => {
+                resizeReleaseRafId = null;
+                isCompensatingResizeRef.current = false;
+                if (scrollerElRef.current !== scroller) return;
+                const dist = getScrollDistanceFromBottom(scroller);
+                const fitsEntirely =
+                  scroller.scrollHeight <= scroller.clientHeight + AT_BOTTOM_THRESHOLD_PX;
+                if (dist <= AT_BOTTOM_THRESHOLD_PX && fitsEntirely) {
+                  userScrolledUpRef.current = false;
+                  setIsAtBottom(true);
+                  setSessionScrollState(scrollStateKeyRef.current, { mode: 'bottom' });
+                } else {
+                  setIsAtBottom(dist <= AT_BOTTOM_THRESHOLD_PX);
+                }
+              };
+              if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+                if (resizeReleaseRafId !== null) window.cancelAnimationFrame(resizeReleaseRafId);
+                resizeReleaseRafId = window.requestAnimationFrame(release);
+              } else {
+                release();
+              }
+            } else {
+              if (!userScrolledUpRef.current) {
+                scroller.scrollTop = scroller.scrollHeight;
+                prevScrollTopRef.current = scroller.scrollTop;
+              }
+              syncBottomStateFromDom();
+            }
           })
         : null;
     resizeObserver?.observe(scroller);
@@ -2596,33 +2775,215 @@ export function ChatView({
       if (activeTurnRafId !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(activeTurnRafId);
       }
+      if (resizeReleaseRafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(resizeReleaseRafId);
+      }
+      isCompensatingResizeRef.current = false;
       resizeObserver?.disconnect();
       scroller.removeEventListener('wheel', handleWheel);
       scroller.removeEventListener('touchstart', handleTouchStart);
       scroller.removeEventListener('touchmove', handleTouchMove);
       scroller.removeEventListener('scroll', handleScroll);
     };
-  }, [scrollerEl, cancelActiveJump, syncBottomStateFromDom]);
+  }, [scrollerEl, cancelActiveJump, cancelActiveRestore, syncBottomStateFromDom]);
 
-  // When switching conversations (or unmounting), reset scroll intent and cancel any pending jump.
-  // Keyed on `listScopeKey` so Quick Chat transitions (`seg-1` -> `draft:quick-chat` -> `seg-2`)
-  // stay continuous without wiping scroll state.
+  // Restore saved per-pane/session scroll state ('bottom' vs 'scrolled' anchor)
+  // when switching conversations or drilling into / returning from subagents.
+  // Keyed on `scrollStateKey` so Quick Chat context clears stay continuous and
+  // split panes maintain independent scroll positions.
   useEffect(() => {
-    userScrolledUpRef.current = false;
+    cancelActiveJump();
+    cancelActiveRestore();
     if (showBtnTimerRef.current) {
       clearTimeout(showBtnTimerRef.current);
       showBtnTimerRef.current = null;
     }
-    setIsAtBottom(true);
-    cancelActiveJump();
-    return () => cancelActiveJump();
-  }, [listScopeKey, cancelActiveJump]);
+    const saved = getSessionScrollState(scrollStateKey);
+    if (saved?.mode === 'scrolled' && scrollStateKey) {
+      userScrolledUpRef.current = true;
+      setIsAtBottom(false);
+      const token = ++restoreTokenRef.current;
+      isRestoringScrollRef.current = true;
+      pendingRestoreAnchorRef.current = {
+        token,
+        key: scrollStateKey,
+        anchor: saved.anchor,
+      };
+      setRestoreRequestSeq((n) => n + 1);
+    } else {
+      userScrolledUpRef.current = false;
+      setIsAtBottom(true);
+    }
+    return () => {
+      cancelActiveJump();
+      cancelActiveRestore();
+    };
+  }, [scrollStateKey, cancelActiveJump, cancelActiveRestore]);
+
+  // Settle a restored bottom-edge anchor once history and target round mount.
+  useEffect(() => {
+    const pending = pendingRestoreAnchorRef.current;
+    if (!pending || pending.key !== scrollStateKey || isLoadingHistory || !scrollerEl) return;
+
+    const { token, anchor } = pending;
+    if (anchor.roundIndex >= 0 && anchor.roundIndex < loadedFromRound) {
+      void loadRoundRange(anchor.roundIndex, { preserveAnchor: false, warmNext: false })
+        .then(() => {
+          if (restoreTokenRef.current === token && pendingRestoreAnchorRef.current?.token === token) {
+            setRestoreRequestSeq((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          if (restoreTokenRef.current === token) {
+            cancelActiveRestore();
+            syncBottomStateFromDom();
+          }
+        });
+      return;
+    }
+
+    if (
+      anchor.roundIndex >= 0 &&
+      hiddenRoundCount > 0 &&
+      rounds[hiddenRoundCount - 1] !== undefined &&
+      rounds[hiddenRoundCount - 1].serverIndex >= anchor.roundIndex
+    ) {
+      const targetLocalIdx = rounds.findIndex((r) => r.serverIndex >= anchor.roundIndex);
+      if (targetLocalIdx >= 0 && targetLocalIdx < hiddenRoundCount) {
+        setWindowAnchor((prev) => ({ ...prev, hiddenCount: targetLocalIdx }));
+        return;
+      }
+    }
+
+    const localIdx =
+      anchor.roundIndex === -1
+        ? -1
+        : chatListItems.findIndex(
+            (it) =>
+              it.kind === 'round' &&
+              (anchor.roundIndex < 0
+                ? it.anchorIndex === anchor.roundIndex
+                : it.anchorIndex >= anchor.roundIndex),
+          );
+    if (anchor.roundIndex !== -1 && (localIdx < 0 || localIdx >= chatListItems.length)) {
+      // Wait for Quick Chat historical segment hydration to mount the anchored round.
+      if (
+        isQuickChat &&
+        anchor.roundIndex < 0 &&
+        anchor.quickChatSegmentId &&
+        precedingQuickChatSegments.some((s) => s.sessionId === anchor.quickChatSegmentId)
+      ) {
+        return;
+      }
+      pendingRestoreAnchorRef.current = null;
+      if (restoreTokenRef.current === token) {
+        cancelActiveRestore();
+        syncBottomStateFromDom();
+      }
+      return;
+    }
+    pendingRestoreAnchorRef.current = null;
+
+    const MAX_SETTLE_FRAMES = 14;
+    const initialStatus = alignViewportBottomAnchor(scrollerEl, anchor);
+    if (initialStatus === 'not_mounted' && localIdx >= 0) {
+      virtuosoRef.current?.scrollToIndex({
+        index: localIdx,
+        align: 'end',
+        behavior: 'auto',
+      });
+    } else {
+      prevScrollTopRef.current = scrollerEl.scrollTop;
+    }
+
+    const scrollerRect = scrollerEl.getBoundingClientRect();
+    const zeroRectEnv = scrollerRect.height <= 0 && scrollerRect.width <= 0;
+    if (
+      zeroRectEnv ||
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      if (restoreTokenRef.current === token) {
+        isRestoringScrollRef.current = false;
+        if (scrollerEl.scrollHeight > scrollerEl.clientHeight + 2) {
+          syncBottomStateFromDom();
+        }
+      }
+      return;
+    }
+
+    let frame = 0;
+    const initialOverflow = scrollerEl.scrollHeight > scrollerEl.clientHeight + 2;
+    let consecutiveAligned = initialStatus === 'aligned' && initialOverflow ? 1 : 0;
+
+    const step = () => {
+      restoreRafIdRef.current = null;
+      if (restoreTokenRef.current !== token || scrollStateKeyRef.current !== scrollStateKey) {
+        return;
+      }
+      frame += 1;
+      const scroller = scrollerElRef.current;
+      const status = alignViewportBottomAnchor(scroller, anchor);
+      if (status === 'not_mounted') {
+        consecutiveAligned = 0;
+        const curIdx = chatListItemsRef.current.findIndex(
+          (it) =>
+            it.kind === 'round' &&
+            (anchor.roundIndex < 0
+              ? it.anchorIndex === anchor.roundIndex
+              : it.anchorIndex >= anchor.roundIndex),
+        );
+        if (curIdx >= 0) {
+          virtuosoRef.current?.scrollToIndex({
+            index: curIdx,
+            align: 'end',
+            behavior: 'auto',
+          });
+        }
+      } else {
+        if (scroller) {
+          prevScrollTopRef.current = scroller.scrollTop;
+        }
+        const hasOverflow = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 2);
+        consecutiveAligned = status === 'aligned' && hasOverflow ? consecutiveAligned + 1 : 0;
+      }
+
+      if (consecutiveAligned >= 2 || frame >= MAX_SETTLE_FRAMES) {
+        if (restoreTokenRef.current === token) {
+          isRestoringScrollRef.current = false;
+          syncBottomStateFromDom();
+        }
+        return;
+      }
+      restoreRafIdRef.current = window.requestAnimationFrame(step);
+    };
+
+    restoreRafIdRef.current = window.requestAnimationFrame(step);
+  }, [
+    restoreRequestSeq,
+    scrollStateKey,
+    isLoadingHistory,
+    scrollerEl,
+    loadedFromRound,
+    hiddenRoundCount,
+    rounds,
+    chatListItems,
+    isQuickChat,
+    precedingQuickChatSegments,
+    loadRoundRange,
+    cancelActiveRestore,
+    syncBottomStateFromDom,
+  ]);
 
   // Reconcile bottom state once history finishes loading and the scroller mounts.
   useEffect(() => {
     if (isLoadingHistory || !scrollerEl) return;
+    if (isRestoringScrollRef.current || pendingRestoreAnchorRef.current) return;
+    const saved = getSessionScrollState(scrollStateKey);
+    if (saved?.mode === 'scrolled') return;
+    scrollConversationToBottom();
     syncBottomStateFromDom();
-  }, [isLoadingHistory, scrollerEl, syncBottomStateFromDom]);
+  }, [isLoadingHistory, scrollerEl, scrollStateKey, scrollConversationToBottom, syncBottomStateFromDom]);
 
   // Clean up the debounce timer on unmount.
   useEffect(() => {
@@ -2664,7 +3025,14 @@ export function ChatView({
 
   const handleScrollToBottom = useCallback(() => {
     cancelActiveJump();
+    cancelActiveRestore();
     userScrolledUpRef.current = false;
+    if (showBtnTimerRef.current) {
+      clearTimeout(showBtnTimerRef.current);
+      showBtnTimerRef.current = null;
+    }
+    setIsAtBottom(true);
+    setSessionScrollState(scrollStateKeyRef.current, { mode: 'bottom' });
     const el = scrollerElRef.current;
     if (isStreaming) {
       virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' });
@@ -2675,7 +3043,7 @@ export function ChatView({
     } else {
       virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'smooth' });
     }
-  }, [cancelActiveJump, isStreaming, syncBottomStateFromDom]);
+  }, [cancelActiveJump, cancelActiveRestore, isStreaming, syncBottomStateFromDom]);
 
 
   // Pixel-exact scroll anchoring across historical prepends: synchronously
@@ -3442,6 +3810,7 @@ export function ChatView({
         <div className={styles.acpVirtuosoItem}>
           <div
             data-acp-round-index={anchorIndex}
+            data-acp-qc-segment={isHistoricalSegment ? itemSessionId : undefined}
             className={`${styles.acpRound}${isSearchHit ? ` ${styles.acpRoundSearchMatch}` : ''}`}
           >
             {userNode &&
@@ -4136,7 +4505,22 @@ export function ChatView({
               }}
               initialTopMostItemIndex={
                 chatListItems.length > 0
-                  ? { index: chatListItems.length - 1, align: 'end' }
+                  ? (() => {
+                      if (savedScrollState?.mode === 'scrolled') {
+                        const targetIdx = savedScrollState.anchor.roundIndex;
+                        const localIdx = chatListItems.findIndex(
+                          (it) =>
+                            it.kind === 'round' &&
+                            (targetIdx < 0
+                              ? it.anchorIndex === targetIdx
+                              : it.anchorIndex >= targetIdx),
+                        );
+                        if (localIdx >= 0) {
+                          return { index: localIdx, align: 'end' as const };
+                        }
+                      }
+                      return { index: chatListItems.length - 1, align: 'end' as const };
+                    })()
                   : undefined
               }
             />

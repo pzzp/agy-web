@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import {
   dismissSessionSubagent,
+  extractAcpSystemPromptFromBlob,
   inspectSessionInternalEvents,
   inspectSessionRuntime,
   inspectSessionsActivity,
@@ -565,5 +566,77 @@ test('authority dismissedSchedules/dismissedSubagents and activePromptIds overri
     if (prevBrain === undefined) delete process.env.AGY_BRAIN_DIR;
     else process.env.AGY_BRAIN_DIR = prevBrain;
     fixture.cleanup();
+  }
+});
+
+function encodeVarint(n) {
+  const bytes = [];
+  let v = n >>> 0;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+
+function makeTrajectoryBlobWithPrompt(promptText) {
+  const key = Buffer.from('acp_system_prompt', 'utf-8');
+  const val = Buffer.from(promptText, 'utf-8');
+  const entry = Buffer.concat([
+    Buffer.from([0x0a, key.length]),
+    key,
+    Buffer.from([0x12]),
+    encodeVarint(val.length),
+    val,
+  ]);
+  return Buffer.concat([Buffer.from('prefix-header'), entry, Buffer.from('suffix-tail')]);
+}
+
+test('extractAcpSystemPromptFromBlob and inspectSessionInternalEvents read persisted web prompts for main and subagent sessions', async () => {
+  const longPrompt =
+    'You are responding in AGY Web.\n' +
+    '支持中文与 LaTeX 公式渲染。'.repeat(10);
+  const blob = makeTrajectoryBlobWithPrompt(longPrompt);
+  assert.equal(extractAcpSystemPromptFromBlob(blob), longPrompt);
+  assert.equal(extractAcpSystemPromptFromBlob(Buffer.from('no-prompt-here')), null);
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-sysprompt-test-'));
+  const brainDir = join(root, 'brain');
+  const convDir = join(root, 'conversations');
+  mkdirSync(brainDir, { recursive: true });
+  mkdirSync(convDir, { recursive: true });
+
+  const prevBrain = process.env.AGY_BRAIN_DIR;
+  const prevConv = process.env.AGY_CONVERSATIONS_DIR;
+  process.env.AGY_BRAIN_DIR = brainDir;
+  delete process.env.AGY_CONVERSATIONS_DIR;
+
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const writeConvDb = (sid, dataBlob) => {
+      const db = new DatabaseSync(join(convDir, `${sid}.db`));
+      db.exec('CREATE TABLE trajectory_metadata_blob (id INTEGER PRIMARY KEY, data BLOB)');
+      db.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (1, ?)').run(dataBlob);
+      db.close();
+    };
+
+    writeConvDb('subagent-with-web-prompt', blob);
+    writeConvDb('legacy-cli-session', Buffer.from('no-acp-prompt-metadata'));
+
+    const subRes = await inspectSessionInternalEvents('subagent-with-web-prompt');
+    assert.equal(subRes.systemPromptAppend, longPrompt);
+
+    const legacyRes = await inspectSessionInternalEvents('legacy-cli-session');
+    assert.equal(legacyRes.systemPromptAppend, null);
+
+    const missingRes = await inspectSessionInternalEvents('nonexistent-session-id');
+    assert.equal(missingRes.systemPromptAppend, null);
+  } finally {
+    if (prevBrain === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrain;
+    if (prevConv === undefined) delete process.env.AGY_CONVERSATIONS_DIR;
+    else process.env.AGY_CONVERSATIONS_DIR = prevConv;
+    rmSync(root, { recursive: true, force: true });
   }
 });

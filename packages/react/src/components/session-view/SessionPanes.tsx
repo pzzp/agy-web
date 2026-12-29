@@ -84,6 +84,7 @@ import {
 import { useSessions } from '../../hooks/useSessions';
 import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
+import { clearSessionScrollStates } from '../chat-view/scrollAnchor';
 import { exportFullSessionToMarkdown } from '../../utils/exportSession';
 import { buildPublicShareUrl } from '../../utils/shareSession';
 import styles from './session-panes.module.scss';
@@ -308,6 +309,7 @@ function SplitResizeHandle({
 // ---------------------------------------------------------------------------
 
 interface PaneProps {
+  paneId: string;
   sessionId: SessionId;
   index: number;
   isActive: boolean;
@@ -413,6 +415,7 @@ const EMPTY_HOST_SUBAGENTS: Record<string, HostSessionSubagent[]> = {};
 const EMPTY_HOST_TASKS: HostSessionBackgroundTask[] = [];
 
 const Pane = memo(function Pane({
+  paneId,
   sessionId,
   index,
   isActive,
@@ -2129,6 +2132,7 @@ const Pane = memo(function Pane({
       </div>
       <div className={styles.acpSplitPaneBody}>
         <ChatView
+          paneId={paneId}
           sessionId={viewedSessionId}
           onNavigateFile={onNavigateFile}
           showHeader={false}
@@ -2586,7 +2590,10 @@ export function SessionPanes({
       const current = panesRef.current;
       if (current.length <= 1) return;
       const nextPanes = [...current];
-      nextPanes.splice(idx, 1);
+      const [closedPane] = nextPanes.splice(idx, 1);
+      if (closedPane) {
+        clearSessionScrollStates(closedPane.paneId);
+      }
 
       const curWidths = widthsRef.current;
       const nextWidths = [...curWidths];
@@ -2802,6 +2809,7 @@ export function SessionPanes({
             />
           )}
           <Pane
+            paneId={pane.paneId}
             sessionId={pane.sessionId}
             index={i}
             isActive={i === activePane}

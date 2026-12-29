@@ -441,6 +441,7 @@ export interface HostActiveRuleFile {
 export interface HostSessionInternalEventsResponse {
   events: HostSessionInternalEvent[];
   rules: HostActiveRuleFile[];
+  systemPromptAppend?: string | null;
 }
 
 export interface PlatformSessionInspector {

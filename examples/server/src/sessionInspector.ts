@@ -149,6 +149,8 @@ export interface ActiveRuleFileInfo {
 export interface SessionInternalEventsResponse {
   events: SessionInternalEvent[];
   rules: ActiveRuleFileInfo[];
+  /** Actual `_meta.antigravity.systemPrompt.append` persisted for this session (including inherited subagents), if any. */
+  systemPromptAppend?: string | null;
 }
 
 interface TranscriptTaskRecord extends SessionBackgroundTaskInfo {
@@ -295,6 +297,111 @@ function normalizeTaskId(taskId: string): string {
 
 function getBrainRoot(): string {
   return process.env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain');
+}
+
+function getConversationsRoot(): string {
+  const override = process.env.AGY_CONVERSATIONS_DIR?.trim();
+  if (override) return override;
+  return join(dirname(getBrainRoot()), 'conversations');
+}
+
+const ACP_SYSTEM_PROMPT_KEY_BYTES = Buffer.from('acp_system_prompt', 'utf-8');
+const MAX_CACHED_SYSTEM_PROMPTS = 200;
+const systemPromptCache = new Map<
+  string,
+  { mtimeMs: number; size: number; value: string | null }
+>();
+
+/**
+ * Extract the persisted `acp_system_prompt` value from an `agy`
+ * `trajectory_metadata_blob` protobuf payload (`0x0a 0x11 "acp_system_prompt" 0x12 <varint-len> <utf8>`).
+ */
+export function extractAcpSystemPromptFromBlob(raw: Uint8Array): string | null {
+  const key = ACP_SYSTEM_PROMPT_KEY_BYTES;
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  let pos = 0;
+  while (pos < buf.length) {
+    const idx = buf.indexOf(key, pos);
+    if (idx === -1) return null;
+    if (idx >= 2 && buf[idx - 2] === 0x0a && buf[idx - 1] === key.length) {
+      let p = idx + key.length;
+      if (p < buf.length && buf[p] === 0x12) {
+        p += 1;
+        let len = 0;
+        let shift = 0;
+        let ok = false;
+        while (p < buf.length && shift < 35) {
+          const byte = buf[p++];
+          len |= (byte & 0x7f) << shift;
+          if ((byte & 0x80) === 0) {
+            ok = true;
+            break;
+          }
+          shift += 7;
+        }
+        if (ok && len > 0 && p + len <= buf.length) {
+          const text = buf.subarray(p, p + len).toString('utf-8').trim();
+          if (text) {
+            return text.length > MAX_RULE_FILE_BYTES
+              ? `${text.slice(0, MAX_RULE_FILE_BYTES)}\n\n…[truncated]`
+              : text;
+          }
+        }
+      }
+    }
+    pos = idx + key.length;
+  }
+  return null;
+}
+
+async function readSessionSystemPromptAppend(sessionId: string): Promise<string | null> {
+  if (!isSafeSessionId(sessionId)) return null;
+  const dbPath = join(getConversationsRoot(), `${sessionId}.db`);
+  let st: Awaited<ReturnType<typeof stat>>;
+  try {
+    st = await stat(dbPath);
+    if (!st.isFile() || st.size === 0) return null;
+  } catch {
+    return null;
+  }
+
+  const cached = systemPromptCache.get(sessionId);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    systemPromptCache.delete(sessionId);
+    systemPromptCache.set(sessionId, cached);
+    return cached.value;
+  }
+
+  let value: string | null = null;
+  let db: { prepare(sql: string): { get(): unknown }; close(): void } | null = null;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const conn = new DatabaseSync(dbPath, { readOnly: true });
+    db = conn;
+    const row = conn.prepare('SELECT data FROM trajectory_metadata_blob LIMIT 1').get() as
+      | { data?: Uint8Array | null }
+      | undefined;
+    if (row?.data instanceof Uint8Array) {
+      value = extractAcpSystemPromptFromBlob(row.data);
+    }
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+
+  systemPromptCache.delete(sessionId);
+  systemPromptCache.set(sessionId, { mtimeMs: st.mtimeMs, size: st.size, value });
+  while (systemPromptCache.size > MAX_CACHED_SYSTEM_PROMPTS) {
+    const oldest = systemPromptCache.keys().next().value;
+    if (oldest === undefined) break;
+    systemPromptCache.delete(oldest);
+  }
+  return value;
 }
 
 function stripQuotes(val: unknown): string {
@@ -2532,13 +2639,14 @@ export async function inspectSessionInternalEvents(
   sessionId: string,
   cwd?: string,
 ): Promise<SessionInternalEventsResponse> {
-  const [parsed, rules, roleMap] = await Promise.all([
+  const [parsed, rules, roleMap, systemPromptAppend] = await Promise.all([
     parseTranscriptCached(sessionId),
     readActiveRules(cwd),
     loadSubagentRoleMap(sessionId),
+    readSessionSystemPromptAppend(sessionId),
   ]);
   if (!parsed) {
-    return { events: [], rules };
+    return { events: [], rules, systemPromptAppend };
   }
   const events = parsed.acc.internalEvents.map((ev) => {
     if (ev.kind === 'agent_message' && ev.sender && !ev.senderLabel) {
@@ -2547,7 +2655,7 @@ export async function inspectSessionInternalEvents(
     }
     return ev;
   });
-  return { events, rules };
+  return { events, rules, systemPromptAppend };
 }
 
 export async function readSessionInternalEventFullContent(
