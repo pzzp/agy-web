@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@acp-components/core';
 import {
+  applyShareBlockSplits,
   buildSharedMessagesFromBlocks,
   collectDefaultSelectedBlockIds,
   extractShareableBlocksFromMessages,
+  extractSplitsFromSelectedIds,
+  makeSplitBlockId,
   sanitizeSharedMarkdown,
+  splitMarkdownUnits,
 } from './shareSession';
 
 describe('sanitizeSharedMarkdown', () => {
@@ -161,5 +165,99 @@ describe('extractShareableBlocksFromMessages & buildSharedMessagesFromBlocks', (
       'Verify build',
       'pnpm test',
     ]);
+  });
+});
+
+describe('markdown share block splitting', () => {
+  it('splits on paragraph breaks and element transitions while keeping fenced code, math, and tables atomic', () => {
+    const md = [
+      'Internal explanation for the user.',
+      '',
+      '---',
+      '',
+      'Below is the clean report:',
+      '# Report Title',
+      'Paragraph body.',
+      '- item one',
+      '  continuation line',
+      '- item two',
+      '```cpp',
+      'struct A {',
+      '',
+      '  int x;',
+      '};',
+      '```',
+      '| Key | Value |',
+      '| --- | --- |',
+      '| a | 1 |',
+      '| b | 2 |',
+      '$$',
+      'x = 1',
+      '',
+      'y = 2',
+      '$$',
+    ].join('\n');
+
+    const units = splitMarkdownUnits(md);
+    expect(units.map((u) => u.text)).toEqual([
+      'Internal explanation for the user.',
+      '---',
+      'Below is the clean report:',
+      '# Report Title',
+      'Paragraph body.',
+      '- item one\n  continuation line',
+      '- item two',
+      '```cpp\nstruct A {\n\n  int x;\n};\n```',
+      '| Key | Value |\n| --- | --- |\n| a | 1 |\n| b | 2 |',
+      '$$\nx = 1\n\ny = 2\n$$',
+    ]);
+    for (const u of units) {
+      expect(md.slice(u.start, u.end)).toBe(u.text);
+    }
+  });
+
+  it('slices a block at cut offsets, sanitizes local file paths per slice, and restores cuts from selectedBlockIds', () => {
+    const rawReport = [
+      'Here is why [Driver.cpp](file:///root/l19x/Driver.cpp#L42) failed.',
+      '',
+      '---',
+      '',
+      '下面是可直接发给维护者的版本：',
+      '',
+      '# DeepGEMM Adaptation Guide',
+      '',
+      'See [usage.md](file:///opt/xcuda/share/doc/usage.md) for setup.',
+    ].join('\n');
+
+    const baseBlocks = extractShareableBlocksFromMessages([
+      {
+        id: 'a1',
+        role: 'agent',
+        timestamp: 1000,
+        parts: [{ type: 'content', content: [{ type: 'text', text: rawReport }] }],
+      },
+    ]);
+    expect(baseBlocks).toHaveLength(1);
+    const base = baseBlocks[0];
+    const units = splitMarkdownUnits(base.rawText!);
+    const reportUnit = units.find((u) => u.text.startsWith('# DeepGEMM'))!;
+    expect(reportUnit).toBeTruthy();
+
+    const splitBlocks = applyShareBlockSplits(baseBlocks, { [base.id]: [reportUnit.start] });
+    expect(splitBlocks).toHaveLength(2);
+    expect(splitBlocks[0].id).toBe(makeSplitBlockId(base.id, 0, reportUnit.start));
+    expect(splitBlocks[1].id).toBe(makeSplitBlockId(base.id, reportUnit.start, base.rawText!.length));
+
+    // Select only the lower report slice
+    const selectedIds = new Set([splitBlocks[1].id]);
+    const locked = buildSharedMessagesFromBlocks(splitBlocks, selectedIds);
+    expect(locked).toHaveLength(1);
+    expect(locked[0].text).toBe('# DeepGEMM Adaptation Guide\n\nSee `usage.md` for setup.');
+    expect(locked[0].text).not.toContain('Driver.cpp');
+    expect(locked[0].text).not.toContain('下面是');
+
+    // Recover cut offsets when updating the existing share later
+    const recovered = extractSplitsFromSelectedIds([splitBlocks[1].id], baseBlocks);
+    expect(recovered).toEqual({ [base.id]: [reportUnit.start] });
   });
 });

@@ -96,11 +96,16 @@ import type { SessionId, ContentBlock, PromptCapabilities } from '@acp-component
 import type { Message } from '@acp-components/core';
 import { buildWebSystemPromptAppend } from '../../utils/webSystemPrompt';
 import {
+  applyShareBlockSplits,
   buildPublicShareUrl,
   buildSharedMessagesFromBlocks,
   collectDefaultSelectedBlockIds,
   extractShareableBlocks,
+  extractSplitsFromSelectedIds,
   getUserShareBlockId,
+  makeSplitBlockId,
+  parseSplitBlockId,
+  sliceBlockOffsets,
   type ShareConversationChunk,
   type ShareSelectionController,
 } from '../../utils/shareSession';
@@ -2328,6 +2333,9 @@ export function ChatView({
 
   const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const [shareSelectedIds, setShareSelectedIds] = useState<Set<string>>(() => new Set());
+  const [shareBlockSplits, setShareBlockSplits] = useState<Record<string, number[]>>({});
+  const shareBlockSplitsRef = useRef(shareBlockSplits);
+  shareBlockSplitsRef.current = shareBlockSplits;
   const [shareTitle, setShareTitle] = useState('');
   const [creatingShare, setCreatingShare] = useState(false);
   const [createdShare, setCreatedShare] = useState<HostSessionShareSummary | null>(null);
@@ -2357,7 +2365,7 @@ export function ChatView({
   const onSessionSharesChangeRef = useRef(onSessionSharesChange);
   onSessionSharesChangeRef.current = onSessionSharesChange;
 
-  const shareBlocks = useMemo(() => {
+  const baseShareBlocks = useMemo(() => {
     if (!shareMode) return [];
     const chunks: ShareConversationChunk[] = [];
     for (let i = 0; i < rounds.length; i++) {
@@ -2378,15 +2386,18 @@ export function ChatView({
     });
   }, [shareMode, rounds, internalEventsByRound, workDetailsMode]);
 
-  const shareBlocksRef = useRef(shareBlocks);
-  shareBlocksRef.current = shareBlocks;
+  const baseShareBlocksRef = useRef(baseShareBlocks);
+  baseShareBlocksRef.current = baseShareBlocks;
+
+  const shareBlocks = useMemo(
+    () => applyShareBlockSplits(baseShareBlocks, shareBlockSplits),
+    [baseShareBlocks, shareBlockSplits],
+  );
 
   const shareSelectableIds = useMemo(
     () => new Set(shareBlocks.map((b) => b.id)),
     [shareBlocks],
   );
-  const shareSelectableIdsRef = useRef(shareSelectableIds);
-  shareSelectableIdsRef.current = shareSelectableIds;
   const shareBlockOrder = useMemo(() => shareBlocks.map((b) => b.id), [shareBlocks]);
   const defaultShareBlockIds = useMemo(
     () => collectDefaultSelectedBlockIds(shareBlocks),
@@ -2432,6 +2443,7 @@ export function ChatView({
       pendingRestoreShareIdsRef.current = null;
       setExistingSharesOpen(false);
       setLoadingEditingShare(false);
+      setShareBlockSplits({});
       if (editingShareId === undefined) {
         setInternalEditingShareId(null);
       }
@@ -2480,7 +2492,8 @@ export function ChatView({
 
     if (!activeEditingShareId) {
       setLoadingEditingShare(false);
-      setShareSelectedIds(collectDefaultSelectedBlockIds(shareBlocksRef.current));
+      setShareBlockSplits({});
+      setShareSelectedIds(collectDefaultSelectedBlockIds(baseShareBlocksRef.current));
       setShareTitle(
         (sessionTitleRef.current || '').trim() || (isZh ? '共享会话' : 'Shared Conversation'),
       );
@@ -2511,8 +2524,11 @@ export function ChatView({
             ? detail.selectedBlockIds
             : detail.messages.map((m) => m.id);
         const restoredSet = new Set(restoredList);
-        const currentIds = shareSelectableIdsRef.current;
-        const hasUnloadedSelection = restoredList.some((id) => !currentIds.has(id));
+        const currentBaseIds = new Set(baseShareBlocksRef.current.map((b) => b.id));
+        const hasUnloadedSelection = restoredList.some((id) => {
+          const parsed = parseSplitBlockId(id);
+          return !currentBaseIds.has(parsed ? parsed.baseId : id);
+        });
         if (hasUnloadedSelection && loadedFromRoundForShareRef.current > 0) {
           pendingRestoreShareIdsRef.current = restoredSet;
           const ok = await loadRoundRangeRef.current(0);
@@ -2529,6 +2545,7 @@ export function ChatView({
             return;
           }
         }
+        setShareBlockSplits(extractSplitsFromSelectedIds(restoredList, baseShareBlocksRef.current));
         setShareSelectedIds(restoredSet);
       } catch (err) {
         if (cancelled) return;
@@ -2568,10 +2585,13 @@ export function ChatView({
       } else if (pendingRestoreShareIdsRef.current) {
         const restored = pendingRestoreShareIdsRef.current;
         pendingRestoreShareIdsRef.current = null;
+        setShareBlockSplits(
+          extractSplitsFromSelectedIds(Array.from(restored), baseShareBlocks),
+        );
         setShareSelectedIds(new Set(restored));
       }
     }
-  }, [shareMode, loadedFromRound, loadingEarlierRounds, pendingShareBulkSelect, shareBlocks]);
+  }, [shareMode, loadedFromRound, loadingEarlierRounds, pendingShareBulkSelect, shareBlocks, baseShareBlocks]);
 
   // Close popover or exit share mode on Escape (only in the active pane and
   // when not already consumed by a nested popover or search input).
@@ -2826,14 +2846,82 @@ export function ChatView({
     [sessionId, platform, deletingShareId, activeEditingShareId, setActiveEditingShareId, isZh],
   );
 
+  const handleSplitShareBlock = useCallback((baseBlockId: string, cutOffset: number) => {
+    const baseBlock = baseShareBlocksRef.current.find((b) => b.id === baseBlockId);
+    const rawLen = baseBlock?.rawText?.length ?? 0;
+    const curCuts = shareBlockSplitsRef.current[baseBlockId] ?? [];
+    if (cutOffset <= 0 || cutOffset >= rawLen || curCuts.includes(cutOffset)) return;
+
+    const oldPieces = sliceBlockOffsets(baseBlockId, rawLen, curCuts);
+    const containing = oldPieces.find((p) => cutOffset > p.start && cutOffset < p.end);
+    if (!containing) return;
+
+    const nextCuts = [...curCuts, cutOffset].sort((a, b) => a - b);
+    setCreatedShare(null);
+    setShareBlockSplits((prev) => ({ ...prev, [baseBlockId]: nextCuts }));
+    setShareSelectedIds((prev) => {
+      if (!prev.has(containing.id)) return prev;
+      const next = new Set(prev);
+      next.delete(containing.id);
+      next.add(makeSplitBlockId(baseBlockId, containing.start, cutOffset));
+      next.add(makeSplitBlockId(baseBlockId, cutOffset, containing.end));
+      return next;
+    });
+  }, []);
+
+  const handleMergeShareSplit = useCallback((baseBlockId: string, cutOffset: number) => {
+    const baseBlock = baseShareBlocksRef.current.find((b) => b.id === baseBlockId);
+    const rawLen = baseBlock?.rawText?.length ?? 0;
+    const curCuts = shareBlockSplitsRef.current[baseBlockId] ?? [];
+    if (!curCuts.includes(cutOffset)) return;
+
+    const oldPieces = sliceBlockOffsets(baseBlockId, rawLen, curCuts);
+    const leftPiece = oldPieces.find((p) => p.end === cutOffset);
+    const rightPiece = oldPieces.find((p) => p.start === cutOffset);
+    const nextCuts = curCuts.filter((c) => c !== cutOffset);
+
+    setCreatedShare(null);
+    setShareBlockSplits((prev) => {
+      const next = { ...prev };
+      if (nextCuts.length === 0) delete next[baseBlockId];
+      else next[baseBlockId] = nextCuts;
+      return next;
+    });
+    if (leftPiece && rightPiece) {
+      const mergedId =
+        nextCuts.length === 0
+          ? baseBlockId
+          : makeSplitBlockId(baseBlockId, leftPiece.start, rightPiece.end);
+      setShareSelectedIds((prev) => {
+        const wasSelected = prev.has(leftPiece.id) || prev.has(rightPiece.id);
+        const next = new Set(prev);
+        next.delete(leftPiece.id);
+        next.delete(rightPiece.id);
+        if (wasSelected) next.add(mergedId);
+        return next;
+      });
+    }
+  }, []);
+
   const shareSelectionController = useMemo<ShareSelectionController | undefined>(() => {
     if (!shareMode) return undefined;
     return {
       selectableIds: shareSelectableIds,
       selectedIds: shareSelectedIds,
       onToggle: handleToggleShareBlock,
+      blockSplits: shareBlockSplits,
+      onSplitBlock: handleSplitShareBlock,
+      onMergeSplit: handleMergeShareSplit,
     };
-  }, [shareMode, shareSelectableIds, shareSelectedIds, handleToggleShareBlock]);
+  }, [
+    shareMode,
+    shareSelectableIds,
+    shareSelectedIds,
+    handleToggleShareBlock,
+    shareBlockSplits,
+    handleSplitShareBlock,
+    handleMergeShareSplit,
+  ]);
 
   const itemContent = useCallback(
     (virtuosoIndex: number, round: Round) => {
@@ -3240,6 +3328,9 @@ export function ChatView({
             </div>
 
             <div className={styles.acpShareTopBarRight}>
+              <span className={styles.acpShareTopHint}>
+                {isZh ? '悬停段间可拆分' : 'Hover gaps to split'}
+              </span>
               <span className={styles.acpShareTopCount}>
                 {isZh ? `已选 ${selectedShareCount} 项` : `${selectedShareCount} selected`}
               </span>

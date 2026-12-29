@@ -17,10 +17,27 @@ export interface ShareSelectableBlock {
   /** True for user messages and primary model outputs; false for thought & tool calls. */
   defaultSelected: boolean;
   text: string;
+  /** Unsanitized joined Markdown source used as the shared coordinate space for block splitting. */
+  rawText?: string;
   images: HostSharedImageAttachment[];
   attachments: string[];
   thought?: string;
   toolSummaries?: HostSharedToolSummary[];
+}
+
+export interface MarkdownSplitUnit {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface MarkdownSplitSlice {
+  id: string;
+  start: number;
+  end: number;
+  units: MarkdownSplitUnit[];
+  /** Cut offset separating this slice from the next slice when split. */
+  cutAfter?: number;
 }
 
 export type ShareConversationChunk =
@@ -49,6 +66,349 @@ export interface ShareSelectionController {
   selectableIds: ReadonlySet<string>;
   selectedIds: ReadonlySet<string>;
   onToggle: (blockId: string, shiftKey: boolean) => void;
+  /** Map from base share blockId -> sorted unique character cut offsets in rawText. */
+  blockSplits?: Readonly<Record<string, readonly number[]>>;
+  onSplitBlock?: (baseBlockId: string, cutOffset: number) => void;
+  onMergeSplit?: (baseBlockId: string, cutOffset: number) => void;
+}
+
+const SPLIT_BLOCK_ID_RE = /^(.+)@(\d+)-(\d+)$/;
+
+export function makeSplitBlockId(baseId: string, start: number, end: number): string {
+  return `${baseId}@${start}-${end}`;
+}
+
+export function parseSplitBlockId(
+  blockId: string,
+): { baseId: string; start: number; end: number } | null {
+  const m = blockId.match(SPLIT_BLOCK_ID_RE);
+  if (!m) return null;
+  const start = Number(m[2]);
+  const end = Number(m[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) {
+    return null;
+  }
+  return { baseId: m[1], start, end };
+}
+
+export function sliceBlockOffsets(
+  baseId: string,
+  textLength: number,
+  cuts: readonly number[],
+): Array<{ id: string; start: number; end: number }> {
+  const validCuts = Array.from(
+    new Set(cuts.filter((c) => Number.isInteger(c) && c > 0 && c < textLength)),
+  ).sort((a, b) => a - b);
+  if (validCuts.length === 0) {
+    return [{ id: baseId, start: 0, end: textLength }];
+  }
+  const bounds = [0, ...validCuts, textLength];
+  const out: Array<{ id: string; start: number; end: number }> = [];
+  for (let i = 0; i < bounds.length - 1; i++) {
+    out.push({
+      id: makeSplitBlockId(baseId, bounds[i], bounds[i + 1]),
+      start: bounds[i],
+      end: bounds[i + 1],
+    });
+  }
+  return out;
+}
+
+const CODE_FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})/;
+const MATH_FENCE_RE = /^[ \t]*\$\$[ \t]*$/;
+const HEADING_LINE_RE = /^[ \t]*#{1,6}(?:[ \t]|$)/;
+const HR_LINE_RE = /^[ \t]*(?:-[ \t]*){3,}$|^[ \t]*(?:\*[ \t]*){3,}$|^[ \t]*(?:_[ \t]*){3,}$/;
+const TOP_LIST_ITEM_RE = /^(?:[ \t]{0,1})(?:[-*+]|\d+[.)])[ \t]+/;
+const QUOTE_LINE_RE = /^[ \t]*>/;
+const TABLE_SEP_RE = /^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$/;
+
+function looksLikeTableRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('|')) return false;
+  return trimmed.startsWith('|') || trimmed.endsWith('|') || /[^\\]\|/.test(trimmed);
+}
+
+/**
+ * Split raw Markdown text into contiguous logical paragraph/element units using
+ * exact UTF-16 character offsets, never splitting inside fenced code blocks,
+ * display math (`$$`), or contiguous tables.
+ */
+export function splitMarkdownUnits(rawText: string): MarkdownSplitUnit[] {
+  if (!rawText) return [];
+
+  const lines: Array<{ start: number; end: number; text: string }> = [];
+  let cursor = 0;
+  while (cursor < rawText.length) {
+    const nl = rawText.indexOf('\n', cursor);
+    if (nl === -1) {
+      const end = rawText.endsWith('\r') ? rawText.length - 1 : rawText.length;
+      lines.push({ start: cursor, end, text: rawText.slice(cursor, end) });
+      break;
+    }
+    const end = nl > cursor && rawText.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    lines.push({ start: cursor, end, text: rawText.slice(cursor, end) });
+    cursor = nl + 1;
+  }
+
+  type LineKind = 'heading' | 'hr' | 'list' | 'quote' | 'table' | 'fence' | 'text';
+  const units: MarkdownSplitUnit[] = [];
+
+  let curStart = -1;
+  let curEnd = -1;
+  let curKind: LineKind | null = null;
+  let codeFenceChar = '';
+  let codeFenceLen = 0;
+  let inMathFence = false;
+
+  const flushUnit = () => {
+    if (curStart !== -1 && curEnd >= curStart) {
+      const slice = rawText.slice(curStart, curEnd);
+      if (slice.trim().length > 0) {
+        units.push({ start: curStart, end: curEnd, text: slice });
+      }
+    }
+    curStart = -1;
+    curEnd = -1;
+    curKind = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const { start, end, text } = lines[i];
+
+    // Inside fenced code block: stay atomic until matching closing fence.
+    if (codeFenceChar) {
+      curEnd = end;
+      const trimmed = text.trim();
+      if (
+        trimmed.length >= codeFenceLen &&
+        trimmed.startsWith(codeFenceChar.repeat(codeFenceLen)) &&
+        new Set(trimmed).size === 1
+      ) {
+        codeFenceChar = '';
+        codeFenceLen = 0;
+        flushUnit();
+      }
+      continue;
+    }
+
+    // Inside multi-line $$ math block: stay atomic until closing $$.
+    if (inMathFence) {
+      curEnd = end;
+      if (MATH_FENCE_RE.test(text)) {
+        inMathFence = false;
+        flushUnit();
+      }
+      continue;
+    }
+
+    // Blank line always terminates the current logical unit.
+    if (text.trim().length === 0) {
+      flushUnit();
+      continue;
+    }
+
+    // Check opening fenced code block.
+    const fenceMatch = text.match(CODE_FENCE_OPEN_RE);
+    if (fenceMatch) {
+      flushUnit();
+      codeFenceChar = fenceMatch[1][0];
+      codeFenceLen = fenceMatch[1].length;
+      curStart = start;
+      curEnd = end;
+      curKind = 'fence';
+      continue;
+    }
+
+    // Check opening multi-line $$ display math block.
+    if (MATH_FENCE_RE.test(text)) {
+      flushUnit();
+      inMathFence = true;
+      curStart = start;
+      curEnd = end;
+      curKind = 'fence';
+      continue;
+    }
+
+    // Determine line-level kind.
+    let kind: LineKind;
+    if (HEADING_LINE_RE.test(text)) {
+      kind = 'heading';
+    } else if (HR_LINE_RE.test(text)) {
+      kind = 'hr';
+    } else if (TOP_LIST_ITEM_RE.test(text)) {
+      kind = 'list';
+    } else if (QUOTE_LINE_RE.test(text)) {
+      kind = 'quote';
+    } else if (
+      looksLikeTableRow(text) &&
+      (curKind === 'table' || (i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1].text)))
+    ) {
+      kind = 'table';
+    } else {
+      kind = 'text';
+    }
+
+    // Indented continuation or nested sub-items stay attached to the active list item.
+    if (curKind === 'list' && kind === 'text' && /^[ \t]{2,}\S/.test(text)) {
+      curEnd = end;
+      continue;
+    }
+
+    const startsNewUnit =
+      curStart === -1 ||
+      kind === 'heading' ||
+      kind === 'hr' ||
+      kind === 'list' ||
+      curKind === 'heading' ||
+      curKind === 'hr' ||
+      curKind !== kind;
+
+    if (startsNewUnit) {
+      flushUnit();
+      curStart = start;
+      curEnd = end;
+      curKind = kind;
+    } else {
+      curEnd = end;
+    }
+  }
+
+  flushUnit();
+  return units;
+}
+
+export function sliceMarkdownUnits(
+  baseId: string,
+  rawText: string,
+  units: readonly MarkdownSplitUnit[],
+  cuts: readonly number[],
+): MarkdownSplitSlice[] {
+  const ranges = sliceBlockOffsets(baseId, rawText.length, cuts);
+  const slices: MarkdownSplitSlice[] = [];
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i];
+    const sliceUnits = units.filter((u) => u.start >= r.start && u.start < r.end);
+    if (sliceUnits.length === 0) continue;
+    slices.push({
+      id: r.id,
+      start: r.start,
+      end: r.end,
+      units: sliceUnits,
+      ...(i < ranges.length - 1 ? { cutAfter: r.end } : {}),
+    });
+  }
+  return slices;
+}
+
+/**
+ * Expand base shareable blocks using active per-block cut offsets, sanitizing
+ * each resulting slice independently so share payloads never leak local paths.
+ */
+export function applyShareBlockSplits(
+  blocks: readonly ShareSelectableBlock[],
+  blockSplits: Readonly<Record<string, readonly number[]>>,
+): ShareSelectableBlock[] {
+  const out: ShareSelectableBlock[] = [];
+  for (const block of blocks) {
+    const cuts = blockSplits[block.id];
+    const raw = block.rawText;
+    if (!cuts || cuts.length === 0 || !raw) {
+      out.push(block);
+      continue;
+    }
+    const ranges = sliceBlockOffsets(block.id, raw.length, cuts);
+    if (ranges.length <= 1) {
+      out.push(block);
+      continue;
+    }
+    const built: ShareSelectableBlock[] = [];
+    for (let i = 0; i < ranges.length; i++) {
+      const r = ranges[i];
+      const sliceRaw = raw.slice(r.start, r.end).trim();
+      const sliceText = sanitizeSharedMarkdown(sliceRaw);
+      const isLast = i === ranges.length - 1;
+      const images = isLast ? block.images : [];
+      const attachments = isLast ? block.attachments : [];
+      if (!sliceText && images.length === 0 && attachments.length === 0) continue;
+      built.push({
+        ...block,
+        id: r.id,
+        text: sliceText,
+        rawText: sliceRaw,
+        images,
+        attachments,
+      });
+    }
+    if (built.length === 0) {
+      out.push(block);
+    } else {
+      out.push(...built);
+    }
+  }
+  return out;
+}
+
+/**
+ * Recover per-block cut offsets from persisted `selectedBlockIds` (e.g. when
+ * updating an existing share in place).
+ */
+export function extractSplitsFromSelectedIds(
+  selectedIds: readonly string[],
+  baseBlocks: readonly ShareSelectableBlock[],
+): Record<string, number[]> {
+  const rawLenById = new Map<string, number>();
+  for (const b of baseBlocks) {
+    if (b.rawText) rawLenById.set(b.id, b.rawText.length);
+  }
+  const cutsByBase: Record<string, Set<number>> = {};
+  for (const id of selectedIds) {
+    const parsed = parseSplitBlockId(id);
+    if (!parsed) continue;
+    const totalLen = rawLenById.get(parsed.baseId);
+    if (totalLen === undefined) continue;
+    if (parsed.start > 0 && parsed.start < totalLen) {
+      (cutsByBase[parsed.baseId] ??= new Set()).add(parsed.start);
+    }
+    if (parsed.end > 0 && parsed.end < totalLen) {
+      (cutsByBase[parsed.baseId] ??= new Set()).add(parsed.end);
+    }
+  }
+  const out: Record<string, number[]> = {};
+  for (const [baseId, set] of Object.entries(cutsByBase)) {
+    if (set.size > 0) {
+      out[baseId] = Array.from(set).sort((a, b) => a - b);
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract the exact unsanitized Markdown text of a splittable assistant MessagePart
+ * so `MessageBubble` and `shareSession` share one identical character-offset space.
+ */
+export function extractPartRawMarkdown(part: MessagePart): string | null {
+  if (part.type === 'content') {
+    const textParts: string[] = [];
+    for (const block of part.content) {
+      if (!isUserVisibleContent(block)) continue;
+      if (block.type === 'text') {
+        const raw = (block as { text: string }).text;
+        if (raw.trim()) textParts.push(raw);
+      } else if (block.type === 'resource') {
+        const res = (block as { resource?: { uri?: string; text?: string } }).resource;
+        if (!res?.uri && res?.text?.trim()) {
+          textParts.push(res.text);
+        }
+      }
+    }
+    const joined = textParts.join('\n\n').trim();
+    return joined || null;
+  }
+  if (part.type === 'plan' && part.markdown !== undefined) {
+    const trimmed = part.markdown.trim();
+    return trimmed || null;
+  }
+  return null;
 }
 
 export function getUserShareBlockId(messageId: string): string {
@@ -197,6 +557,7 @@ export function sanitizeSharedMarkdown(text: string): string {
 }
 
 function extractContentBlocks(blocks: readonly ContentBlock[]): {
+  rawText: string;
   text: string;
   images: HostSharedImageAttachment[];
   attachments: string[];
@@ -232,8 +593,10 @@ function extractContentBlocks(blocks: readonly ContentBlock[]): {
     }
   }
 
+  const rawText = textParts.join('\n\n').trim();
   return {
-    text: sanitizeSharedMarkdown(textParts.join('\n\n').trim()),
+    rawText,
+    text: sanitizeSharedMarkdown(rawText),
     images,
     attachments,
   };
@@ -294,7 +657,7 @@ function extractPartBlock(
       };
     }
     case 'content': {
-      const { text, images, attachments } = extractContentBlocks(part.content);
+      const { rawText, text, images, attachments } = extractContentBlocks(part.content);
       if (!text && images.length === 0 && attachments.length === 0) return null;
       return {
         id: shareBlockId,
@@ -302,14 +665,17 @@ function extractPartBlock(
         role: 'assistant',
         defaultSelected: true,
         text,
+        ...(rawText ? { rawText } : {}),
         images,
         attachments,
       };
     }
     case 'plan': {
+      let rawText = '';
       let text = '';
       if (part.markdown !== undefined) {
-        text = sanitizeSharedMarkdown(part.markdown.trim());
+        rawText = part.markdown.trim();
+        text = sanitizeSharedMarkdown(rawText);
       } else if (part.plan.length > 0 && part.plan.every((e) => e.status === 'completed')) {
         text = sanitizeSharedMarkdown(
           part.plan.map((e) => `- [x] ${e.content}`).join('\n'),
@@ -322,6 +688,7 @@ function extractPartBlock(
         role: 'assistant',
         defaultSelected: true,
         text,
+        ...(rawText ? { rawText } : {}),
         images: [],
         attachments: [],
       };

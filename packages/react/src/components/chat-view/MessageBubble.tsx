@@ -10,6 +10,8 @@ import {
   CloseCircleFilled,
   EditOutlined,
   ReloadOutlined,
+  ScissorOutlined,
+  MergeCellsOutlined,
 } from '@ant-design/icons';
 import type { Message, MessagePart, SessionId, ToolCallState } from '@acp-components/core';
 import type { ContentBlock } from '@acp-components/core';
@@ -23,7 +25,10 @@ import { useI18n } from '../../i18n';
 import { parseFileLink, safeDecode } from '../../utils/fileLink';
 import {
   buildAgentBubbleSegments,
+  extractPartRawMarkdown,
   getToolCallShareBlockId,
+  sliceMarkdownUnits,
+  splitMarkdownUnits,
   type ShareSelectionController,
 } from '../../utils/shareSession';
 import { isViewableInFileViewer } from '../../utils/viewableFile';
@@ -562,6 +567,110 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
               </div>
             );
           }
+          const partLabel =
+            seg.part.type === 'thought'
+              ? isZh
+                ? '选择思考过程'
+                : 'Select thinking block'
+              : isZh
+                ? '选择模型输出'
+                : 'Select model output';
+
+          if (shareSelection?.onSplitBlock) {
+            const rawMd = extractPartRawMarkdown(seg.part);
+            if (rawMd) {
+              const units = splitMarkdownUnits(rawMd);
+              if (units.length >= 2) {
+                const cuts = shareSelection.blockSplits?.[seg.shareBlockId] ?? [];
+                const slices = sliceMarkdownUnits(seg.shareBlockId, rawMd, units, cuts);
+                const nonTextBlocks =
+                  seg.part.type === 'content'
+                    ? seg.part.content.filter(
+                        (b) =>
+                          isUserVisibleContent(b) &&
+                          b.type !== 'text' &&
+                          !(b.type === 'resource' && !(b as { resource?: { uri?: string } }).resource?.uri),
+                      )
+                    : [];
+
+                if (slices.length > 0 && slices.some((s) => shareSelection.selectableIds.has(s.id))) {
+                  return (
+                    <React.Fragment key={seg.key}>
+                      {slices.map((slice, sIdx) => (
+                        <React.Fragment key={slice.id}>
+                          {wrapSelectable(
+                            slice.id,
+                            partLabel,
+                            <div className={styles.acpShareSplitSlice}>
+                              {slice.units.map((unit, uIdx) => (
+                                <React.Fragment key={`${unit.start}-${unit.end}`}>
+                                  {uIdx > 0 && (
+                                    <div
+                                      className={styles.acpShareSplitSeam}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        shareSelection.onSplitBlock!(seg.shareBlockId, unit.start);
+                                      }}
+                                    >
+                                      <button
+                                        type="button"
+                                        className={styles.acpShareSplitBtn}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          shareSelection.onSplitBlock!(seg.shareBlockId, unit.start);
+                                        }}
+                                        title={
+                                          isZh
+                                            ? '在此处拆分为两段分别选择'
+                                            : 'Split into two selectable blocks here'
+                                        }
+                                      >
+                                        <ScissorOutlined />
+                                        <span>{isZh ? '在此处拆分' : 'Split here'}</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                  <div className={styles.acpShareSplitUnit}>
+                                    <Markdown onNavigateFile={resolvedNavigateFile} cwd={resolvedCwd}>
+                                      {unit.text}
+                                    </Markdown>
+                                  </div>
+                                </React.Fragment>
+                              ))}
+                              {sIdx === slices.length - 1 &&
+                                nonTextBlocks.map((b, j) => (
+                                  <React.Fragment key={`nontext-${j}`}>
+                                    {renderContent(b, resolvedNavigateFile, resolvedCwd)}
+                                  </React.Fragment>
+                                ))}
+                            </div>,
+                            'top',
+                          )}
+                          {slice.cutAfter !== undefined && (
+                            <div className={styles.acpShareMergeSeam}>
+                              <button
+                                type="button"
+                                className={styles.acpShareMergeBtn}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  shareSelection.onMergeSplit?.(seg.shareBlockId, slice.cutAfter!);
+                                }}
+                                title={isZh ? '合并上下两段' : 'Merge split blocks'}
+                              >
+                                <MergeCellsOutlined />
+                                <span>{isZh ? '合并' : 'Merge'}</span>
+                              </button>
+                            </div>
+                          )}
+                        </React.Fragment>
+                      ))}
+                    </React.Fragment>
+                  );
+                }
+              }
+            }
+          }
+
           const partNode = renderPart(
             seg.part,
             seg.partIndex,
@@ -571,14 +680,6 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
             resolvedNavigateFile,
             resolvedCwd,
           );
-          const partLabel =
-            seg.part.type === 'thought'
-              ? isZh
-                ? '选择思考过程'
-                : 'Select thinking block'
-              : isZh
-                ? '选择模型输出'
-                : 'Select model output';
           return (
             <React.Fragment key={seg.key}>
               {wrapSelectable(

@@ -343,4 +343,96 @@ describe('In-chat share selection & ShareViewer', () => {
     });
     expect(await screen.findByText('分享链接已更新')).toBeTruthy();
   });
+
+  it('splits an assistant message at a paragraph boundary, shares only the selected slice, and supports merging back', async () => {
+    const sid = 'sess-split-share-1';
+    const rawReport = [
+      'Internal explanation for you.',
+      '',
+      '---',
+      '',
+      '下面是可直接发给维护者的版本：',
+      '',
+      '# DeepGEMM Guide',
+      '',
+      'Use `-I<xcuda>/include` directly.',
+    ].join('\n');
+
+    sessionStore.getState().ensureSession(sid);
+    sessionStore.getState().addMessage(sid, {
+      id: 'u1',
+      role: 'user',
+      timestamp: 1000,
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Draft a report' }] }],
+    });
+    sessionStore.getState().addMessage(sid, {
+      id: 'a1',
+      role: 'agent',
+      timestamp: 2000,
+      parts: [{ type: 'content', content: [{ type: 'text', text: rawReport }] }],
+    });
+
+    const createMock = vi.fn(async (input) => ({
+      shareId: 'SplitShareId1234567890',
+      sessionId: input.sessionId,
+      title: input.title,
+      createdAt: '2026-12-29T06:00:00.000Z',
+      messageCount: input.messages.length,
+    }));
+
+    const platform = makePlatform({
+      shares: {
+        create: createMock,
+        list: vi.fn(async () => []),
+        remove: vi.fn(async () => true),
+      },
+    });
+
+    render(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView
+              sessionId={sid}
+              showHeader={false}
+              showRuntimeBars={false}
+              shareMode={true}
+            />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    // Before splitting: 2 checkboxes (1 user + 1 assistant)
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+
+    // Split right above "# DeepGEMM Guide" (the 3rd seam: after intro, after ---, after 下面是...)
+    const splitButtons = screen.getAllByRole('button', { name: /在此处拆分/ });
+    expect(splitButtons.length).toBeGreaterThanOrEqual(3);
+    fireEvent.click(splitButtons[2]);
+
+    // Now there are 3 checkboxes (user + upper assistant + lower assistant) and a Merge button
+    const checkboxesAfterSplit = screen.getAllByRole('checkbox');
+    expect(checkboxesAfterSplit).toHaveLength(3);
+    expect(screen.getByRole('button', { name: /合并/ })).toBeTruthy();
+
+    // Uncheck user message and upper intro slice, keeping only the lower report slice
+    fireEvent.click(checkboxesAfterSplit[0]);
+    fireEvent.click(checkboxesAfterSplit[1]);
+
+    fireEvent.click(screen.getByRole('button', { name: /生成分享链接/ }));
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+
+    const payload = createMock.mock.calls[0][0];
+    expect(payload.messages).toHaveLength(1);
+    expect(payload.messages[0].text).toBe('# DeepGEMM Guide\n\nUse `-I<xcuda>/include` directly.');
+    expect(payload.messages[0].text).not.toContain('Internal explanation');
+    expect(payload.selectedBlockIds).toHaveLength(1);
+    expect(payload.selectedBlockIds[0]).toMatch(/^part:a1-0@\d+-\d+$/);
+
+    // Clicking Merge restores the single assistant block cleanly
+    fireEvent.click(screen.getByRole('button', { name: /合并/ }));
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: /合并/ })).toBeNull();
+  });
 });
