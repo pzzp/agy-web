@@ -218,6 +218,10 @@ describe('In-chat share selection & ShareViewer', () => {
     expect(screen.getByText(/index\.ts:10/)).toBeTruthy();
     expect(document.title).toBe('Architecture Review');
     expect(screen.queryByText(/AGY Web|锁定消息|静态快照|只读快照|locked message|Static snapshot|Read-only Snapshot/i)).toBeNull();
+
+    const downloadLink = screen.getByRole('link', { name: /下载 Markdown|Download \.md/i });
+    expect(downloadLink.getAttribute('href')).toBe(`./${snapshot.shareId}.md?download=1`);
+    expect(downloadLink.getAttribute('download')).toBe('Architecture Review.md');
   });
 
   it('supports sharing a subagent transcript and updating an existing share in place with restored selections', async () => {

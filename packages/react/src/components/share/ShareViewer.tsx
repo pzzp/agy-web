@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BulbOutlined, FileTextOutlined, ToolOutlined } from '@ant-design/icons';
+import { BulbOutlined, DownloadOutlined, FileTextOutlined, ToolOutlined } from '@ant-design/icons';
 import {
   PlatformContext,
   type HostSessionShareSnapshot,
@@ -192,6 +192,25 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
     return false;
   }, [snapshot]);
 
+  const markdownDownloadUrl = useMemo(() => {
+    if (typeof window !== 'undefined') {
+      const cleanPath = window.location.pathname.replace(/\/+$/, '');
+      if (cleanPath.endsWith(`/share/${shareId}`)) {
+        return `${cleanPath}.md?download=1`;
+      }
+    }
+    return `./${encodeURIComponent(shareId)}.md?download=1`;
+  }, [shareId]);
+
+  const markdownDownloadFilename = useMemo(() => {
+    const raw = (snapshot?.title || 'conversation')
+      .replace(/[/\\?%*:|"<>]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100);
+    return `${raw || 'conversation'}.md`;
+  }, [snapshot?.title]);
+
   return (
     <PlatformContext.Provider value={sharePlatform}>
       <I18nProvider defaultLocale={isZh ? 'zh-CN' : 'en-US'}>
@@ -219,6 +238,15 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
                 <main className={styles.acpSharePageArticle}>
                   <header className={styles.acpSharePageDocHead}>
                     <h1 className={styles.acpSharePageDocTitle}>{snapshot.title}</h1>
+                    <a
+                      href={markdownDownloadUrl}
+                      download={markdownDownloadFilename}
+                      className={styles.acpSharePageDownloadBtn}
+                      title={isZh ? '下载为 Markdown 文件' : 'Download as Markdown'}
+                    >
+                      <DownloadOutlined />
+                      <span>{isZh ? '下载 Markdown' : 'Download .md'}</span>
+                    </a>
                   </header>
 
                   <div className={styles.acpSharePageMessages}>

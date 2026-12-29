@@ -92,6 +92,29 @@ const ALLOWED_RASTER_IMAGE_MIME_RE =
 const ALLOWED_RASTER_IMAGE_DATA_URL_RE =
   /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,/i;
 
+function mimeToImageExt(mimeType: string): string | null {
+  switch (mimeType.trim().toLowerCase()) {
+    case 'image/png':
+      return 'png';
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/gif':
+      return 'gif';
+    case 'image/webp':
+      return 'webp';
+    case 'image/avif':
+      return 'avif';
+    case 'image/bmp':
+      return 'bmp';
+    case 'image/x-icon':
+    case 'image/vnd.microsoft.icon':
+      return 'ico';
+    default:
+      return null;
+  }
+}
+
 function sanitizeImage(raw: unknown): SharedImageAttachment | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -352,12 +375,235 @@ function escapeHtmlText(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-/** Rewrite the SPA HTML shell title/description for a public share page so no workbench branding leaks. */
-export function renderShareShellHtml(rawHtml: string, title: string): string {
+/**
+ * Rewrite the SPA HTML shell for a public share page:
+ * - Strip workbench branding and replace `<title>` with the share title.
+ * - Advertise the plain Markdown endpoint via `<link rel="alternate">`.
+ * - Embed a visually hidden (`<style>.share-md-hint{display:none}</style>`) pointer inside
+ *   `#root` so browsers render zero flicker before JS mounts while non-JS agents and HTML
+ *   extractors immediately discover `./<shareId>.md`.
+ */
+export function renderShareShellHtml(rawHtml: string, title: string, shareId?: string): string {
   const safeTitle = escapeHtmlText(title.trim() || 'Shared Conversation');
-  return rawHtml
+  let out = rawHtml
     .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`)
     .replace(/<meta\s+name=["']description["'][^>]*>\s*/i, '');
+
+  const normalizedId = shareId?.trim();
+  if (normalizedId && isValidShareId(normalizedId)) {
+    const mdHref = `./${encodeURIComponent(normalizedId)}.md`;
+    const headTags =
+      `<link rel="alternate" type="text/markdown" href="${mdHref}" />` +
+      `<style>.share-md-hint{display:none}</style>`;
+    out = out.replace(/<\/head>/i, () => `${headTags}</head>`);
+
+    const rootHint =
+      `<div id="root"><main class="share-md-hint"><h1>${safeTitle}</h1>` +
+      `<p>This shared conversation is rendered client-side. Fetch the plain Markdown version directly at ` +
+      `<a href="${mdHref}">${mdHref}</a> (append <code>.md</code> to this URL) instead of parsing HTML.</p>` +
+      `</main></div>`;
+    out = out.replace(/<div\s+id=["']root["']\s*><\/div>/i, () => rootHint);
+  }
+
+  return out;
+}
+
+/**
+ * Return true only when the client explicitly asks for Markdown without accepting HTML
+ * (browsers and HTML-accepting fetchers always receive the minimal HTML shell).
+ */
+export function prefersShareMarkdown(acceptHeader: string | null): boolean {
+  if (!acceptHeader) return false;
+  const lower = acceptHeader.toLowerCase();
+  if (lower.includes('text/html') || lower.includes('application/xhtml+xml')) {
+    return false;
+  }
+  return lower.includes('text/markdown') || lower.includes('text/x-markdown');
+}
+
+export interface ExtractedShareImage {
+  index: number;
+  mimeType: string;
+  ext: string;
+  bytes: Buffer;
+  name?: string;
+}
+
+function parseValidShareImage(
+  img: SharedImageAttachment | null | undefined,
+): { mimeType: string; ext: string; dataUrl: string; name?: string } | null {
+  if (
+    !img ||
+    typeof img.mimeType !== 'string' ||
+    typeof img.dataUrl !== 'string' ||
+    !ALLOWED_RASTER_IMAGE_MIME_RE.test(img.mimeType.trim()) ||
+    !ALLOWED_RASTER_IMAGE_DATA_URL_RE.test(img.dataUrl.trim())
+  ) {
+    return null;
+  }
+  const ext = mimeToImageExt(img.mimeType);
+  if (!ext) return null;
+  return {
+    mimeType: img.mimeType.trim().toLowerCase(),
+    ext,
+    dataUrl: img.dataUrl.trim(),
+    ...(img.name ? { name: img.name } : {}),
+  };
+}
+
+function collectValidShareImages(
+  snapshot: PublicSessionShareSnapshot,
+): Array<{ index: number; mimeType: string; ext: string; dataUrl: string; name?: string }> {
+  const out: Array<{ index: number; mimeType: string; ext: string; dataUrl: string; name?: string }> = [];
+  for (const msg of snapshot.messages) {
+    if (!Array.isArray(msg.images)) continue;
+    for (const img of msg.images) {
+      const parsed = parseValidShareImage(img);
+      if (!parsed) continue;
+      out.push({ index: out.length, ...parsed });
+    }
+  }
+  return out;
+}
+
+export function extractShareImage(
+  snapshot: PublicSessionShareSnapshot,
+  imageIndex: number,
+  expectedExt?: string,
+): ExtractedShareImage | null {
+  if (!Number.isInteger(imageIndex) || imageIndex < 0) return null;
+  const images = collectValidShareImages(snapshot);
+  const found = images[imageIndex];
+  if (!found) return null;
+  if (expectedExt && found.ext !== expectedExt.toLowerCase()) return null;
+  const commaIdx = found.dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  return {
+    index: found.index,
+    mimeType: found.mimeType,
+    ext: found.ext,
+    bytes: Buffer.from(found.dataUrl.slice(commaIdx + 1), 'base64'),
+    ...(found.name ? { name: found.name } : {}),
+  };
+}
+
+function escapeMarkdownAlt(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ').replace(/[[\]]/g, '\\$&').trim();
+}
+
+export interface RenderShareMarkdownOptions {
+  /** Base URL for image links (without trailing slash). Defaults to `./<shareId>/images`. */
+  imageBaseUrl?: string;
+}
+
+/**
+ * Render a public share snapshot as clean, reader- and agent-friendly Markdown.
+ * Images are referenced as standalone URLs rather than inline base64 data URIs.
+ */
+export function renderShareMarkdown(
+  snapshot: PublicSessionShareSnapshot,
+  options?: RenderShareMarkdownOptions,
+): string {
+  const lines: string[] = [];
+  const title = (snapshot.title || 'Shared Conversation').replace(/[\r\n]+/g, ' ').trim();
+  lines.push(`# ${title}`);
+  lines.push('');
+
+  let hasUser = false;
+  let hasAssistant = false;
+  for (const m of snapshot.messages) {
+    if (m.role === 'user') hasUser = true;
+    else hasAssistant = true;
+    if (hasUser && hasAssistant) break;
+  }
+  const hasBothRoles = hasUser && hasAssistant;
+
+  const imageBase = (
+    options?.imageBaseUrl || `./${encodeURIComponent(snapshot.shareId)}/images`
+  ).replace(/\/+$/, '');
+  let imageCounter = 0;
+
+  for (let i = 0; i < snapshot.messages.length; i++) {
+    const msg = snapshot.messages[i];
+    if (i > 0) {
+      lines.push('---');
+      lines.push('');
+    }
+    if (hasBothRoles) {
+      lines.push(msg.role === 'user' ? '## User' : '## Assistant');
+      lines.push('');
+    }
+
+    if (msg.thought?.trim()) {
+      lines.push('<details>');
+      lines.push('<summary>Thinking</summary>');
+      lines.push('');
+      lines.push(msg.thought.trim());
+      lines.push('');
+      lines.push('</details>');
+      lines.push('');
+    }
+
+    if (msg.toolSummaries && msg.toolSummaries.length > 0) {
+      lines.push('<details>');
+      lines.push(`<summary>Tool Calls (${msg.toolSummaries.length})</summary>`);
+      lines.push('');
+      for (const tc of msg.toolSummaries) {
+        lines.push(`- \`${tc.title.replace(/`/g, "'")}\` (${tc.status})`);
+      }
+      lines.push('');
+      lines.push('</details>');
+      lines.push('');
+    }
+
+    if (msg.text?.trim()) {
+      lines.push(msg.text.trim());
+      lines.push('');
+    }
+
+    if (Array.isArray(msg.images) && msg.images.length > 0) {
+      for (const img of msg.images) {
+        const parsed = parseValidShareImage(img);
+        if (!parsed) continue;
+        const idx = imageCounter++;
+        const alt = escapeMarkdownAlt(parsed.name || `image-${idx + 1}`);
+        lines.push(`![${alt}](${imageBase}/${idx}.${parsed.ext})`);
+        lines.push('');
+      }
+    }
+
+    if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      for (const name of msg.attachments) {
+        if (name.trim()) {
+          lines.push(`- Attachment: \`${name.trim().replace(/`/g, "'")}\``);
+        }
+      }
+      lines.push('');
+    }
+  }
+
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+export function buildMarkdownDownloadDisposition(title: string): string {
+  const withoutControls = Array.from(title)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join('');
+  const cleaned = withoutControls
+    .replace(/[/\\?%*:|"<>]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+  const utf8Base = cleaned || 'conversation';
+  const asciiBase =
+    utf8Base
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\]/g, '_')
+      .replace(/^_+|_+$/g, '') || 'conversation';
+  return `attachment; filename="${asciiBase}.md"; filename*=UTF-8''${encodeURIComponent(`${utf8Base}.md`)}`;
 }
 
 export async function getPublicSessionShare(

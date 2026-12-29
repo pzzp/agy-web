@@ -15,6 +15,8 @@ import {
   getPublicSessionShare,
   getSessionShareDetail,
   listSessionShares,
+  prefersShareMarkdown,
+  renderShareMarkdown,
   renderShareShellHtml,
   updateSessionShare,
 } from '../dist/sessionShares.js';
@@ -350,6 +352,193 @@ test('sessionShares rejects SVG images, refuses to wipe corrupt index.json, and 
       const badUrl = new URL('http://127.0.0.1:31004/api/shares/%ZZ');
       const res = await handler(new Request(badUrl), badUrl, '127.0.0.1');
       assert.equal(res?.status, 400);
+    } finally {
+      watchPool.shutdown();
+      browserBridge.shutdown();
+    }
+  });
+});
+
+test('share Markdown export, image endpoints, hidden shell hint, and Accept negotiation work end-to-end', async () => {
+  await withTempSharesDir(async (dir) => {
+    const rawHtml =
+      '<!doctype html><html><head><meta name="description" content="AGY Web" /><title>AGY Web</title></head><body><div id="root"></div><script type="module" src="./assets/index.js"></script></body></html>';
+    const sampleId = 'AbCdEfGh1234567890';
+    const shell = renderShareShellHtml(rawHtml, '调度器性能分析', sampleId);
+
+    // Shell hides the agent hint via <head> CSS so slow browsers never flash it,
+    // while keeping standard <link rel="alternate"> and plain <main> text for non-JS fetchers.
+    assert.equal(shell.includes('<title>调度器性能分析</title>'), true);
+    assert.equal(shell.includes('AGY Web'), false);
+    assert.equal(
+      shell.includes(`<link rel="alternate" type="text/markdown" href="./${sampleId}.md" />`),
+      true,
+    );
+    assert.equal(shell.includes('<style>.share-md-hint{display:none}</style>'), true);
+    assert.equal(shell.includes('<main class="share-md-hint">'), true);
+    assert.equal(shell.includes(`<a href="./${sampleId}.md">./${sampleId}.md</a>`), true);
+    assert.equal(shell.includes('style="display:none"'), false);
+
+    // Explicit Accept negotiation only triggers when text/markdown is requested without text/html
+    assert.equal(prefersShareMarkdown(null), false);
+    assert.equal(prefersShareMarkdown('*/*'), false);
+    assert.equal(prefersShareMarkdown('text/html,application/xhtml+xml,*/*;q=0.8'), false);
+    assert.equal(prefersShareMarkdown('text/html, text/markdown'), false);
+    assert.equal(prefersShareMarkdown('text/markdown'), true);
+    assert.equal(prefersShareMarkdown('text/markdown, text/plain;q=0.8'), true);
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+
+    const share = await createSessionShare({
+      sessionId: 'sess-md',
+      title: '调度器/性能报告',
+      messages: [
+        {
+          id: 'user:u1',
+          role: 'user',
+          text: '对比两个版本的延迟',
+          images: [{ name: 'chart.png', mimeType: 'image/png', dataUrl: pngDataUrl }],
+          attachments: ['bench.log'],
+        },
+        {
+          id: 'part:a1-0',
+          role: 'assistant',
+          thought: 'Check benchmark output',
+          toolSummaries: [{ title: 'Run pytest', status: 'completed' }],
+          text: '结论：延迟下降 18%。',
+        },
+      ],
+    });
+
+    // Single-role share omits redundant ## Assistant heading
+    const singleRoleShare = await createSessionShare({
+      sessionId: 'sess-md-single',
+      title: 'Summary Only',
+      messages: [{ id: 'part:s1', role: 'assistant', text: 'Standalone summary text.' }],
+    });
+    const singleRolePub = await getPublicSessionShare(singleRoleShare.shareId);
+    assert.ok(singleRolePub);
+    const singleRoleMd = renderShareMarkdown(singleRolePub);
+    assert.equal(singleRoleMd.includes('# Summary Only'), true);
+    assert.equal(singleRoleMd.includes('## Assistant'), false);
+
+    const browserBridge = new BrowserBridge();
+    const watchPool = createWorkspaceWatchPool();
+    const handler = createApiHandler({
+      serviceName: 'agy-web',
+      mode: 'embedded',
+      buildInfo: {
+        version: '0.1.0',
+        commit: 'test',
+        buildDate: '',
+        compiled: false,
+        runtime: 'node',
+        platform: 'linux/x64',
+      },
+      defaultCwd: dir,
+      getAgyBin: () => 'agy',
+      setAgyBin: () => {},
+      daemon: {
+        queryHealth: async () => ({ reachable: true, agentPid: null }),
+        queryActiveSessionState: async () => ({
+          agentPid: null,
+          agentStartedAtMs: null,
+          activePromptIds: [],
+          pendingPermissionIds: [],
+        }),
+        discoverSessionCwds: async () => [],
+        triggerBackgroundCwdsRefresh: () => {},
+        notifyActivityRefresh: () => {},
+        notifyDismissSubagent: async () => {},
+        notifyDismissSchedule: async () => {},
+        reloadAgent: async () => true,
+      },
+      browserBridge,
+      watchPool,
+      extensionZipPath: null,
+      serveFile: serveNodeDiskFile,
+    });
+
+    try {
+      // 1. Plain Markdown endpoint uses relative image link and never leaks base64
+      const mdUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}.md`);
+      const mdRes = await handler(new Request(mdUrl), mdUrl, '127.0.0.1');
+      assert.equal(mdRes?.status, 200);
+      assert.equal(mdRes?.headers.get('content-type'), 'text/markdown; charset=utf-8');
+      assert.equal(mdRes?.headers.get('content-disposition'), null);
+      const mdText = await mdRes.text();
+      assert.equal(mdText.includes('# 调度器/性能报告'), true);
+      assert.equal(mdText.includes('## User'), true);
+      assert.equal(mdText.includes('## Assistant'), true);
+      assert.equal(mdText.includes(`![chart.png](./${share.shareId}/images/0.png)`), true);
+      assert.equal(mdText.includes('data:image/png;base64'), false);
+      assert.equal(mdText.includes('Attachment: `bench.log`'), true);
+      assert.equal(mdText.includes('<summary>Thinking</summary>'), true);
+      assert.equal(mdText.includes('<summary>Tool Calls (1)</summary>'), true);
+
+      // 2. Download mode sets Content-Disposition and resolves verified same-host Referer image URL
+      const dlUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}.md?download=1`);
+      const dlRes = await handler(
+        new Request(dlUrl, {
+          headers: {
+            host: '127.0.0.1:31004',
+            'x-forwarded-host': '172.19.53.12:9527',
+            referer: `https://172.19.53.12:9527/agy-web/share/${share.shareId}`,
+          },
+        }),
+        dlUrl,
+        '127.0.0.1',
+      );
+      assert.equal(dlRes?.status, 200);
+      const disp = dlRes?.headers.get('content-disposition') ?? '';
+      assert.equal(disp.startsWith('attachment; filename="'), true);
+      assert.equal(disp.includes("filename*=UTF-8''"), true);
+      const dlText = await dlRes.text();
+      assert.equal(
+        dlText.includes(
+          `![chart.png](https://172.19.53.12:9527/agy-web/share/${share.shareId}/images/0.png)`,
+        ),
+        true,
+      );
+
+      // Cross-origin Referer is ignored (falls back to safe relative path)
+      const forgedRes = await handler(
+        new Request(dlUrl, {
+          headers: {
+            host: '127.0.0.1:31004',
+            referer: `https://evil.example/share/${share.shareId}`,
+          },
+        }),
+        dlUrl,
+        '127.0.0.1',
+      );
+      const forgedText = await forgedRes.text();
+      assert.equal(forgedText.includes('evil.example'), false);
+      assert.equal(forgedText.includes(`![chart.png](./${share.shareId}/images/0.png)`), true);
+
+      // 3. Public image endpoint serves exact PNG bytes and rejects wrong ext / out-of-range index
+      const imgUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}/images/0.png`);
+      const imgRes = await handler(new Request(imgUrl), imgUrl, '127.0.0.1');
+      assert.equal(imgRes?.status, 200);
+      assert.equal(imgRes?.headers.get('content-type'), 'image/png');
+      assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), pngBytes);
+
+      const wrongExtUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}/images/0.jpg`);
+      assert.equal((await handler(new Request(wrongExtUrl), wrongExtUrl, '127.0.0.1'))?.status, 404);
+
+      const missingImgUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}/images/1.png`);
+      assert.equal((await handler(new Request(missingImgUrl), missingImgUrl, '127.0.0.1'))?.status, 404);
+
+      // 4. HEAD requests succeed with empty body
+      const headMd = await handler(new Request(mdUrl, { method: 'HEAD' }), mdUrl, '127.0.0.1');
+      assert.equal(headMd?.status, 200);
+      assert.equal(await headMd.text(), '');
+
+      // 5. Revoking share immediately 404s both .md and image routes
+      await deleteSessionShare(share.shareId);
+      assert.equal((await handler(new Request(mdUrl), mdUrl, '127.0.0.1'))?.status, 404);
+      assert.equal((await handler(new Request(imgUrl), imgUrl, '127.0.0.1'))?.status, 404);
     } finally {
       watchPool.shutdown();
       browserBridge.shutdown();

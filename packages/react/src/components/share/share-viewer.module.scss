@@ -25,16 +25,51 @@
 }
 
 .acp-share-page-doc-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--acp-color-border-subtle);
 }
 
 .acp-share-page-doc-title {
+  flex: 1 1 240px;
+  min-width: 0;
   margin: 0;
   font-size: 24px;
   line-height: 1.35;
   font-weight: 650;
   color: var(--acp-color-text-primary);
+}
+
+.acp-share-page-download-btn {
+  flex-shrink: 0;
+  margin-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--acp-color-border-subtle);
+  border-radius: var(--acp-radius-sm);
+  background: transparent;
+  color: var(--acp-color-text-secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--acp-duration-fast) var(--acp-ease-out),
+    border-color var(--acp-duration-fast) var(--acp-ease-out),
+    color var(--acp-duration-fast) var(--acp-ease-out);
+
+  &:hover {
+    background: var(--acp-color-bg-secondary);
+    border-color: var(--acp-color-border);
+    color: var(--acp-color-text-primary);
+  }
 }
 
 .acp-share-page-messages {

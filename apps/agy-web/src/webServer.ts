@@ -17,6 +17,8 @@ import { BrowserBridge } from '../../../examples/server/src/browserBridge.js';
 import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
 import {
   getPublicSessionShare,
+  prefersShareMarkdown,
+  renderShareMarkdown,
   renderShareShellHtml,
 } from '../../../examples/server/src/sessionShares.js';
 import {
@@ -396,13 +398,17 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
   }
 
   const PUBLIC_SHARE_PAGE_RE = /^\/share\/[A-Za-z0-9_-]{8,64}\/?$/;
+  const PUBLIC_SHARE_MARKDOWN_RE = /^\/share\/[A-Za-z0-9_-]{8,64}\.md$/;
   const PUBLIC_SHARE_SNAPSHOT_RE = /^\/share\/[A-Za-z0-9_-]{8,64}\/snapshot\.json$/;
+  const PUBLIC_SHARE_IMAGE_RE = /^\/share\/[A-Za-z0-9_-]{8,64}\/images\/\d+\.[A-Za-z0-9]{1,8}$/;
   const PUBLIC_SHARE_ASSET_RE = /^\/share\/assets\/[^/]+\.[A-Za-z0-9]{1,12}$/;
 
   function isPublicSharePath(pathname: string): boolean {
     return (
       PUBLIC_SHARE_PAGE_RE.test(pathname) ||
+      PUBLIC_SHARE_MARKDOWN_RE.test(pathname) ||
       PUBLIC_SHARE_SNAPSHOT_RE.test(pathname) ||
+      PUBLIC_SHARE_IMAGE_RE.test(pathname) ||
       PUBLIC_SHARE_ASSET_RE.test(pathname)
     );
   }
@@ -569,17 +575,31 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
                 { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } },
               );
             }
+            if (prefersShareMarkdown(req.headers.get('accept'))) {
+              const markdown = renderShareMarkdown(share);
+              return new Response(req.method === 'HEAD' ? null : markdown, {
+                status: 200,
+                headers: {
+                  'Content-Type': 'text/markdown; charset=utf-8',
+                  'Cache-Control': 'no-cache',
+                  Vary: 'Accept',
+                  'X-Content-Type-Options': 'nosniff',
+                },
+              });
+            }
             const embeddedIndex = useEmbeddedStatic ? EMBEDDED_ASSETS.get('/index.html') : undefined;
             const rawHtml = embeddedIndex
               ? await Bun.file(embeddedIndex).text()
               : await readFile(join(staticDir, 'index.html'), 'utf-8').catch(() => null);
             if (rawHtml !== null) {
-              const html = renderShareShellHtml(rawHtml, share.title);
+              const html = renderShareShellHtml(rawHtml, share.title, share.shareId);
               return new Response(req.method === 'HEAD' ? null : html, {
                 status: 200,
                 headers: {
                   'Content-Type': 'text/html; charset=utf-8',
                   'Cache-Control': 'no-cache',
+                  Vary: 'Accept',
+                  Link: `<./${encodeURIComponent(share.shareId)}.md>; rel="alternate"; type="text/markdown"`,
                 },
               });
             }

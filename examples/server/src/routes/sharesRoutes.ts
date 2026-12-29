@@ -1,10 +1,13 @@
 import {
+  buildMarkdownDownloadDisposition,
   createSessionShare,
   deleteSessionShare,
+  extractShareImage,
   getPublicSessionShare,
   getSessionShareDetail,
   isValidShareId,
   listSessionShares,
+  renderShareMarkdown,
   updateSessionShare,
   type SharedMessage,
 } from '../sessionShares.js';
@@ -18,12 +21,94 @@ import {
 
 const MAX_SHARE_PAYLOAD_BYTES = 30 * 1024 * 1024;
 
+function resolveDownloadImageBaseUrl(req: Request, shareId: string): string | undefined {
+  const referer = req.headers.get('referer');
+  if (!referer) return undefined;
+  let refUrl: URL;
+  try {
+    refUrl = new URL(referer);
+  } catch {
+    return undefined;
+  }
+  if (refUrl.protocol !== 'http:' && refUrl.protocol !== 'https:') return undefined;
+  const reqHost = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!reqHost || refUrl.host.toLowerCase() !== reqHost) return undefined;
+  const cleanPath = refUrl.pathname.replace(/\/+$/, '');
+  if (!cleanPath.endsWith(`/share/${shareId}`)) return undefined;
+  return `${refUrl.origin}${cleanPath}/images`;
+}
+
 export async function handleSharesRoutes(
   req: Request,
   url: URL,
   _remoteAddr: string,
   _ctx: ApiRouteContext,
 ): Promise<Response | null> {
+  // ── Public read-only Markdown export (/share/<id>.md) ─────────────────────
+  const publicMarkdownMatch = url.pathname.match(/^\/share\/([^/]+)\.md$/);
+  if (publicMarkdownMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+    const shareId = decodeRouteParam(publicMarkdownMatch[1]);
+    if (!isValidShareId(shareId)) {
+      return new Response('Share not found\n', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' },
+      });
+    }
+    const snapshot = await getPublicSessionShare(shareId);
+    if (!snapshot) {
+      return new Response('Share not found\n', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' },
+      });
+    }
+    const downloadParam = url.searchParams.get('download');
+    const isDownload = downloadParam === '1' || downloadParam === 'true';
+    const imageBaseUrl = isDownload ? resolveDownloadImageBaseUrl(req, shareId) : undefined;
+    const markdown = renderShareMarkdown(snapshot, imageBaseUrl ? { imageBaseUrl } : undefined);
+    const headers: Record<string, string> = {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (isDownload) {
+      headers['Content-Disposition'] = buildMarkdownDownloadDisposition(snapshot.title);
+    }
+    return new Response(req.method === 'HEAD' ? null : markdown, {
+      status: 200,
+      headers,
+    });
+  }
+
+  // ── Public read-only image asset (/share/<id>/images/<idx>.<ext>) ─────────
+  const publicImageMatch = url.pathname.match(/^\/share\/([^/]+)\/images\/(\d+)\.([a-z0-9]{1,8})$/i);
+  if (publicImageMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+    const shareId = decodeRouteParam(publicImageMatch[1]);
+    const imageIndex = Number(publicImageMatch[2]);
+    const ext = publicImageMatch[3].toLowerCase();
+    if (!isValidShareId(shareId) || !Number.isSafeInteger(imageIndex)) {
+      return jsonRes({ error: 'Image not found' }, 404, true);
+    }
+    const snapshot = await getPublicSessionShare(shareId);
+    if (!snapshot) {
+      return jsonRes({ error: 'Image not found' }, 404, true);
+    }
+    const extracted = extractShareImage(snapshot, imageIndex, ext);
+    if (!extracted) {
+      return jsonRes({ error: 'Image not found' }, 404, true);
+    }
+    return new Response(req.method === 'HEAD' ? null : new Uint8Array(extracted.bytes), {
+      status: 200,
+      headers: {
+        'Content-Type': extracted.mimeType,
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
   // ── Public read-only snapshot JSON (served under /share/<id>/snapshot.json) ──
   const publicSnapshotMatch = url.pathname.match(/^\/share\/([^/]+)\/snapshot\.json$/);
   if (publicSnapshotMatch && (req.method === 'GET' || req.method === 'HEAD')) {
