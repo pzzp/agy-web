@@ -26,9 +26,18 @@ import { useAcpStore } from '../../hooks/useAcpStore';
 import { useSessions } from '../../hooks/useSessions';
 import { useWorkspaces } from '../../hooks/useWorkspaces';
 import { useFileViewer } from '../../hooks/useFileViewer';
+import {
+  QUICK_CHAT_DRAFT_ID,
+  isQuickChatSessionId,
+  isQuickChatWorkspace,
+  prepareQuickChatSession,
+  quickChatStore,
+  resolveQuickChatAgentId,
+} from '../../hooks/useQuickChat';
 import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
 import { showToast } from '../../hooks/useToast';
+import { isDraftSessionId } from '../../utils/draftSessions';
 import { exportFullSessionToMarkdown } from '../../utils/exportSession';
 import { useI18n } from '../../i18n';
 import styles from './global-palette.module.scss';
@@ -63,6 +72,9 @@ export function GlobalCommandPalette({
   const { activeWorkspaceCwd, workspaces } = useWorkspaces();
   const { openFile } = useFileViewer();
   const customTitles = sessionPrefsStore((s) => s.titles);
+  const quickChatCwd = quickChatStore((s) => s.cwd);
+  const quickChatSegments = quickChatStore((s) => s.segments);
+  const activeIsQuickChat = isQuickChatSessionId(activeSessionId, quickChatSegments);
   const workDetailsMode = workbenchUiStore((s) => s.workDetailsMode);
   const supportsFork = useAcpStore((s) => {
     if (!activeSessionId) return false;
@@ -116,6 +128,27 @@ export function GlobalCommandPalette({
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
     const actions: PaletteItem[] = [
+      ...(quickChatCwd
+        ? [
+            {
+              id: 'act-quick-chat',
+              section: isZh ? '快捷操作' : 'Actions',
+              label: isZh ? '打开临时会话' : 'Open Quick Chat',
+              icon: <MessageOutlined />,
+              run: () => {
+                const agentId = resolveQuickChatAgentId();
+                if (!agentId) return;
+                const targetId = prepareQuickChatSession(quickChatCwd, quickChatSegments, agentId);
+                if (targetId === QUICK_CHAT_DRAFT_ID) {
+                  setActiveSession(QUICK_CHAT_DRAFT_ID);
+                } else {
+                  void selectSession(targetId);
+                }
+                onNavigateView('sessions');
+              },
+            },
+          ]
+        : []),
       {
         id: 'act-new',
         section: isZh ? '快捷操作' : 'Actions',
@@ -136,7 +169,7 @@ export function GlobalCommandPalette({
                 workbenchUiStore.getState().requestChatSearch(activeSessionId);
               },
             },
-            ...(supportsFork
+            ...(supportsFork && !activeIsQuickChat && !isDraftSessionId(activeSessionId)
               ? [
                   {
                     id: 'act-fork',
@@ -166,7 +199,11 @@ export function GlobalCommandPalette({
               run: () => {
                 const meta = sessions.find((s) => s.id === activeSessionId);
                 void exportFullSessionToMarkdown(activeSessionId, {
-                  title: customTitles[activeSessionId] || meta?.title,
+                  title: activeIsQuickChat
+                    ? isZh
+                      ? '临时会话'
+                      : 'Quick Chat'
+                    : customTitles[activeSessionId] || meta?.title,
                   cwd: meta?.cwd,
                   agentId: meta?.agentId,
                   getClient,
@@ -321,6 +358,9 @@ export function GlobalCommandPalette({
 
     const sessionItems: PaletteItem[] = sessions
       .filter((s) => {
+        if (isQuickChatSessionId(s.id, quickChatSegments) || isQuickChatWorkspace(s.cwd, quickChatCwd)) {
+          return false;
+        }
         if (!q) return true;
         const title = (customTitles[s.id] || s.title || '').toLowerCase();
         return title.includes(q) || s.cwd.toLowerCase().includes(q) || s.id.toLowerCase().includes(q);
@@ -360,11 +400,14 @@ export function GlobalCommandPalette({
     platform?.fs,
     platform?.sessionInspector?.getArtifacts,
     supportsFork,
+    activeIsQuickChat,
     workDetailsMode,
     theme,
     setTheme,
     sessions,
     customTitles,
+    quickChatCwd,
+    quickChatSegments,
     fileResults,
     onNavigateView,
     forkSession,

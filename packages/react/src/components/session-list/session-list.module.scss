@@ -36,6 +36,92 @@
     align-items: center;
     gap: 2px;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned Quick Chat entry (fixed above workspaces)
+// ---------------------------------------------------------------------------
+.acp-quick-chat-entry-wrap {
+  padding: 0 8px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--acp-color-border-subtle);
+  flex-shrink: 0;
+}
+
+.acp-quick-chat-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--acp-radius-sm);
+  background: transparent;
+  color: var(--acp-color-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--acp-duration-fast) var(--acp-ease-out),
+    border-color var(--acp-duration-fast) var(--acp-ease-out);
+
+  &:hover {
+    background: var(--acp-color-bg-hover);
+  }
+
+  &--active {
+    background: var(--acp-color-bg-selected);
+    border-color: var(--acp-color-border-subtle);
+
+    .acp-quick-chat-entry__label {
+      font-weight: 600;
+    }
+
+    .acp-quick-chat-entry__icon {
+      color: var(--acp-color-accent);
+    }
+  }
+
+  &__icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    font-size: 13px;
+    color: var(--acp-color-text-secondary);
+    flex-shrink: 0;
+
+    &--running {
+      color: var(--acp-color-success);
+    }
+  }
+
+  &__label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__status {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--acp-color-success);
+    flex-shrink: 0;
+  }
+
+  &__unread {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--acp-color-accent);
+    flex-shrink: 0;
+  }
+}
+
+.acp-session-list {
 
   &__icon-btn {
     display: flex;

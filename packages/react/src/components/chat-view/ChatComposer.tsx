@@ -468,7 +468,9 @@ export function ChatComposer({
     const customTitles = sessionPrefsStore.getState().titles;
     const out: MentionOption[] = [];
     for (const ws of acpStore.getState().workspaces.values()) {
+      if (ws.internal) continue;
       for (const s of ws.sessions.values()) {
+        if (s.id.startsWith('draft:')) continue;
         const title = customTitles[s.id] || s.title || s.id.slice(0, 8);
         if (!q || title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)) {
           out.push({

@@ -20,12 +20,21 @@ import {
   PushpinFilled,
   PushpinOutlined,
   SearchOutlined,
+  ThunderboltOutlined,
   UnorderedListOutlined,
   VerticalAlignMiddleOutlined,
 } from '@ant-design/icons';
 import { useStore } from 'zustand/react';
 import { sessionStore, acpStore } from '@acp-components/core';
 import { useSessions } from '../../hooks/useSessions';
+import {
+  QUICK_CHAT_DRAFT_ID,
+  getQuickChatActiveSegment,
+  isQuickChatSessionId,
+  prepareQuickChatSession,
+  quickChatStore,
+  resolveQuickChatAgentId,
+} from '../../hooks/useQuickChat';
 import { useSessionPrefs } from '../../hooks/useSessionPrefs';
 import { sessionActivityStore } from '../../hooks/useSessionActivity';
 import { elicitationStore } from '../../hooks/useElicitation';
@@ -1126,13 +1135,21 @@ function WorkspaceGroup({
 export function SessionList({ onSelectSession }: { onSelectSession?: (session: SessionMeta) => void } = {}) {
   const { workspaces, addWorkspace, reorderWorkspaces, activeWorkspaceCwd } = useWorkspaces();
   const agents = useAcpStore((s) => s.agents);
-  const { activeSessionId } = useSessions();
+  const { activeSessionId, selectSession } = useSessions();
   const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const platform = usePlatform();
   const openFilePicker = platform.dialogs?.openFilePicker;
   const readDirectory = platform.fs?.readDirectory;
   const searchTranscriptsFn = platform.sessionInspector?.searchTranscripts;
+  const quickChatCwd = quickChatStore((s) => s.cwd);
+  const quickChatSegments = quickChatStore((s) => s.segments);
+  const hasQuickChat = Boolean(platform.quickChat || quickChatCwd);
+
+  useEffect(() => {
+    if (!platform.quickChat) return;
+    void quickChatStore.getState().hydrateFromServer(platform.quickChat);
+  }, [platform.quickChat]);
 
   const {
     pinned,
@@ -1241,6 +1258,60 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
   const [transcriptHits, setTranscriptHits] = useState<HostSessionSearchHit[]>([]);
   const [searchingTranscripts, setSearchingTranscripts] = useState(false);
 
+  const quickChatSegmentIdSet = useMemo(
+    () => new Set(quickChatSegments.map((s) => s.sessionId)),
+    [quickChatSegments],
+  );
+
+  const quickChatActiveSeg = useMemo(
+    () => getQuickChatActiveSegment(quickChatSegments),
+    [quickChatSegments],
+  );
+  const isQuickChatActive = isQuickChatSessionId(activeSessionId, quickChatSegments);
+  const isQuickChatRunning = Boolean(
+    quickChatActiveSeg && activeSet.has(quickChatActiveSeg.sessionId),
+  );
+  const isQuickChatUnread = Boolean(
+    quickChatActiveSeg && !isQuickChatActive && unreadIds.has(quickChatActiveSeg.sessionId),
+  );
+
+  const handleOpenQuickChat = useCallback(async () => {
+    let cwd = quickChatStore.getState().cwd;
+    let segs = quickChatStore.getState().segments;
+    if (platform.quickChat) {
+      const loaded = await quickChatStore.getState().hydrateFromServer(platform.quickChat);
+      if (loaded) {
+        cwd = loaded.cwd;
+        segs = loaded.segments;
+      }
+    }
+    if (!cwd) {
+      showToast({
+        kind: 'error',
+        message: isZh ? '临时会话尚未就绪，请稍后重试' : 'Quick Chat is not ready yet',
+      });
+      return;
+    }
+    const agentId = resolveQuickChatAgentId();
+    if (!agentId) {
+      showToast({
+        kind: 'warning',
+        message: isZh ? '暂无可用的 Agent 连接' : 'No agent available',
+      });
+      return;
+    }
+    const targetId = prepareQuickChatSession(cwd, segs, agentId);
+    const meta = acpStore.getState().workspaces.get(cwd)?.sessions.get(targetId);
+    if (targetId === QUICK_CHAT_DRAFT_ID) {
+      acpStore.getState().setActiveSession(QUICK_CHAT_DRAFT_ID);
+    } else {
+      void selectSession(targetId);
+    }
+    if (meta) {
+      onSelectSession?.(meta);
+    }
+  }, [platform.quickChat, isZh, selectSession, onSelectSession]);
+
   const workspaceList = useMemo(
     () => workspaces.map((ws) => [ws.cwd, ws] as const),
     [workspaces],
@@ -1248,11 +1319,14 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
 
   const allSessions = useMemo(() => {
     const out: SessionMeta[] = [];
-    for (const ws of workspaces) {
-      for (const s of ws.sessions.values()) out.push(s);
+    for (const [, ws] of workspaceList) {
+      for (const s of ws.sessions.values()) {
+        if (s.id === QUICK_CHAT_DRAFT_ID || quickChatSegmentIdSet.has(s.id)) continue;
+        out.push(s);
+      }
     }
     return out;
-  }, [workspaces]);
+  }, [workspaceList, quickChatSegmentIdSet]);
 
   const activeVisibleCount = useMemo(() => {
     let count = 0;
@@ -1628,6 +1702,58 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
           </button>
         </div>
       </div>
+      {hasQuickChat && (
+        <div className={styles.acpQuickChatEntryWrap}>
+          <button
+            type="button"
+            className={`${styles.acpQuickChatEntry}${
+              isQuickChatActive ? ` ${styles.acpQuickChatEntryActive}` : ''
+            }`}
+            aria-current={isQuickChatActive ? 'page' : undefined}
+            draggable={Boolean(quickChatCwd)}
+            onDragStart={(e) => {
+              if (!quickChatCwd) return;
+              const agentId = resolveQuickChatAgentId();
+              if (!agentId) return;
+              const targetId = prepareQuickChatSession(quickChatCwd, quickChatSegments, agentId);
+              e.dataTransfer.setData(SESSION_DRAG_MIME, targetId);
+              e.dataTransfer.effectAllowed = 'copyMove';
+            }}
+            onClick={() => void handleOpenQuickChat()}
+            title={
+              isZh
+                ? '临时会话：长期保留记录，可随时清除远程上下文'
+                : 'Quick Chat: persistent scratchpad with context clearing'
+            }
+          >
+            <span
+              className={`${styles.acpQuickChatEntryIcon}${
+                isQuickChatRunning ? ` ${styles.acpQuickChatEntryIconRunning}` : ''
+              }`}
+              aria-hidden="true"
+            >
+              {isQuickChatRunning ? (
+                <span className={styles.acpSessionItemSpinner} />
+              ) : (
+                <ThunderboltOutlined />
+              )}
+            </span>
+            <span className={styles.acpQuickChatEntryLabel}>
+              {isZh ? '临时会话' : 'Quick Chat'}
+            </span>
+            {isQuickChatRunning ? (
+              <span className={styles.acpQuickChatEntryStatus}>
+                {isZh ? '运行中' : 'Running'}
+              </span>
+            ) : isQuickChatUnread ? (
+              <span
+                className={styles.acpQuickChatEntryUnread}
+                aria-label={isZh ? '有新回复' : 'Unread reply'}
+              />
+            ) : null}
+          </button>
+        </div>
+      )}
       <div className={styles.acpSessionListToolbar}>
         <div className={styles.acpSessionListSearchBox}>
           <SearchOutlined className={styles.acpSessionListSearchIcon} />

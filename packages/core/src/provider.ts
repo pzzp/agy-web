@@ -1080,6 +1080,7 @@ export function createAcpProvider(
   }
 
   function refreshWorkspaceSessions(cwd: string): void {
+    if (acpStore.getState().workspaces.get(cwd)?.internal) return;
     for (const [agentId, client] of scopedClientRegistry) {
       if (!client.hasSession && !client.capabilities?.sessionCapabilities?.list) continue;
       const listed = getListedSet(agentId);
@@ -1111,9 +1112,11 @@ export function createAcpProvider(
       }
     }
     const ordered: string[] = [];
-    if (activeCwd && knownCwds.has(activeCwd)) ordered.push(activeCwd);
+    if (activeCwd && knownCwds.has(activeCwd) && !state.workspaces.get(activeCwd)?.internal) {
+      ordered.push(activeCwd);
+    }
     for (const cwd of knownCwds) {
-      if (cwd !== activeCwd) ordered.push(cwd);
+      if (cwd !== activeCwd && !state.workspaces.get(cwd)?.internal) ordered.push(cwd);
     }
     return ordered;
   }
@@ -1149,8 +1152,10 @@ export function createAcpProvider(
   });
 
   const unsubWorkspace = acpStore.subscribe((state) => {
-    // Detect newly added workspaces
-    for (const [cwd] of state.workspaces) {
+    // Detect newly added user-visible workspaces (internal workspaces manage
+    // their own session lifecycle and are excluded from auto-listing).
+    for (const [cwd, ws] of state.workspaces) {
+      if (ws.internal) continue;
       if (!knownCwds.has(cwd)) {
         knownCwds.add(cwd);
         if (ready) {
@@ -1158,9 +1163,10 @@ export function createAcpProvider(
         }
       }
     }
-    // Detect removed workspaces
+    // Detect removed or newly-marked-internal workspaces
     for (const cwd of knownCwds) {
-      if (!state.workspaces.has(cwd)) {
+      const ws = state.workspaces.get(cwd);
+      if (!ws || ws.internal) {
         knownCwds.delete(cwd);
         for (const listed of listedCwdsByAgent.values()) {
           listed.delete(cwd);

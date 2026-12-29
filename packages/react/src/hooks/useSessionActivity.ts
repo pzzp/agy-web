@@ -10,6 +10,7 @@ import type {
   PlatformSessionInspector,
 } from '../context/PlatformContext';
 import { useAcpStore } from './useAcpStore';
+import { getQuickChatActiveSegment, quickChatStore } from './useQuickChat';
 
 interface SessionActivityStoreState {
   bySession: Record<string, HostSessionActivity>;
@@ -357,11 +358,18 @@ export function resolveSessionLocalTask(
 }
 
 export function usePollSessionsActivity(inspector?: PlatformSessionInspector): void {
+  const quickChatActiveId = quickChatStore(
+    (s) => getQuickChatActiveSegment(s.segments)?.sessionId ?? null,
+  );
   const sessionIds = useAcpStore(
     useShallow((s) => {
       const ids: string[] = [];
       for (const ws of s.workspaces.values()) {
+        if (ws.internal) continue;
         for (const sid of ws.sessions.keys()) ids.push(sid);
+      }
+      if (quickChatActiveId && !ids.includes(quickChatActiveId)) {
+        ids.push(quickChatActiveId);
       }
       return ids;
     }),

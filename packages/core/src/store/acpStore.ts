@@ -34,8 +34,10 @@ function findWorkspaceKey(workspaces: Map<string, WorkspaceState>, cwd: string):
   return null;
 }
 
-function createWorkspace(cwd: string): WorkspaceState {
-  return { cwd, sessions: new Map(), sessionListCursors: new Map() };
+function createWorkspace(cwd: string, internal?: boolean): WorkspaceState {
+  return internal
+    ? { cwd, internal: true, sessions: new Map(), sessionListCursors: new Map() }
+    : { cwd, sessions: new Map(), sessionListCursors: new Map() };
 }
 
 function pickNewerIso(existing?: string, incoming?: string): string | undefined {
@@ -54,7 +56,7 @@ interface AcpStoreState {
   activeSessionId: SessionId | null;
   pendingAuth: PendingAuth | null;
 
-  addWorkspace: (cwd: string) => void;
+  addWorkspace: (cwd: string, options?: { internal?: boolean }) => void;
   removeWorkspace: (cwd: string) => void;
   reorderWorkspaces: (orderedCwds: string[]) => void;
 
@@ -87,11 +89,19 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
 
   // --- Workspace management ---
 
-  addWorkspace: (cwd) =>
+  addWorkspace: (cwd, options) =>
     set((state) => {
-      if (state.workspaces.has(cwd)) return state;
+      const existing = state.workspaces.get(cwd);
+      if (existing) {
+        if (options?.internal && !existing.internal) {
+          const next = new Map(state.workspaces);
+          next.set(cwd, { ...existing, internal: true });
+          return { workspaces: next };
+        }
+        return state;
+      }
       const next = new Map(state.workspaces);
-      next.set(cwd, createWorkspace(cwd));
+      next.set(cwd, createWorkspace(cwd, options?.internal));
       return { workspaces: next };
     }),
 

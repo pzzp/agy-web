@@ -4,6 +4,7 @@ import { useAcpContext } from '../context/AcpContext';
 import { PlatformContext } from '../context/PlatformContext';
 import { useAcpStore } from './useAcpStore';
 import { sessionPrefsStore } from './useSessionPrefs';
+import { isQuickChatWorkspace } from './useQuickChat';
 import { prefetchSessionRuntime } from './useSessionActivity';
 import { gitDiffViewerStore } from './useGitDiffViewer';
 import { workbenchUiStore } from './useWorkbenchUi';
@@ -69,7 +70,9 @@ export function useSessions() {
         cwd,
         systemPromptAppend ? { systemPromptAppend } : undefined,
       );
-      sessionPrefsStore.getState().promoteSession(id, platform?.sessionPrefs);
+      if (!isQuickChatWorkspace(cwd)) {
+        sessionPrefsStore.getState().promoteSession(id, platform?.sessionPrefs);
+      }
       return id;
     } catch (err) {
       if (err instanceof RequestError && err.code === -32000) {

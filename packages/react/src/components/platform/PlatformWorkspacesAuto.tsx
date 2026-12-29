@@ -92,8 +92,10 @@ export function PlatformWorkspacesAuto() {
       .finally(() => {
         if (cancelled) return;
         initialized.current = true;
-        // Flush any workspaces added or reordered while initial loadWorkspaces was in flight.
-        const currentPaths = Array.from(acpStore.getState().workspaces.keys());
+        // Flush any user-visible workspaces added or reordered while initial loadWorkspaces was in flight.
+        const currentPaths = Array.from(acpStore.getState().workspaces.entries())
+          .filter(([, ws]) => !ws.internal)
+          .map(([cwd]) => cwd);
         const currentKeys = JSON.stringify(currentPaths);
         if (currentKeys !== lastSavedKeys.current) {
           lastSavedKeys.current = currentKeys;
@@ -107,10 +109,12 @@ export function PlatformWorkspacesAuto() {
     };
   }, [workspacesStorage]);
 
-  // Persist workspace additions, removals, and drag-reorder changes after initialization.
+  // Persist user-visible workspace additions, removals, and drag-reorder changes after initialization.
   useEffect(() => {
     if (!initialized.current) return;
-    const currentPaths = Array.from(workspaces.keys());
+    const currentPaths = Array.from(workspaces.entries())
+      .filter(([, ws]) => !ws.internal)
+      .map(([cwd]) => cwd);
     const keys = JSON.stringify(currentPaths);
     if (keys === lastSavedKeys.current) return;
     lastSavedKeys.current = keys;

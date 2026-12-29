@@ -40,14 +40,21 @@ import type { AgentConfig } from '@acp-components/core';
 import {
   AcpApp,
   LoginDialog,
+  QUICK_CHAT_DRAFT_ID,
   ShareViewer,
   SIDEBAR_VIEW_NEW_SESSION,
   SIDEBAR_VIEW_SESSIONS,
   WorkbenchShell,
   deleteUiCookie,
+  ensureQuickChatDraft,
   getUiCookie,
   hydrateSessionFromCache,
+  isQuickChatSessionId,
+  isQuickChatWorkspace,
   prefetchSessionRuntime,
+  prepareQuickChatSession,
+  quickChatStore,
+  readCachedQuickChatState,
   setUiCookie,
   useAcpContext,
   useAcpStore,
@@ -161,9 +168,13 @@ function readCachedSidebarSessions(): CachedSidebarSession[] {
 function writeCachedSidebarSessions(): void {
   try {
     const out: CachedSidebarSession[] = [];
+    const qcCwd = quickChatStore.getState().cwd;
+    const qcSegments = quickChatStore.getState().segments;
     for (const [wsCwd, ws] of acpStore.getState().workspaces) {
+      if (ws.internal || isQuickChatWorkspace(wsCwd, qcCwd)) continue;
       for (const meta of ws.sessions.values()) {
         if (meta.agentId !== 'agy' || meta.id.startsWith('draft:')) continue;
+        if (isQuickChatSessionId(meta.id, qcSegments)) continue;
         const cwd = normalizeWorkspacePath(meta.cwd || wsCwd) || wsCwd;
         out.push({
           id: meta.id,
@@ -297,6 +308,10 @@ function readVisibleSplitPaneSessionIds(): string[] {
   return Array.from(ids);
 }
 
+function isQuickChatHash(): boolean {
+  return window.location.hash === '#quick-chat';
+}
+
 function readSessionIdFromHash(): string | null {
   const match = window.location.hash.match(/^#session=(.+)$/);
   if (!match) return null;
@@ -309,8 +324,13 @@ function readSessionIdFromHash(): string | null {
 }
 
 function readInitialSessionId(): string | null {
+  if (isQuickChatHash()) return null;
   const fromHash = readSessionIdFromHash();
   if (fromHash) return fromHash;
+  if (initialPlatform?.quickChat) {
+    // Entering agy-web without an explicit #session= link auto-opens Quick Chat.
+    return null;
+  }
   const fromCookie = getUiCookie(LAST_SESSION_COOKIE)?.trim();
   if (fromCookie) return fromCookie;
   try {
@@ -322,7 +342,22 @@ function readInitialSessionId(): string | null {
   return readLastSessionMeta()?.id ?? null;
 }
 
+function persistQuickChatHash(): void {
+  const nextHash = '#quick-chat';
+  if (window.location.hash !== nextHash) {
+    window.history.replaceState(
+      null,
+      '',
+      `${window.location.pathname}${window.location.search}${nextHash}`,
+    );
+  }
+}
+
 function persistSessionId(sessionId: string | null, cwd?: string): void {
+  if (sessionId && isQuickChatSessionId(sessionId)) {
+    persistQuickChatHash();
+    return;
+  }
   if (sessionId) {
     setUiCookie(LAST_SESSION_COOKIE, sessionId);
   } else {
@@ -400,7 +435,11 @@ const preRestoredSession: { id: string; cwd: string } | null = (() => {
     // Ignore corrupt workspace cache
   }
 
+  const cachedQuickChat = readCachedQuickChatState();
+  const hashSessionId = readSessionIdFromHash();
+
   for (const item of readCachedSidebarSessions()) {
+    if (cachedQuickChat && isQuickChatWorkspace(item.cwd, cachedQuickChat.cwd)) continue;
     const wsKey = ensureWorkspaceNormalized(item.cwd);
     acpStore.getState().addSession({
       id: item.id,
@@ -410,6 +449,27 @@ const preRestoredSession: { id: string; cwd: string } | null = (() => {
       ...(item.title ? { title: item.title } : {}),
       ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
     });
+  }
+
+  // Auto-enter Quick Chat synchronously when opening agy-web without an
+  // explicit non-quick-chat #session= link (or when explicitly on #quick-chat).
+  const wantsQuickChat =
+    Boolean(initialPlatform.quickChat) &&
+    (!hashSessionId ||
+      Boolean(cachedQuickChat && isQuickChatSessionId(hashSessionId, cachedQuickChat.segments)));
+
+  if (wantsQuickChat && cachedQuickChat) {
+    const targetId = prepareQuickChatSession(
+      cachedQuickChat.cwd,
+      cachedQuickChat.segments,
+      'agy',
+    );
+    acpStore.getState().setActiveSession(targetId);
+    if (targetId !== QUICK_CHAT_DRAFT_ID) {
+      void hydrateSessionFromCache(targetId);
+      void prefetchSessionRuntime(initialPlatform.sessionInspector, targetId);
+    }
+    return { id: targetId, cwd: cachedQuickChat.cwd };
   }
 
   const initialId = readInitialSessionId();
@@ -439,11 +499,12 @@ const preRestoredSession: { id: string; cwd: string } | null = (() => {
 function AppInner() {
   const { i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
-  const { hostSettings } = usePlatform();
+  const { hostSettings, quickChat: platformQuickChat } = usePlatform();
   const { getClient, reconnectAgent } = useAcpContext();
   const activeSessionId = useAcpStore((s) => s.activeSessionId);
   const agyStatus = useAcpStore((s) => s.agents.get('agy')?.status);
   const workspaceCount = useAcpStore((s) => s.workspaces.size);
+  const quickChatHydrated = quickChatStore((s) => s.hydrated);
   const { sessions, selectSession } = useSessions();
 
   const [bootstrapStatus, setBootstrapStatus] = useState<HostAgyBootstrapStatus | null>(null);
@@ -474,6 +535,8 @@ function AppInner() {
     preRestoredSession ? null : readInitialSessionId(),
   );
   const preRestoredRef = useRef<{ id: string; cwd: string } | null>(preRestoredSession);
+  const initialExplicitHashRef = useRef<string | null>(readSessionIdFromHash());
+  const quickChatAutoEnteredRef = useRef(false);
   const allowReplaceActiveRef = useRef(false);
   const [restoreSeq, setRestoreSeq] = useState(0);
   const directRestoreAttemptedRef = useRef<string | null>(null);
@@ -550,7 +613,7 @@ function AppInner() {
   // before the WebSocket finishes connecting.
   useEffect(() => {
     const initialId = pendingRestoreIdRef.current ?? preRestoredRef.current?.id ?? null;
-    if (initialId && initialPlatform) {
+    if (initialId && initialId !== QUICK_CHAT_DRAFT_ID && initialPlatform) {
       void hydrateSessionFromCache(initialId);
       void prefetchSessionRuntime(initialPlatform.sessionInspector, initialId);
     }
@@ -563,6 +626,7 @@ function AppInner() {
     const target = preRestoredRef.current;
     if (!target) return;
     preRestoredRef.current = null;
+    if (target.id === QUICK_CHAT_DRAFT_ID) return;
     if (acpStore.getState().activeSessionId !== target.id) return;
     const client = getClient('agy');
     if (!client) return;
@@ -575,11 +639,74 @@ function AppInner() {
       })
       .catch((err) => {
         if (!isMissingSessionError(err)) return;
+        if (isQuickChatSessionId(target.id)) {
+          ensureQuickChatDraft(target.cwd, 'agy');
+          acpStore.getState().setActiveSession(QUICK_CHAT_DRAFT_ID);
+          return;
+        }
         clearStalePersistedSession(target.id);
         acpStore.getState().removeSession(target.id);
         sessionStore.getState().removeSession(target.id);
       });
   }, [agyStatus, getClient]);
+
+  // Hydrate Quick Chat from server on startup and auto-enter Quick Chat when
+  // opening agy-web without an explicit non-quick-chat #session= deep link.
+  useEffect(() => {
+    if (!platformQuickChat) return;
+    let active = true;
+    void quickChatStore
+      .getState()
+      .hydrateFromServer(platformQuickChat)
+      .then((qcState) => {
+        if (!active || unmountedRef.current || !qcState) return;
+        const explicitHash = initialExplicitHashRef.current;
+        const hashPointsToQuickChat = Boolean(
+          explicitHash && isQuickChatSessionId(explicitHash, qcState.segments),
+        );
+        if (explicitHash && !hashPointsToQuickChat) return;
+
+        const curActive = acpStore.getState().activeSessionId;
+        const curIsQuickChat = isQuickChatSessionId(curActive, qcState.segments);
+        if (curActive && !curIsQuickChat) return;
+        if (quickChatAutoEnteredRef.current && curIsQuickChat) return;
+        quickChatAutoEnteredRef.current = true;
+
+        const targetId = prepareQuickChatSession(qcState.cwd, qcState.segments, 'agy');
+        const alreadyPreRestored =
+          curActive === targetId &&
+          (preRestoredSession?.id === targetId || preRestoredRef.current?.id === targetId);
+        pendingRestoreIdRef.current = null;
+        allowReplaceActiveRef.current = false;
+        if (curActive !== targetId) {
+          acpStore.getState().setActiveSession(targetId);
+        }
+
+        if (targetId === QUICK_CHAT_DRAFT_ID || alreadyPreRestored) return;
+        void hydrateSessionFromCache(targetId);
+        void prefetchSessionRuntime(initialPlatform?.sessionInspector, targetId);
+        const client = getClient('agy');
+        if (client && acpStore.getState().agents.get('agy')?.status === 'connected') {
+          void syncOrLoadSession(client, targetId, qcState.cwd)
+            .then(() => {
+              if (!unmountedRef.current) {
+                acpStore.getState().updateSession(targetId, { loaded: true });
+              }
+            })
+            .catch((err) => {
+              if (isMissingSessionError(err)) {
+                ensureQuickChatDraft(qcState.cwd, 'agy');
+                acpStore.getState().setActiveSession(QUICK_CHAT_DRAFT_ID);
+              }
+            });
+        } else {
+          preRestoredRef.current = { id: targetId, cwd: qcState.cwd };
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [platformQuickChat, getClient]);
 
   // Persist a lightweight sidebar session-list cache in localStorage once live
   // sessions arrive so future reloads render workspaces + sessions immediately.
@@ -633,6 +760,9 @@ function AppInner() {
   // `session/list` once the agent connects (including manual `#session=<id>` nav).
   useEffect(() => {
     if (agyStatus !== 'connected') return;
+    // Wait for Quick Chat state hydration before direct-restoring a `#session=` hash
+    // so a Quick Chat segment link never races into a normal user workspace.
+    if (platformQuickChat && !quickChatHydrated) return;
     const targetId = pendingRestoreIdRef.current;
     const allowReplace = allowReplaceActiveRef.current;
     if (!targetId || (!allowReplace && activeSessionId)) return;
@@ -646,6 +776,16 @@ function AppInner() {
       const allowReplaceNow = allowReplaceActiveRef.current;
       const activeBeforeRestore = acpStore.getState().activeSessionId;
       if (!currentTarget || (!allowReplaceNow && activeBeforeRestore)) return;
+      if (isQuickChatSessionId(currentTarget)) {
+        const qc = quickChatStore.getState();
+        if (qc.cwd) {
+          const targetQcId = prepareQuickChatSession(qc.cwd, qc.segments, 'agy');
+          pendingRestoreIdRef.current = null;
+          allowReplaceActiveRef.current = false;
+          acpStore.getState().setActiveSession(targetQcId);
+        }
+        return;
+      }
       if (findSessionCwd(currentTarget)) {
         pendingRestoreIdRef.current = null;
         allowReplaceActiveRef.current = false;
@@ -658,10 +798,18 @@ function AppInner() {
       if (!client) return;
 
       const savedMeta = readLastSessionMeta();
+      const firstVisibleWorkspace = Array.from(acpStore.getState().workspaces.values()).find(
+        (ws) => !ws.internal,
+      )?.cwd;
+      const activeCwdBefore = activeBeforeRestore ? findSessionCwd(activeBeforeRestore) : undefined;
+      const visibleActiveCwd =
+        activeCwdBefore && !acpStore.getState().workspaces.get(activeCwdBefore)?.internal
+          ? activeCwdBefore
+          : undefined;
       const rawSavedCwd =
         (savedMeta?.id === currentTarget ? savedMeta.cwd : undefined) ??
-        (activeBeforeRestore ? findSessionCwd(activeBeforeRestore) : undefined) ??
-        acpStore.getState().workspaces.keys().next().value;
+        visibleActiveCwd ??
+        firstVisibleWorkspace;
       const savedCwd = rawSavedCwd ? normalizeWorkspacePath(rawSavedCwd) || rawSavedCwd : undefined;
       if (!savedCwd) return;
 
@@ -718,7 +866,7 @@ function AppInner() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [agyStatus, activeSessionId, sessions, workspaceCount, restoreSeq, getClient, selectSession]);
+  }, [agyStatus, activeSessionId, sessions, workspaceCount, restoreSeq, platformQuickChat, quickChatHydrated, getClient, selectSession]);
 
   // Persist active session ID + cwd to localStorage + cookie + URL hash; clear if
   // user explicitly closes or leaves the active session.
@@ -731,9 +879,22 @@ function AppInner() {
     prevActiveSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
 
-  // Sync manual URL hash navigation (#session=<id>).
+  // Sync manual URL hash navigation (#session=<id> and #quick-chat).
   useEffect(() => {
     const onHashChange = () => {
+      if (isQuickChatHash()) {
+        const qc = quickChatStore.getState();
+        if (!qc.cwd) return;
+        const targetId = prepareQuickChatSession(qc.cwd, qc.segments, 'agy');
+        pendingRestoreIdRef.current = null;
+        allowReplaceActiveRef.current = false;
+        if (targetId === QUICK_CHAT_DRAFT_ID) {
+          acpStore.getState().setActiveSession(QUICK_CHAT_DRAFT_ID);
+        } else {
+          void selectSession(targetId);
+        }
+        return;
+      }
       const targetId = readSessionIdFromHash();
       if (!targetId || targetId === activeSessionId) return;
       if (sessions.some((s) => s.id === targetId)) {

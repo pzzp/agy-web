@@ -138,6 +138,15 @@ export { toastStore, showToast, dismissToast, useToasts } from './hooks/useToast
 export type { ToastItem, ToastKind, ToastOptions } from './hooks/useToast';
 export { workbenchUiStore } from './hooks/useWorkbenchUi';
 export { sessionUnreadStore } from './hooks/useSessionUnread';
+export {
+  QUICK_CHAT_DRAFT_ID,
+  quickChatStore,
+  readCachedQuickChatState,
+  isQuickChatSessionId,
+  isQuickChatWorkspace,
+  ensureQuickChatDraft,
+  prepareQuickChatSession,
+} from './hooks/useQuickChat';
 export type {
   WorkbenchUiState,
   RightPanelTabId,
@@ -189,6 +198,9 @@ export type {
   PlatformSessionInspector,
   PlatformGit,
   PlatformSessionPrefs,
+  PlatformQuickChat,
+  HostQuickChatSegment,
+  HostQuickChatState,
   SessionPrefPatch,
   PlatformWebTerminal,
   HostTerminalShell,

@@ -20,6 +20,7 @@ type AcpStoreState = ReturnType<typeof acpStore.getState>;
 function selectActiveCwd(state: AcpStoreState): string | null {
   if (!state.activeSessionId) return null;
   for (const [cwd, ws] of state.workspaces) {
+    if (ws.internal) continue;
     if (ws.sessions.has(state.activeSessionId)) return cwd;
   }
   return null;
@@ -93,7 +94,8 @@ export function PlatformFileTreeAuto() {
     // AcpProvider's defaultCwd effect, or one pre-populated in the store before
     // this component mounts) would be missed without this synchronous pass.
     const initialState = acpStore.getState();
-    for (const [cwd] of initialState.workspaces) {
+    for (const [cwd, ws] of initialState.workspaces) {
+      if (ws.internal) continue;
       if (!knownCwds.has(cwd)) register(cwd);
     }
     const initialActiveCwd = selectActiveCwd(initialState);
@@ -104,13 +106,15 @@ export function PlatformFileTreeAuto() {
     let lastActiveCwd = initialActiveCwd;
 
     const unsubscribe = acpStore.subscribe((state) => {
-      // Register readers for newly-appeared workspaces.
-      for (const [cwd] of state.workspaces) {
+      // Register readers for newly-appeared user-visible workspaces.
+      for (const [cwd, ws] of state.workspaces) {
+        if (ws.internal) continue;
         if (!knownCwds.has(cwd)) register(cwd);
       }
-      // Tear down readers for removed workspaces.
+      // Tear down readers for removed or newly-internal workspaces.
       for (const cwd of knownCwds) {
-        if (!state.workspaces.has(cwd)) {
+        const ws = state.workspaces.get(cwd);
+        if (!ws || ws.internal) {
           knownCwds.delete(cwd);
           fileTreeStore.getState().removeWorkspace(cwd);
         }

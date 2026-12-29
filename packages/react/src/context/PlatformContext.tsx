@@ -620,6 +620,24 @@ export interface PlatformShares {
   remove(shareId: string): Promise<boolean>;
 }
 
+export interface HostQuickChatSegment {
+  sessionId: string;
+  createdAt: string;
+  clearedAt?: string;
+}
+
+export interface HostQuickChatState {
+  version: 1;
+  cwd: string;
+  segments: HostQuickChatSegment[];
+}
+
+export interface PlatformQuickChat {
+  load(): Promise<HostQuickChatState>;
+  appendSegment(sessionId: string): Promise<HostQuickChatState>;
+  clear(): Promise<HostQuickChatState>;
+}
+
 export interface Platform {
   /** Host runtime kind. */
   platform: PlatformKind;
@@ -646,6 +664,8 @@ export interface Platform {
   webTerminal?: PlatformWebTerminal;
   /** Optional host-backed read-only session snapshot sharing (1-to-many per session). */
   shares?: PlatformShares;
+  /** Optional host-backed persistent Quick Chat (scratch conversation with context clearing). */
+  quickChat?: PlatformQuickChat;
   /** Named async KV storage. web: localStorage; tauri: shell command / file. */
   storage(name?: string): PlatformStorage;
   /** External-editor delegate. When set, file opening is delegated to the host. */

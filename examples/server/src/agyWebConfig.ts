@@ -63,6 +63,25 @@ export function getAgyWebConfigPath(): string {
 }
 
 /**
+ * Normalize a workspace directory path consistently across workspaces.json and
+ * quick-chat.json (strip trailing slashes except root `/` or `C:/`, uppercase
+ * Windows drive letters).
+ */
+export function normalizeWorkspacePath(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed) return '';
+  if (trimmed === '/') return '/';
+  if (/^[A-Za-z]:[/\\]*$/.test(trimmed)) {
+    return `${trimmed.slice(0, 2).toUpperCase()}/`;
+  }
+  const withoutTrailing = trimmed.replace(/[/\\]+$/, '');
+  if (!withoutTrailing) return '/';
+  return /^[a-z]:/.test(withoutTrailing)
+    ? `${withoutTrailing[0].toUpperCase()}${withoutTrailing.slice(1)}`
+    : withoutTrailing;
+}
+
+/**
  * Resolve a persisted data file path (e.g. `workspaces.json`, `session-prefs.json`).
  * Honors explicit env overrides first, otherwise uses `~/.config/agy-web/<file>`
  * and seamlessly falls back to reading `~/.config/acp-workbench/<file>` when

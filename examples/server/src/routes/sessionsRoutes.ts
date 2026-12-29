@@ -13,6 +13,11 @@ import {
   searchSessionsTranscripts,
 } from '../sessionInspector.js';
 import {
+  appendQuickChatSegment,
+  clearQuickChatContext,
+  loadQuickChatState,
+} from '../quickChat.js';
+import {
   loadSessionPrefs,
   patchSessionPrefs,
   saveSessionPrefs,
@@ -40,6 +45,36 @@ export async function handleSessionsRoutes(
   _remoteAddr: string,
   ctx: ApiRouteContext,
 ): Promise<Response | null> {
+  // ── Quick Chat (persistent scratch conversation) ──────────────────────────
+  if (url.pathname === '/api/quick-chat' && req.method === 'GET') {
+    try {
+      return jsonRes(await loadQuickChatState(), 200, true);
+    } catch (err) {
+      return errorRes(err, 'Failed to load quick chat state');
+    }
+  }
+
+  if (url.pathname === '/api/quick-chat/segments' && req.method === 'POST') {
+    try {
+      const body = ((await readJsonBody(req)) ?? {}) as { sessionId?: unknown };
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (!sessionId || sessionId.startsWith('draft:')) {
+        return jsonRes({ error: 'Expected non-empty sessionId' }, 400);
+      }
+      return jsonRes(await appendQuickChatSegment(sessionId), 200, true);
+    } catch (err) {
+      return errorRes(err, 'Failed to append quick chat segment');
+    }
+  }
+
+  if (url.pathname === '/api/quick-chat/clear' && req.method === 'POST') {
+    try {
+      return jsonRes(await clearQuickChatContext(), 200, true);
+    } catch (err) {
+      return errorRes(err, 'Failed to clear quick chat context');
+    }
+  }
+
   // ── Session preferences ───────────────────────────────────────────────────
   if (url.pathname === '/api/session-prefs' && req.method === 'GET') {
     try {

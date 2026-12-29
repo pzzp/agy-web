@@ -693,6 +693,46 @@ const serverSessionPrefs: NonNullable<Platform['sessionPrefs']> = {
   },
 };
 
+const serverQuickChat: NonNullable<Platform['quickChat']> = {
+  async load() {
+    const res = await fetch('./api/quick-chat', {
+      cache: 'no-store',
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  async appendSegment(sessionId: string) {
+    const res = await fetch('./api/quick-chat/segments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  async clear() {
+    const res = await fetch('./api/quick-chat/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+};
+
 const serverShares: NonNullable<Platform['shares']> = {
   async create(input) {
     const res = await fetch('./api/shares', {
@@ -1094,6 +1134,7 @@ export function createWebPlatform({ enableFs = false }: WebPlatformOptions = {})
           sessionPrefs: serverSessionPrefs,
           webTerminal: serverWebTerminal,
           shares: serverShares,
+          quickChat: serverQuickChat,
         }
       : {}),
 

@@ -2,6 +2,7 @@ import { useCallback, useContext } from 'react';
 import { useAcpContext } from '../context/AcpContext';
 import { PlatformContext } from '../context/PlatformContext';
 import { sessionPrefsStore } from './useSessionPrefs';
+import { isQuickChatSessionId } from './useQuickChat';
 import {
   queuePrompt,
   steerPrompt,
@@ -44,6 +45,7 @@ export function usePrompt(
 
   const promoteIfUnpinned = useCallback(
     (sid: SessionId) => {
+      if (isQuickChatSessionId(sid)) return;
       // Only promote top-level workspace sessions in the sidebar; subagents do not live there.
       let isTopLevel = false;
       for (const [, ws] of acpStore.getState().workspaces) {

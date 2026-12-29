@@ -1,7 +1,10 @@
 import React, { useRef, useMemo, useState, useCallback, useContext, useEffect, useLayoutEffect } from 'react';
 import { Virtuoso, type Components as VirtuosoComponents, type VirtuosoHandle } from 'react-virtuoso';
+import { useStore } from 'zustand/react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   CheckOutlined,
+  ClearOutlined,
   CloseOutlined,
   CodeOutlined,
   CopyOutlined,
@@ -45,6 +48,13 @@ import { useAcpStore } from '../../hooks/useAcpStore';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { usePrompt } from '../../hooks/usePrompt';
 import { useSessions } from '../../hooks/useSessions';
+import {
+  QUICK_CHAT_DRAFT_ID,
+  clearQuickChatContextWithFeedback,
+  getQuickChatPrecedingSegments,
+  isQuickChatSessionId,
+  quickChatStore,
+} from '../../hooks/useQuickChat';
 import { useSkills } from '../../hooks/useSkills';
 import {
   getComposerDraft,
@@ -65,6 +75,7 @@ import { useAcpContext } from '../../context/AcpContext';
 import { PlatformContext } from '../../context/PlatformContext';
 import type {
   HostActiveRuleFile,
+  HostQuickChatSegment,
   HostSessionBackgroundTask,
   HostSessionInternalEvent,
   HostSessionShareSummary,
@@ -79,8 +90,9 @@ import {
   sendPrompt,
   sessionStore,
   setSessionConfigOption,
+  syncOrLoadSession,
 } from '@acp-components/core';
-import { fetchAndCacheSessionRounds } from '../../utils/sessionCache';
+import { fetchAndCacheSessionRounds, hydrateSessionFromCache } from '../../utils/sessionCache';
 import {
   createDraftSession,
   discardDraftSession,
@@ -197,6 +209,50 @@ interface Round {
   serverIndex: number;
   userMessage?: Message;
   agentMessages: Message[];
+}
+
+type ChatListItem =
+  | {
+      kind: 'round';
+      key: string;
+      sessionId: SessionId;
+      round: Round;
+      isHistoricalSegment: boolean;
+      anchorIndex: number;
+    }
+  | {
+      kind: 'clear-divider';
+      key: string;
+      clearedAt?: string;
+      segmentSessionId: SessionId;
+    };
+
+const EMPTY_QUICK_CHAT_SEGMENTS: HostQuickChatSegment[] = [];
+const EMPTY_INTERNAL_EVENTS: HostSessionInternalEvent[] = [];
+const EMPTY_PRECEDING_SESSIONS: Array<{
+  messages: Message[];
+  loadedFromRound: number;
+} | null> = [];
+
+function formatClearDividerTime(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const now = new Date();
+  const hhmm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  if (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  ) {
+    return hhmm;
+  }
+  const mmdd = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${mmdd} ${hhmm}`;
+  }
+  return `${date.getFullYear()}-${mmdd} ${hhmm}`;
 }
 
 /** Extract raw editable text from a queued message (preserving newlines). */
@@ -390,8 +446,11 @@ function useRounds(
 
 interface ChatVirtuosoContext {
   hiddenRoundCount: number;
+  unloadedPrecedingCount: number;
   loadingEarlierRounds: boolean;
   isZh: boolean;
+  isQuickChat: boolean;
+  hasItems: boolean;
   isStreaming: boolean;
   isLoadingHistory: boolean;
   streamingLabel?: string;
@@ -403,12 +462,14 @@ interface ChatVirtuosoContext {
   onLoadEarlier: () => void;
 }
 
-const CHAT_VIRTUOSO_COMPONENTS: VirtuosoComponents<Round, ChatVirtuosoContext> = {
+const CHAT_VIRTUOSO_COMPONENTS: VirtuosoComponents<ChatListItem, ChatVirtuosoContext> = {
   Header: ({ context }) => {
     const hasRules = Boolean(
       context && (context.activeRules.length > 0 || context.webPromptAppend),
     );
-    const hasEarlier = Boolean(context && context.hiddenRoundCount > 0);
+    const hasEarlier = Boolean(
+      context && (context.hiddenRoundCount > 0 || context.unloadedPrecedingCount > 0),
+    );
     if (!hasRules && !hasEarlier) {
       return <div className={styles.acpVirtuosoHeader} />;
     }
@@ -437,9 +498,13 @@ const CHAT_VIRTUOSO_COMPONENTS: VirtuosoComponents<Round, ChatVirtuosoContext> =
                   ? context.isZh
                     ? '正在加载更早对话…'
                     : 'Loading earlier turns…'
-                  : context.isZh
-                    ? `加载更早对话（还有 ${context.hiddenRoundCount} 轮）`
-                    : `Load earlier turns (${context.hiddenRoundCount} more)`}
+                  : context.hiddenRoundCount > 0
+                    ? context.isZh
+                      ? `加载更早对话（还有 ${context.hiddenRoundCount} 轮）`
+                      : `Load earlier turns (${context.hiddenRoundCount} more)`
+                    : context.isZh
+                      ? '加载更早的历史上下文'
+                      : 'Load earlier history'}
               </span>
             </button>
           </div>
@@ -451,6 +516,12 @@ const CHAT_VIRTUOSO_COMPONENTS: VirtuosoComponents<Round, ChatVirtuosoContext> =
     context?.isStreaming && !context.isLoadingHistory ? (
       <div className={styles.acpVirtuosoFooter}>
         <StreamingIndicator label={context.streamingLabel} hint={context.streamingHint} />
+      </div>
+    ) : context?.isQuickChat && !context.hasItems && !context.isLoadingHistory ? (
+      <div className={styles.acpQuickChatEmpty}>
+        {context.isZh
+          ? '临时会话 · 适合随时提问与临时任务，可点击右上角「清除上下文」或输入 /clear 开启新上下文并保留全部历史'
+          : 'Quick Chat · Ready for quick tasks. Click "Clear Context" or type /clear anytime to start fresh while keeping history.'}
       </div>
     ) : (
       <div className={styles.acpVirtuosoFooterSpacer} />
@@ -478,6 +549,24 @@ export function ChatView({
   const { getClient } = useAcpContext();
   const platform = useContext(PlatformContext);
   const sessionInspector = platform?.sessionInspector;
+  const quickChatCwd = quickChatStore((s) => s.cwd);
+  const quickChatSegments = quickChatStore((s) => s.segments);
+  const quickChatClearing = quickChatStore((s) => s.clearing);
+  const isQuickChat = !isSubagent && isQuickChatSessionId(sessionId, quickChatSegments);
+  const listScopeKey = isQuickChat ? 'quick-chat' : sessionId;
+  const listScopeKeyRef = useRef<string | null>(listScopeKey);
+  listScopeKeyRef.current = listScopeKey;
+  const precedingQuickChatSegments = useMemo(
+    () =>
+      isQuickChat
+        ? getQuickChatPrecedingSegments(sessionId, quickChatSegments)
+        : EMPTY_QUICK_CHAT_SEGMENTS,
+    [isQuickChat, sessionId, quickChatSegments],
+  );
+  const [earliestPrecedingId, setEarliestPrecedingId] = useState<string | null>(null);
+  const [loadingPrecedingSegment, setLoadingPrecedingSegment] = useState(false);
+  const syncedPrecedingSegmentsRef = useRef<Set<string>>(new Set());
+  const inFlightPrecedingSyncRef = useRef<Map<string, Promise<void>>>(new Map());
   const messages = useSessionMessages(sessionId);
   const isStreaming = useSessionIsStreaming(sessionId);
   const isLoadingHistory = useSessionIsLoadingHistory(sessionId);
@@ -525,9 +614,10 @@ export function ChatView({
     }
   }, []);
   const pendingPrependAnchorRef = useRef<{
-    sessionId: string;
+    scopeKey: string | null;
     anchor: ScrollAnchorSnapshot;
-    prevEarlierRounds: number;
+    prevItemCount: number;
+    prevEarlierCount: number;
   } | null>(null);
   const userScrolledDuringSettleRef = useRef(false);
   const prevScrollTopRef = useRef(0);
@@ -577,6 +667,22 @@ export function ChatView({
   });
   const promptCapabilities: PromptCapabilities | undefined = agent?.capabilities?.promptCapabilities;
   const supportsFork = !!agent?.capabilities?.sessionCapabilities?.fork;
+
+  // Populate draft session configOptions / availableCommands once the agent
+  // finishes connecting (e.g. when auto-entering Quick Chat before WS init).
+  useEffect(() => {
+    if (!sessionId || !isDraftSessionId(sessionId) || !agent) return;
+    const sess = sessionStore.getState().sessions.get(sessionId);
+    if ((!sess?.configOptions || sess.configOptions.length === 0) && agent.configOptions?.length) {
+      sessionStore.getState().setConfigOptions(sessionId, agent.configOptions);
+    }
+    if (
+      (!sess?.availableCommands || sess.availableCommands.length === 0) &&
+      agent.availableCommands?.length
+    ) {
+      sessionStore.getState().setAvailableCommands(sessionId, agent.availableCommands);
+    }
+  }, [sessionId, agent, agent?.configOptions, agent?.availableCommands]);
   const mergedCommands = useMemo(() => {
     const map = new Map<string, { name: string; description: string; input?: { hint: string } | null }>();
     for (const c of availableCommands) {
@@ -592,8 +698,14 @@ export function ChatView({
         }
       }
     }
-    if (!isSubagent && supportsFork && !map.has('fork')) {
+    if (!isSubagent && !isQuickChat && supportsFork && !map.has('fork')) {
       map.set('fork', { name: 'fork', description: `[builtin] ${t('sessionList.forkSession')}` });
+    }
+    if (isQuickChat && !map.has('clear')) {
+      map.set('clear', {
+        name: 'clear',
+        description: `[builtin] ${isZh ? '清除远程上下文并开启新对话（保留历史记录）' : 'Clear remote context and start fresh (keeps history)'}`,
+      });
     }
     if (!map.has('export')) {
       map.set('export', {
@@ -601,14 +713,14 @@ export function ChatView({
         description: `[builtin] ${isZh ? '导出当前会话为 Markdown 文件' : 'Export current session as Markdown'}`,
       });
     }
-    if (!isSubagent && !map.has('new')) {
+    if (!isSubagent && !isQuickChat && !map.has('new')) {
       map.set('new', {
         name: 'new',
         description: `[builtin] ${isZh ? '在当前工作区新建会话' : 'Start a new session in this workspace'}`,
       });
     }
     return Array.from(map.values());
-  }, [availableCommands, agentSkills, isSubagent, supportsFork, t, isZh]);
+  }, [availableCommands, agentSkills, isSubagent, isQuickChat, supportsFork, t, isZh]);
   const { openFile: openFileAction } = useFileViewer();
   // Host override takes precedence; otherwise route to the global file viewer.
   const navigateFile = onNavigateFile ?? openFileAction;
@@ -620,7 +732,9 @@ export function ChatView({
     }
     return null;
   });
-  const sessionTitle = sessionTitleOverride || storeSessionTitle;
+  const sessionTitle = isQuickChat
+    ? sessionTitleOverride || (isZh ? '临时会话' : 'Quick Chat')
+    : sessionTitleOverride || storeSessionTitle;
   const storeWorkspaceCwd = useAcpStore((s) => {
     if (!sessionId) return null;
     for (const ws of s.workspaces.values()) {
@@ -1117,16 +1231,18 @@ export function ChatView({
     [agent, getClient, fetchAndCacheRounds],
   );
 
-  const loadRoundRange = useCallback(
+  const loadRoundRangeForSession = useCallback(
     async (
+      sid: SessionId,
       targetFromRound: number,
       options?: { preserveAnchor?: boolean; warmNext?: boolean },
     ): Promise<boolean> => {
-      if (!sessionId) return false;
-      const sid = sessionId;
       const target = Math.max(0, Math.floor(targetFromRound));
       const preserveAnchor = options?.preserveAnchor !== false;
       const warmNext = options?.warmNext !== false;
+      const isInCurrentScope = () =>
+        activeSessionIdRef.current === sid ||
+        (listScopeKeyRef.current === 'quick-chat' && isQuickChatSessionId(sid));
 
       const run = async (): Promise<boolean> => {
         const currentFrom = sessionStore.getState().sessions.get(sid)?.loadedFromRound ?? 0;
@@ -1183,13 +1299,14 @@ export function ChatView({
 
         // Capture exact visual anchor right before state commit so the viewport
         // stays pixel-locked across variable-height prepends.
-        if (preserveAnchor && activeSessionIdRef.current === sid) {
+        if (preserveAnchor && isInCurrentScope()) {
           const anchor = captureScrollAnchor(scrollerElRef.current);
           if (anchor) {
             pendingPrependAnchorRef.current = {
-              sessionId: sid,
+              scopeKey: listScopeKeyRef.current,
               anchor,
-              prevEarlierRounds: totalEarlierRoundsRef.current,
+              prevItemCount: chatListItemsRef.current.length,
+              prevEarlierCount: totalEarlierCountRef.current,
             };
           }
         }
@@ -1220,13 +1337,13 @@ export function ChatView({
             // Continue with fresh range attempt
           }
         }
-        if (activeSessionIdRef.current === sid) {
+        if (isInCurrentScope()) {
           setLoadingEarlierRounds(true);
         }
         try {
           return await run();
         } finally {
-          if (activeSessionIdRef.current === sid) {
+          if (isInCurrentScope()) {
             setLoadingEarlierRounds(false);
           }
         }
@@ -1241,7 +1358,18 @@ export function ChatView({
         }
       }
     },
-    [sessionId, fetchAndCacheRounds, warmRoundsCache],
+    [fetchAndCacheRounds, warmRoundsCache],
+  );
+
+  const loadRoundRange = useCallback(
+    async (
+      targetFromRound: number,
+      options?: { preserveAnchor?: boolean; warmNext?: boolean },
+    ): Promise<boolean> => {
+      if (!sessionId) return false;
+      return loadRoundRangeForSession(sessionId, targetFromRound, options);
+    },
+    [sessionId, loadRoundRangeForSession],
   );
 
   // Quietly prefetch one window of earlier rounds right after initial tail paint
@@ -1371,86 +1499,319 @@ export function ChatView({
   const visibleRoundsRef = useRef(visibleRounds);
   visibleRoundsRef.current = visibleRounds;
 
-  const totalEarlierRounds = loadedFromRound + hiddenRoundCount;
+  // Reset Quick Chat preceding-segment window when leaving Quick Chat;
+  // auto-include the most recent sealed segment when entering a fresh/short
+  // active segment or immediately after clearing context.
+  const prevQuickChatSessionRef = useRef<SessionId | null>(sessionId);
+  useEffect(() => {
+    const prevSid = prevQuickChatSessionRef.current;
+    prevQuickChatSessionRef.current = sessionId;
 
-  // Keep Virtuoso's `firstItemIndex` locked to a stable anchor round's identity
+    if (!isQuickChat) {
+      setEarliestPrecedingId((cur) => (cur === null ? cur : null));
+      return;
+    }
+
+    if (
+      prevSid &&
+      prevSid !== QUICK_CHAT_DRAFT_ID &&
+      sessionId === QUICK_CHAT_DRAFT_ID
+    ) {
+      // Just cleared context: immediately keep the just-sealed segment visible
+      // above the newly appended clear divider and scroll to bottom.
+      userScrolledUpRef.current = false;
+      pendingScrollToBottomRef.current = true;
+      setEarliestPrecedingId((cur) => cur ?? prevSid);
+      return;
+    }
+
+    if (
+      precedingQuickChatSegments.length > 0 &&
+      !earliestPrecedingId &&
+      (sessionId === QUICK_CHAT_DRAFT_ID ||
+        (!isLoadingHistory && loadedFromRound === 0 && rounds.length < INITIAL_VISIBLE_ROUNDS))
+    ) {
+      setEarliestPrecedingId(
+        precedingQuickChatSegments[precedingQuickChatSegments.length - 1].sessionId,
+      );
+    }
+  }, [
+    isQuickChat,
+    sessionId,
+    precedingQuickChatSegments,
+    earliestPrecedingId,
+    isLoadingHistory,
+    loadedFromRound,
+    rounds.length,
+  ]);
+
+  const { visiblePrecedingSegments, unloadedPrecedingCount } = useMemo(() => {
+    if (!isQuickChat || precedingQuickChatSegments.length === 0) {
+      return {
+        visiblePrecedingSegments: EMPTY_QUICK_CHAT_SEGMENTS,
+        unloadedPrecedingCount: 0,
+      };
+    }
+    if (!earliestPrecedingId) {
+      return {
+        visiblePrecedingSegments: EMPTY_QUICK_CHAT_SEGMENTS,
+        unloadedPrecedingCount: precedingQuickChatSegments.length,
+      };
+    }
+    const startIdx = precedingQuickChatSegments.findIndex(
+      (s) => s.sessionId === earliestPrecedingId,
+    );
+    if (startIdx < 0) {
+      return {
+        visiblePrecedingSegments: EMPTY_QUICK_CHAT_SEGMENTS,
+        unloadedPrecedingCount: precedingQuickChatSegments.length,
+      };
+    }
+    return {
+      visiblePrecedingSegments: precedingQuickChatSegments.slice(startIdx),
+      unloadedPrecedingCount: startIdx,
+    };
+  }, [isQuickChat, precedingQuickChatSegments, earliestPrecedingId]);
+
+  const visiblePrecedingIds = useMemo(
+    () => visiblePrecedingSegments.map((s) => s.sessionId),
+    [visiblePrecedingSegments],
+  );
+
+  // Return stable Session object references directly so `useShallow` compares
+  // element references without allocating fresh wrapper objects each render.
+  const visiblePrecedingSessions = useStore(
+    sessionStore,
+    useShallow((s) => {
+      if (visiblePrecedingIds.length === 0) return EMPTY_PRECEDING_SESSIONS;
+      return visiblePrecedingIds.map((sid) => s.sessions.get(sid) ?? null);
+    }),
+  );
+
+  const visiblePrecedingData = useMemo(
+    () =>
+      visiblePrecedingIds.map((sid, idx) => {
+        const sess = visiblePrecedingSessions[idx];
+        return {
+          sessionId: sid,
+          messages: sess?.messages ?? [],
+          loadedFromRound: sess?.loadedFromRound ?? 0,
+        };
+      }),
+    [visiblePrecedingIds, visiblePrecedingSessions],
+  );
+
+  const ensurePrecedingSegmentLoaded = useCallback(
+    async (segId: SessionId): Promise<void> => {
+      if (!segId || syncedPrecedingSegmentsRef.current.has(segId)) return;
+      // If this segment is already live-loaded in `acpStore` (e.g. the segment
+      // that was just sealed via Clear Context), keep its live messages intact
+      // without issuing a destructive full reload.
+      const wsCwd = findWorkspaceBySession(acpStore.getState().workspaces, segId);
+      const isAlreadyLiveLoaded = Boolean(
+        wsCwd && acpStore.getState().workspaces.get(wsCwd)?.sessions.get(segId)?.loaded,
+      );
+      const existingMsgs = sessionStore.getState().sessions.get(segId)?.messages;
+      if (isAlreadyLiveLoaded && existingMsgs && existingMsgs.length > 0) {
+        syncedPrecedingSegmentsRef.current.add(segId);
+        return;
+      }
+
+      const inFlight = inFlightPrecedingSyncRef.current.get(segId);
+      if (inFlight) return inFlight;
+
+      const task = (async () => {
+        if (!existingMsgs || existingMsgs.length === 0) {
+          try {
+            await hydrateSessionFromCache(segId);
+          } catch {
+            // Non-fatal: continue with live RPC load
+          }
+        }
+        // Only mark the segment synced after a connected live sync completes so
+        // partial/offline cache hydration always reconciles once online.
+        const client = agent ? getClient(agent.id) : null;
+        const cwd = quickChatCwd || workspaceCwd;
+        if (client && cwd && agent?.status === 'connected') {
+          try {
+            await syncOrLoadSession(client, segId, cwd);
+            syncedPrecedingSegmentsRef.current.add(segId);
+          } catch {
+            // Historical segment may have been manually pruned on disk; mark
+            // attempted while connected so upward scroll never stalls retrying it.
+            syncedPrecedingSegmentsRef.current.add(segId);
+          }
+        }
+      })().finally(() => {
+        inFlightPrecedingSyncRef.current.delete(segId);
+      });
+
+      inFlightPrecedingSyncRef.current.set(segId, task);
+      return task;
+    },
+    [agent, getClient, quickChatCwd, workspaceCwd],
+  );
+
+  useEffect(() => {
+    if (!isQuickChat || visiblePrecedingSegments.length === 0) return;
+    for (const seg of visiblePrecedingSegments) {
+      if (!syncedPrecedingSegmentsRef.current.has(seg.sessionId)) {
+        void ensurePrecedingSegmentLoaded(seg.sessionId);
+      }
+    }
+  }, [isQuickChat, visiblePrecedingSegments, agent?.status, ensurePrecedingSegmentLoaded]);
+
+  const chatListItems = useMemo<ChatListItem[]>(() => {
+    const items: ChatListItem[] = [];
+    if (isQuickChat && visiblePrecedingSegments.length > 0) {
+      const dataBySid = new Map(visiblePrecedingData.map((d) => [d.sessionId, d]));
+      const segIndexBySid = new Map(quickChatSegments.map((s, idx) => [s.sessionId, idx]));
+      const lastPrecedingIdx = visiblePrecedingSegments.length - 1;
+      for (let i = 0; i < visiblePrecedingSegments.length; i++) {
+        const seg = visiblePrecedingSegments[i];
+        const segData = dataBySid.get(seg.sessionId);
+        const segRounds = segData
+          ? groupMessagesIntoRounds(segData.messages, segData.loadedFromRound)
+          : [];
+        const globalSegIdx = segIndexBySid.get(seg.sessionId) ?? i;
+        for (const r of segRounds) {
+          const baseKey = r.userMessage?.id ?? r.agentMessages[0]?.id ?? String(r.serverIndex);
+          items.push({
+            kind: 'round',
+            key: `qc:${seg.sessionId}:${baseKey}`,
+            sessionId: seg.sessionId,
+            round: r,
+            isHistoricalSegment: true,
+            anchorIndex: -((globalSegIdx + 1) * 100000) + r.serverIndex,
+          });
+        }
+        if (segRounds.length > 0 || i === lastPrecedingIdx) {
+          items.push({
+            kind: 'clear-divider',
+            key: `qc-divider:${seg.sessionId}`,
+            clearedAt: seg.clearedAt,
+            segmentSessionId: seg.sessionId,
+          });
+        }
+      }
+    }
+    if (sessionId) {
+      for (const round of visibleRounds) {
+        const baseKey = round.userMessage?.id ?? round.agentMessages[0]?.id ?? `round-${round.serverIndex}`;
+        items.push({
+          kind: 'round',
+          key: isQuickChat ? `qc:${sessionId}:${baseKey}` : baseKey,
+          sessionId,
+          round,
+          isHistoricalSegment: false,
+          anchorIndex: round.serverIndex,
+        });
+      }
+    }
+    return items;
+  }, [
+    isQuickChat,
+    visiblePrecedingSegments,
+    visiblePrecedingData,
+    quickChatSegments,
+    sessionId,
+    visibleRounds,
+  ]);
+
+  const chatListItemsRef = useRef(chatListItems);
+  chatListItemsRef.current = chatListItems;
+
+  const oldestPrecedingData = visiblePrecedingData[0] ?? null;
+  const oldestPrecedingEarlierRounds = oldestPrecedingData?.loadedFromRound ?? 0;
+  const totalEarlierRounds = loadedFromRound + hiddenRoundCount;
+  const totalEarlierCount = totalEarlierRounds + oldestPrecedingEarlierRounds;
+  const hasEarlierHistory = totalEarlierCount > 0 || unloadedPrecedingCount > 0;
+
+  // Keep Virtuoso's `firstItemIndex` locked to a stable anchor item's identity
   // (`anchorVirtuosoIndex - anchorLocalIdx`) as a pure derivation — resilient
-  // to React StrictMode double renders, 0-message archived rounds, and
-  // concurrent prepend + tail-append batches.
+  // to React StrictMode double renders, 0-message archived rounds, Quick Chat
+  // clear-context transitions, and concurrent prepend + tail-append batches.
   const [virtuosoAnchor, setVirtuosoAnchor] = useState<{
-    sessionId: string | null;
+    scopeKey: string | null;
     wasLoading: boolean;
     key: string | null;
     virtuosoIndex: number;
   }>(() => {
-    const first = visibleRounds[0];
+    const first = chatListItems[0];
     return {
-      sessionId,
+      scopeKey: listScopeKey,
       wasLoading: isLoadingHistory,
-      key: first ? (first.userMessage?.id ?? first.agentMessages[0]?.id ?? null) : null,
-      virtuosoIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
+      key: first?.key ?? null,
+      virtuosoIndex: VIRTUOSO_BASE_INDEX + totalEarlierCount,
     };
   });
 
   useLayoutEffect(() => {
     const needsReset =
-      virtuosoAnchor.sessionId !== sessionId ||
+      virtuosoAnchor.scopeKey !== listScopeKey ||
       (virtuosoAnchor.wasLoading && !isLoadingHistory) ||
-      (virtuosoAnchor.key === null && visibleRounds.length > 0);
+      (virtuosoAnchor.key === null && chatListItems.length > 0);
     if (needsReset) {
-      const first = visibleRounds[0];
+      const first = chatListItems[0];
       setVirtuosoAnchor({
-        sessionId,
+        scopeKey: listScopeKey,
         wasLoading: isLoadingHistory,
-        key: first ? (first.userMessage?.id ?? first.agentMessages[0]?.id ?? null) : null,
-        virtuosoIndex: VIRTUOSO_BASE_INDEX + totalEarlierRounds,
+        key: first?.key ?? null,
+        virtuosoIndex: VIRTUOSO_BASE_INDEX + totalEarlierCount,
       });
     } else if (virtuosoAnchor.wasLoading !== isLoadingHistory) {
       setVirtuosoAnchor((prev) => ({ ...prev, wasLoading: isLoadingHistory }));
     }
   }, [
-    sessionId,
+    listScopeKey,
     isLoadingHistory,
-    visibleRounds,
-    totalEarlierRounds,
-    virtuosoAnchor.sessionId,
+    chatListItems,
+    totalEarlierCount,
+    virtuosoAnchor.scopeKey,
     virtuosoAnchor.wasLoading,
     virtuosoAnchor.key,
   ]);
 
   const firstItemIndex = useMemo(() => {
     if (
-      virtuosoAnchor.sessionId === sessionId &&
+      virtuosoAnchor.scopeKey === listScopeKey &&
       !virtuosoAnchor.wasLoading &&
       !isLoadingHistory &&
       virtuosoAnchor.key !== null
     ) {
-      const anchorLocalIdx = visibleRounds.findIndex(
-        (r) => (r.userMessage?.id ?? r.agentMessages[0]?.id ?? null) === virtuosoAnchor.key,
-      );
+      const anchorLocalIdx = chatListItems.findIndex((it) => it.key === virtuosoAnchor.key);
       if (anchorLocalIdx >= 0) {
         return Math.max(0, virtuosoAnchor.virtuosoIndex - anchorLocalIdx);
       }
     }
-    return VIRTUOSO_BASE_INDEX + totalEarlierRounds;
-  }, [virtuosoAnchor, sessionId, isLoadingHistory, visibleRounds, totalEarlierRounds]);
+    return VIRTUOSO_BASE_INDEX + totalEarlierCount;
+  }, [virtuosoAnchor, listScopeKey, isLoadingHistory, chatListItems, totalEarlierCount]);
 
   const firstItemIndexRef = useRef(firstItemIndex);
   firstItemIndexRef.current = firstItemIndex;
-  const totalEarlierRoundsRef = useRef(totalEarlierRounds);
-  totalEarlierRoundsRef.current = totalEarlierRounds;
+  const totalEarlierCountRef = useRef(totalEarlierCount);
+  totalEarlierCountRef.current = totalEarlierCount;
+  const hasEarlierHistoryRef = useRef(hasEarlierHistory);
+  hasEarlierHistoryRef.current = hasEarlierHistory;
 
   const matchedRoundIndices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!searchOpen || !q) return [];
     const hits: number[] = [];
+    for (const item of chatListItems) {
+      if (item.kind === 'round' && item.isHistoricalSegment) {
+        if (extractRoundSearchText(item.round).includes(q)) {
+          hits.push(item.anchorIndex);
+        }
+      }
+    }
     for (let i = 0; i < rounds.length; i++) {
       if (extractRoundSearchText(rounds[i]).includes(q)) {
         hits.push(rounds[i].serverIndex);
       }
     }
     return hits;
-  }, [searchOpen, searchQuery, rounds]);
+  }, [searchOpen, searchQuery, chatListItems, rounds]);
 
   const activeMatchedRoundIdx =
     matchedRoundIndices.length > 0
@@ -1473,7 +1834,7 @@ export function ChatView({
       setActiveTurnIdx(roundIdx);
       pendingJumpRef.current = { token, sessionId, roundIdx };
 
-      if (roundIdx < loadedFromRound) {
+      if (roundIdx >= 0 && roundIdx < loadedFromRound) {
         void loadRoundRange(roundIdx, { preserveAnchor: false, warmNext: false })
           .then((ok) => {
             if (
@@ -1503,9 +1864,11 @@ export function ChatView({
         return;
       }
 
-      const localInLoaded = rounds.findIndex((r) => r.serverIndex >= roundIdx);
-      if (localInLoaded >= 0 && localInLoaded < hiddenRoundCount) {
-        setWindowAnchor((prev) => ({ ...prev, hiddenCount: Math.max(0, localInLoaded) }));
+      if (roundIdx >= 0) {
+        const localInLoaded = rounds.findIndex((r) => r.serverIndex >= roundIdx);
+        if (localInLoaded >= 0 && localInLoaded < hiddenRoundCount) {
+          setWindowAnchor((prev) => ({ ...prev, hiddenCount: Math.max(0, localInLoaded) }));
+        }
       }
       setJumpRequestSeq((n) => n + 1);
     },
@@ -1518,8 +1881,9 @@ export function ChatView({
   useEffect(() => {
     const pending = pendingJumpRef.current;
     if (!pending || pending.sessionId !== sessionId) return;
-    if (pending.roundIdx < loadedFromRound) return;
+    if (pending.roundIdx >= 0 && pending.roundIdx < loadedFromRound) return;
     if (
+      pending.roundIdx >= 0 &&
       hiddenRoundCount > 0 &&
       rounds[hiddenRoundCount - 1] !== undefined &&
       rounds[hiddenRoundCount - 1].serverIndex >= pending.roundIdx
@@ -1528,17 +1892,22 @@ export function ChatView({
     }
 
     const { token, roundIdx } = pending;
-    const localIdx = visibleRounds.findIndex((r) => r.serverIndex >= roundIdx);
+    const localIdx = chatListItems.findIndex(
+      (it) =>
+        it.kind === 'round' &&
+        (roundIdx < 0 ? it.anchorIndex === roundIdx : it.anchorIndex >= roundIdx),
+    );
     pendingJumpRef.current = null;
 
-    if (localIdx < 0 || localIdx >= visibleRounds.length) {
+    if (localIdx < 0 || localIdx >= chatListItems.length) {
       if (jumpTokenRef.current === token) {
         cancelActiveJump();
       }
       return;
     }
 
-    const targetRoundIdx = visibleRounds[localIdx].serverIndex;
+    const targetItem = chatListItems[localIdx];
+    const targetRoundIdx = targetItem.kind === 'round' ? targetItem.anchorIndex : roundIdx;
     const JUMP_TOP_PADDING = 16;
     const MAX_SETTLE_FRAMES = 14;
 
@@ -1579,8 +1948,10 @@ export function ChatView({
       const status = alignRoundToViewportTop(scroller, targetRoundIdx, JUMP_TOP_PADDING);
       if (status === 'not_mounted') {
         consecutiveAligned = 0;
-        const currentLocalIdx = visibleRoundsRef.current.findIndex(
-          (r) => r.serverIndex >= targetRoundIdx,
+        const currentLocalIdx = chatListItemsRef.current.findIndex(
+          (it) =>
+            it.kind === 'round' &&
+            (targetRoundIdx < 0 ? it.anchorIndex === targetRoundIdx : it.anchorIndex >= targetRoundIdx),
         );
         if (currentLocalIdx >= 0) {
           virtuosoRef.current?.scrollToIndex({
@@ -1615,7 +1986,7 @@ export function ChatView({
     loadedFromRound,
     hiddenRoundCount,
     rounds,
-    visibleRounds,
+    chatListItems,
     cancelActiveJump,
     syncBottomStateFromDom,
   ]);
@@ -1891,6 +2262,13 @@ export function ChatView({
     [isZh, setComposerValue],
   );
 
+  const handleClearQuickChat = useCallback(async () => {
+    if (!sessionId || !isQuickChat || sessionId === QUICK_CHAT_DRAFT_ID || isStreaming || quickChatClearing) {
+      return;
+    }
+    await clearQuickChatContextWithFeedback(sessionId, platform?.quickChat, Boolean(isZh));
+  }, [sessionId, isQuickChat, isStreaming, quickChatClearing, platform?.quickChat, isZh]);
+
   const materializeDraftAndSend = useCallback(
     async (draftId: SessionId, blocks: ContentBlock[]): Promise<boolean> => {
       if (isDraftMaterializing(draftId)) return false;
@@ -1901,10 +2279,13 @@ export function ChatView({
       const client = getClient(meta.agentId);
       if (!client) return false;
 
+      const isQuickChatDraft = draftId === QUICK_CHAT_DRAFT_ID;
       markDraftMaterializing(draftId, true);
+      let createdRealId: SessionId | null = null;
       try {
         const overrides = getDraftConfigOverrides(draftId);
         const realId = await createSession(meta.agentId, cwd);
+        createdRealId = realId;
         for (const [configId, cfgVal] of overrides) {
           try {
             await setSessionConfigOption(client, realId, configId, cfgVal);
@@ -1912,6 +2293,12 @@ export function ChatView({
             // Non-fatal: continue sending prompt with default option
           }
         }
+        if (isQuickChatDraft) {
+          // Persist segment registration before sending so a host write failure
+          // never produces an unindexed orphan Quick Chat conversation.
+          await quickChatStore.getState().appendSegment(realId, platform?.quickChat);
+        }
+        syncScrollIntentOnSend();
         setComposerValue('');
         workbenchUiStore.getState().migrateSessionTerminal(draftId, realId);
         workbenchUiStore.getState().migrateSessionFilePanel(draftId, realId);
@@ -1924,6 +2311,10 @@ export function ChatView({
         });
         return true;
       } catch (err) {
+        if (isQuickChatDraft && createdRealId) {
+          acpStore.getState().removeSession(createdRealId);
+          sessionStore.getState().removeSession(createdRealId);
+        }
         markDraftMaterializing(draftId, false);
         showToast({
           kind: 'error',
@@ -1935,7 +2326,16 @@ export function ChatView({
         return false;
       }
     },
-    [getClient, createSession, setComposerValue, setActiveSession, handlePromptSendError, isZh],
+    [
+      getClient,
+      createSession,
+      platform?.quickChat,
+      syncScrollIntentOnSend,
+      setComposerValue,
+      setActiveSession,
+      handlePromptSendError,
+      isZh,
+    ],
   );
 
   const handleComposerSend = useCallback(
@@ -1945,7 +2345,28 @@ export function ChatView({
         blocks.length === 1 && blocks[0].type === 'text'
           ? blocks[0].text.trim()
           : '';
-      if (!isSubagent && supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
+      if (isQuickChat && singleText === '/clear') {
+        setComposerValue('');
+        if (isStreaming) {
+          showToast({
+            kind: 'warning',
+            message: isZh
+              ? '当前正在回复，请等待完成后再清除上下文'
+              : 'Wait for current reply to finish before clearing context',
+          });
+          return;
+        }
+        if (sessionId === QUICK_CHAT_DRAFT_ID) {
+          showToast({
+            kind: 'info',
+            message: isZh ? '当前已是全新上下文' : 'Already on a fresh context',
+          });
+          return;
+        }
+        await handleClearQuickChat();
+        return;
+      }
+      if (!isSubagent && !isQuickChat && supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
         setComposerValue('');
         try {
           const newId = await forkSession(sessionId);
@@ -1979,7 +2400,7 @@ export function ChatView({
         }
         return;
       }
-      if (!isSubagent && singleText === '/new' && agent && workspaceCwd) {
+      if (!isSubagent && !isQuickChat && singleText === '/new' && agent && workspaceCwd) {
         setComposerValue('');
         const newId = createDraftSession(agent.id, workspaceCwd);
         setActiveSession(newId);
@@ -2005,7 +2426,30 @@ export function ChatView({
         handlePromptSendError(capturedSid, blocks, prevLastAgent, err);
       });
     },
-    [sessionId, isSubagent, supportsFork, forkSession, setActiveSession, materializeDraftAndSend, focusComposerEnd, agent, agentIdOverride, getClient, workspaceCwd, sessionTitle, isZh, loadedFromRound, loadRoundRange, send, setComposerValue, syncScrollIntentOnSend, handlePromptSendError],
+    [
+      sessionId,
+      isSubagent,
+      isQuickChat,
+      isStreaming,
+      handleClearQuickChat,
+      supportsFork,
+      forkSession,
+      setActiveSession,
+      materializeDraftAndSend,
+      focusComposerEnd,
+      agent,
+      agentIdOverride,
+      getClient,
+      workspaceCwd,
+      sessionTitle,
+      isZh,
+      loadedFromRound,
+      loadRoundRange,
+      send,
+      setComposerValue,
+      syncScrollIntentOnSend,
+      handlePromptSendError,
+    ],
   );
 
   const handleComposerSteer = useCallback(
@@ -2158,7 +2602,9 @@ export function ChatView({
     };
   }, [scrollerEl, cancelActiveJump, syncBottomStateFromDom]);
 
-  // When switching sessions (or unmounting), reset scroll intent and cancel any pending jump.
+  // When switching conversations (or unmounting), reset scroll intent and cancel any pending jump.
+  // Keyed on `listScopeKey` so Quick Chat transitions (`seg-1` -> `draft:quick-chat` -> `seg-2`)
+  // stay continuous without wiping scroll state.
   useEffect(() => {
     userScrolledUpRef.current = false;
     if (showBtnTimerRef.current) {
@@ -2168,7 +2614,7 @@ export function ChatView({
     setIsAtBottom(true);
     cancelActiveJump();
     return () => cancelActiveJump();
-  }, [sessionId, cancelActiveJump]);
+  }, [listScopeKey, cancelActiveJump]);
 
   // Reconcile bottom state once history finishes loading and the scroller mounts.
   useEffect(() => {
@@ -2235,8 +2681,13 @@ export function ChatView({
   // plus a single rAF settle check to absorb Virtuoso's ResizeObserver pass.
   useLayoutEffect(() => {
     const pending = pendingPrependAnchorRef.current;
-    if (!pending || pending.sessionId !== sessionId) return;
-    if (totalEarlierRounds >= pending.prevEarlierRounds) return;
+    if (!pending || pending.scopeKey !== listScopeKey) return;
+    if (
+      chatListItems.length <= pending.prevItemCount &&
+      totalEarlierCount >= pending.prevEarlierCount
+    ) {
+      return;
+    }
 
     pendingPrependAnchorRef.current = null;
     const scroller = scrollerElRef.current;
@@ -2273,7 +2724,7 @@ export function ChatView({
         if (
           userScrolledUpRef.current &&
           !isJumpingRef.current &&
-          totalEarlierRoundsRef.current > 0 &&
+          hasEarlierHistoryRef.current &&
           scrollerElRef.current === scroller &&
           scroller.scrollTop <= 16 &&
           scroller.scrollHeight > scroller.clientHeight + 40
@@ -2292,7 +2743,7 @@ export function ChatView({
       }
       isPrependingRef.current = false;
     };
-  }, [sessionId, totalEarlierRounds, visibleRounds.length, syncBottomStateFromDom]);
+  }, [listScopeKey, totalEarlierCount, chatListItems.length, syncBottomStateFromDom]);
 
   // Keep scroll anchored to the bottom before browser paint when the pending-steer
   // bar unmounts into the transcript, when an atomic incremental sync completes,
@@ -2313,7 +2764,7 @@ export function ChatView({
     if ((steersCollapsed || syncJustFinished || focusAfterSend) && !userScrolledUpRef.current) {
       scrollConversationToBottom();
     }
-  }, [pendingSteers.length, queuedMessages.length, isSyncing, rounds.length, messages.length, scrollConversationToBottom]);
+  }, [pendingSteers.length, queuedMessages.length, isSyncing, rounds.length, messages.length, chatListItems.length, scrollConversationToBottom]);
 
   const followOutput = useCallback(
     (_isAtBottom: boolean) => {
@@ -2324,10 +2775,7 @@ export function ChatView({
   );
 
   const computeItemKey = useCallback(
-    (_index: number, round: Round) => {
-      const key = round.userMessage?.id ?? round.agentMessages[0]?.id;
-      return key ?? `round-${_index}`;
-    },
+    (_index: number, item: ChatListItem) => item.key,
     [],
   );
 
@@ -2924,13 +3372,37 @@ export function ChatView({
   ]);
 
   const itemContent = useCallback(
-    (virtuosoIndex: number, round: Round) => {
+    (virtuosoIndex: number, item: ChatListItem) => {
+      if (item.kind === 'clear-divider') {
+        const timeStr = formatClearDividerTime(item.clearedAt);
+        const label = timeStr
+          ? isZh
+            ? `上下文已清除 · ${timeStr}`
+            : `Context cleared · ${timeStr}`
+          : isZh
+            ? '上下文已清除'
+            : 'Context cleared';
+        return (
+          <div className={styles.acpVirtuosoItem}>
+            <div className={styles.acpQuickChatDivider} role="separator" aria-label={label}>
+              <span className={styles.acpQuickChatDividerLine} aria-hidden="true" />
+              <span className={styles.acpQuickChatDividerLabel}>{label}</span>
+              <span className={styles.acpQuickChatDividerLine} aria-hidden="true" />
+            </div>
+          </div>
+        );
+      }
+
+      const { round, isHistoricalSegment, anchorIndex, sessionId: itemSessionId } = item;
       const localIndex = virtuosoIndex - firstItemIndexRef.current;
       const actualRoundIdx = round.serverIndex;
-      const isLastRound = localIndex === visibleRoundsRef.current.length - 1;
-      const isSearchHit = activeMatchedRoundIdx === actualRoundIdx;
-      const canBranch = !isSubagent && !!agent;
-      const roundEvents = internalEventsByRound.get(actualRoundIdx) ?? [];
+      const isLastRound =
+        !isHistoricalSegment && localIndex === chatListItemsRef.current.length - 1;
+      const isSearchHit = activeMatchedRoundIdx === anchorIndex;
+      const canBranch = !isSubagent && !isQuickChat && !isHistoricalSegment && !!agent;
+      const roundEvents = isHistoricalSegment
+        ? EMPTY_INTERNAL_EVENTS
+        : (internalEventsByRound.get(actualRoundIdx) ?? EMPTY_INTERNAL_EVENTS);
       const segments = interleaveRoundItems(round.agentMessages, roundEvents);
       let lastMessageSegmentIdx = -1;
       for (let i = segments.length - 1; i >= 0; i--) {
@@ -2939,13 +3411,14 @@ export function ChatView({
           break;
         }
       }
+      const activeShareSelection = isHistoricalSegment ? undefined : shareSelectionController;
       const userBlockId = round.userMessage ? getUserShareBlockId(round.userMessage.id) : null;
       const userNode = round.userMessage ? (
         <UserMessage
           message={round.userMessage}
           onNavigateFile={navigateFile}
           cwd={workspaceCwd}
-          hideActions={shareMode}
+          hideActions={shareMode && !isHistoricalSegment}
           onEdit={handleUserMessageEdit}
           onForkHere={
             canBranch && actualRoundIdx > 0
@@ -2963,17 +3436,17 @@ export function ChatView({
       return (
         <div className={styles.acpVirtuosoItem}>
           <div
-            data-acp-round-index={actualRoundIdx}
+            data-acp-round-index={anchorIndex}
             className={`${styles.acpRound}${isSearchHit ? ` ${styles.acpRoundSearchMatch}` : ''}`}
           >
             {userNode &&
-              (shareSelectionController &&
+              (activeShareSelection &&
               userBlockId &&
-              shareSelectionController.selectableIds.has(userBlockId) ? (
+              activeShareSelection.selectableIds.has(userBlockId) ? (
                 <ShareSelectRow
                   blockId={userBlockId}
-                  selected={shareSelectionController.selectedIds.has(userBlockId)}
-                  onToggle={shareSelectionController.onToggle}
+                  selected={activeShareSelection.selectedIds.has(userBlockId)}
+                  onToggle={activeShareSelection.onToggle}
                   label={isZh ? '选择用户输入' : 'Select user message'}
                 >
                   {userNode}
@@ -2994,13 +3467,14 @@ export function ChatView({
               ) : (
                 <MessageBubble
                   key={seg.key}
-                  sessionId={sessionId}
+                  sessionId={itemSessionId}
                   messages={seg.messages}
                   isStreaming={isLastRound && isStreaming && segIdx === lastMessageSegmentIdx}
                   onNavigateFile={navigateFile}
-                  shareSelection={shareSelectionController}
+                  shareSelection={activeShareSelection}
                   onRetry={
                     isLastRound &&
+                    !isHistoricalSegment &&
                     segIdx === lastMessageSegmentIdx &&
                     round.userMessage
                       ? () => handleRetryRound(round)
@@ -3016,11 +3490,11 @@ export function ChatView({
     [
       activeMatchedRoundIdx,
       isSubagent,
+      isQuickChat,
       agent,
       internalEventsByRound,
       isZh,
       handleLoadInternalEventFullContent,
-      sessionId,
       isStreaming,
       handleUserMessageEdit,
       handleForkAtRound,
@@ -3035,13 +3509,14 @@ export function ChatView({
 
   const handleLoadEarlier = useCallback(() => {
     if (hiddenRoundCount > 0) {
-      if (sessionId) {
+      if (listScopeKey) {
         const anchor = captureScrollAnchor(scrollerElRef.current);
         if (anchor) {
           pendingPrependAnchorRef.current = {
-            sessionId,
+            scopeKey: listScopeKey,
             anchor,
-            prevEarlierRounds: totalEarlierRoundsRef.current,
+            prevItemCount: chatListItemsRef.current.length,
+            prevEarlierCount: totalEarlierCountRef.current,
           };
         }
       }
@@ -3053,16 +3528,80 @@ export function ChatView({
     }
     if (loadedFromRound > 0 && !loadingEarlierRounds) {
       void loadRoundRange(Math.max(0, loadedFromRound - LOAD_MORE_ROUNDS_STEP));
+      return;
     }
-  }, [sessionId, hiddenRoundCount, loadedFromRound, loadingEarlierRounds, loadRoundRange]);
+    if (isQuickChat && oldestPrecedingData && oldestPrecedingData.loadedFromRound > 0 && !loadingEarlierRounds) {
+      void loadRoundRangeForSession(
+        oldestPrecedingData.sessionId,
+        Math.max(0, oldestPrecedingData.loadedFromRound - LOAD_MORE_ROUNDS_STEP),
+      );
+      return;
+    }
+    if (isQuickChat && unloadedPrecedingCount > 0 && !loadingPrecedingSegment) {
+      setLoadingPrecedingSegment(true);
+      const isOnline = Boolean(agent && getClient(agent.id) && agent.status === 'connected');
+      void (async () => {
+        try {
+          // Walk backwards until we find a non-empty segment when online so
+          // pruned/empty segments never stall scrolling. When offline, step at
+          // most one segment from local cache to avoid cascading all segments.
+          let cursor = unloadedPrecedingCount - 1;
+          let chosenId: SessionId | null = null;
+          while (cursor >= 0) {
+            const candidate = precedingQuickChatSegments[cursor];
+            if (!candidate) break;
+            await ensurePrecedingSegmentLoaded(candidate.sessionId);
+            chosenId = candidate.sessionId;
+            if (!isOnline || !syncedPrecedingSegmentsRef.current.has(candidate.sessionId)) {
+              break;
+            }
+            const loadedMsgs =
+              sessionStore.getState().sessions.get(candidate.sessionId)?.messages.length ?? 0;
+            if (loadedMsgs > 0 || cursor === 0) break;
+            cursor -= 1;
+          }
+          if (chosenId && listScopeKeyRef.current === 'quick-chat') {
+            const anchor = captureScrollAnchor(scrollerElRef.current);
+            if (anchor) {
+              pendingPrependAnchorRef.current = {
+                scopeKey: 'quick-chat',
+                anchor,
+                prevItemCount: chatListItemsRef.current.length,
+                prevEarlierCount: totalEarlierCountRef.current,
+              };
+            }
+            setEarliestPrecedingId(chosenId);
+          }
+        } finally {
+          setLoadingPrecedingSegment(false);
+        }
+      })();
+    }
+  }, [
+    listScopeKey,
+    hiddenRoundCount,
+    loadedFromRound,
+    loadingEarlierRounds,
+    loadRoundRange,
+    isQuickChat,
+    oldestPrecedingData,
+    loadRoundRangeForSession,
+    unloadedPrecedingCount,
+    loadingPrecedingSegment,
+    precedingQuickChatSegments,
+    ensurePrecedingSegmentLoaded,
+    agent,
+    getClient,
+  ]);
 
   const handleLoadEarlierRef = useRef(handleLoadEarlier);
   handleLoadEarlierRef.current = handleLoadEarlier;
 
   const handleStartReached = useCallback(() => {
     if (
-      totalEarlierRounds <= 0 ||
+      !hasEarlierHistory ||
       loadingEarlierRounds ||
+      loadingPrecedingSegment ||
       isJumpingRef.current ||
       isPrependingRef.current
     ) {
@@ -3074,7 +3613,7 @@ export function ChatView({
     // background prefetch already fills the first screen).
     if (!el || el.scrollHeight <= el.clientHeight + 40) return;
     handleLoadEarlier();
-  }, [totalEarlierRounds, loadingEarlierRounds, handleLoadEarlier]);
+  }, [hasEarlierHistory, loadingEarlierRounds, loadingPrecedingSegment, handleLoadEarlier]);
 
   const streamingStatusInfo = useMemo(() => {
     if (!isStreaming || !hasRunningBackgroundWork || pendingSteers.length > 0) {
@@ -3124,9 +3663,12 @@ export function ChatView({
 
   const virtuosoContext = useMemo<ChatVirtuosoContext>(
     () => ({
-      hiddenRoundCount: totalEarlierRounds,
-      loadingEarlierRounds,
+      hiddenRoundCount: totalEarlierCount,
+      unloadedPrecedingCount,
+      loadingEarlierRounds: loadingEarlierRounds || loadingPrecedingSegment,
       isZh: Boolean(isZh),
+      isQuickChat,
+      hasItems: chatListItems.length > 0,
       isStreaming,
       isLoadingHistory,
       streamingLabel: streamingStatusInfo.label,
@@ -3138,9 +3680,13 @@ export function ChatView({
       onLoadEarlier: handleLoadEarlier,
     }),
     [
-      totalEarlierRounds,
+      totalEarlierCount,
+      unloadedPrecedingCount,
       loadingEarlierRounds,
+      loadingPrecedingSegment,
       isZh,
+      isQuickChat,
+      chatListItems.length,
       isStreaming,
       isLoadingHistory,
       streamingStatusInfo.label,
@@ -3169,6 +3715,27 @@ export function ChatView({
         {showHeader && (
           <div className={styles.acpChatHeader}>
             <span className={styles.acpChatHeaderTitle}>{sessionTitle || t('chat.title')}</span>
+            {isQuickChat && (
+              <button
+                type="button"
+                className={styles.acpChatHeaderClearBtn}
+                disabled={isStreaming || sessionId === QUICK_CHAT_DRAFT_ID || quickChatClearing}
+                onClick={() => void handleClearQuickChat()}
+                aria-label={isZh ? '清除上下文' : 'Clear context'}
+                title={
+                  sessionId === QUICK_CHAT_DRAFT_ID
+                    ? isZh
+                      ? '当前已是全新上下文'
+                      : 'Already on a fresh context'
+                    : isZh
+                      ? '清除远程上下文（保留当前页面历史记录）'
+                      : 'Clear remote context (keeps history visible)'
+                }
+              >
+                <ClearOutlined />
+                <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
+              </button>
+            )}
           </div>
         )}
         {searchOpen && (
@@ -3499,12 +4066,12 @@ export function ChatView({
             </div>
           ) : (
             <Virtuoso
-              key={sessionId} // reset virtuoso state when sessionId changes
+              key={listScopeKey ?? 'empty'}
               ref={virtuosoRef}
               scrollerRef={handleScrollerRef}
               className={styles.acpMessageList}
               firstItemIndex={firstItemIndex}
-              data={visibleRounds}
+              data={chatListItems}
               increaseViewportBy={VIRTUOSO_OVERSCAN}
               computeItemKey={computeItemKey}
               itemContent={itemContent}
@@ -3513,16 +4080,18 @@ export function ChatView({
               followOutput={followOutput}
               atBottomStateChange={handleAtBottomStateChange}
               totalListHeightChanged={handleTotalListHeightChanged}
-              startReached={totalEarlierRounds > 0 ? handleStartReached : undefined}
+              startReached={hasEarlierHistory ? handleStartReached : undefined}
               rangeChanged={(range) => {
                 const localStart = range.startIndex - firstItemIndex;
                 if (!isJumpingRef.current) {
                   const topRound = findTopVisibleRoundIndex(scrollerElRef.current);
                   const clampedLocal = Math.max(
                     0,
-                    Math.min(visibleRounds.length - 1, Math.max(0, localStart)),
+                    Math.min(chatListItems.length - 1, Math.max(0, localStart)),
                   );
-                  const fallbackStart = visibleRounds[clampedLocal]?.serverIndex ?? 0;
+                  const fallbackItem = chatListItems[clampedLocal];
+                  const fallbackStart =
+                    fallbackItem?.kind === 'round' ? fallbackItem.anchorIndex : 0;
                   const nextActive = topRound ?? fallbackStart;
                   setActiveTurnIdx((prev) => (prev === nextActive ? prev : nextActive));
                 }
@@ -3533,8 +4102,9 @@ export function ChatView({
                   userScrolledUpRef.current &&
                   !isJumpingRef.current &&
                   !isPrependingRef.current &&
-                  totalEarlierRounds > 0 &&
+                  hasEarlierHistory &&
                   !loadingEarlierRounds &&
+                  !loadingPrecedingSegment &&
                   localStart <= SCROLL_PREFETCH_LOOKAHEAD_ROUNDS
                 ) {
                   const el = scrollerElRef.current;
@@ -3544,8 +4114,8 @@ export function ChatView({
                 }
               }}
               initialTopMostItemIndex={
-                visibleRounds.length > 0
-                  ? { index: visibleRounds.length - 1, align: 'end' }
+                chatListItems.length > 0
+                  ? { index: chatListItems.length - 1, align: 'end' }
                   : undefined
               }
             />
@@ -3993,7 +4563,7 @@ export function ChatView({
                     sessionId={sessionId}
                     agentIdOverride={agent?.id ?? agentIdOverride}
                   />
-                  {workspaceCwd && (
+                  {workspaceCwd && !isQuickChat && (
                     <button
                       type="button"
                       className={styles.acpChatFooterCwd}

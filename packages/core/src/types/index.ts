@@ -154,6 +154,8 @@ export interface AgentConnection {
 export interface WorkspaceState {
   cwd: string;
   label?: string;
+  /** Internal host-managed workspace (e.g. Quick Chat scratch directory); hidden from user workspace lists, auto-listing, file watchers, and persistence. */
+  internal?: boolean;
   sessions: Map<SessionId, SessionMeta>;
   sessionListCursors: Map<string, string>;
 }

@@ -1,6 +1,9 @@
 import { copyFile, readFile, rename } from 'node:fs/promises';
 import { serializeFileWrite, writeJsonAtomic } from './atomicFile.js';
-import { resolveDataFilePath } from './agyWebConfig.js';
+import { normalizeWorkspacePath, resolveDataFilePath } from './agyWebConfig.js';
+import { getQuickChatWorkspaceDir } from './quickChat.js';
+
+export { normalizeWorkspacePath };
 
 interface PersistedWorkspaceState {
   workspaces: string[];
@@ -13,20 +16,6 @@ function getWorkspacesPaths(): { readPath: string; writePath: string } {
 
 function getWorkspacesFilePath(): string {
   return getWorkspacesPaths().writePath;
-}
-
-export function normalizeWorkspacePath(cwd: string): string {
-  const trimmed = cwd.trim();
-  if (!trimmed) return '';
-  if (trimmed === '/') return '/';
-  if (/^[A-Za-z]:[/\\]*$/.test(trimmed)) {
-    return `${trimmed.slice(0, 2).toUpperCase()}/`;
-  }
-  const withoutTrailing = trimmed.replace(/[/\\]+$/, '');
-  if (!withoutTrailing) return '/';
-  return /^[a-z]:/.test(withoutTrailing)
-    ? `${withoutTrailing[0].toUpperCase()}${withoutTrailing.slice(1)}`
-    : withoutTrailing;
 }
 
 function dedupePaths(paths: string[]): string[] {
@@ -106,12 +95,13 @@ function computeEffectiveWorkspaces(
   defaultCwd: string,
 ): string[] {
   const dismissedSet = new Set(state.dismissed);
+  const quickChatCwd = getQuickChatWorkspaceDir();
 
   const merged: string[] = [];
   const seen = new Set<string>();
 
   for (const cwd of state.workspaces) {
-    if (!seen.has(cwd)) {
+    if (!seen.has(cwd) && cwd !== quickChatCwd) {
       seen.add(cwd);
       merged.push(cwd);
     }
@@ -119,14 +109,14 @@ function computeEffectiveWorkspaces(
 
   for (const raw of discoveredCwds) {
     const cwd = normalizeWorkspacePath(raw);
-    if (!cwd || seen.has(cwd) || dismissedSet.has(cwd)) continue;
+    if (!cwd || cwd === quickChatCwd || seen.has(cwd) || dismissedSet.has(cwd)) continue;
     seen.add(cwd);
     merged.push(cwd);
   }
 
   if (merged.length === 0) {
     const fallback = normalizeWorkspacePath(defaultCwd);
-    if (fallback && !dismissedSet.has(fallback)) {
+    if (fallback && fallback !== quickChatCwd && !dismissedSet.has(fallback)) {
       merged.push(fallback);
     }
   }
@@ -165,7 +155,7 @@ export async function addServerWorkspace(
   return serializeFileWrite(writePath, async () => {
     const prev = await readPersistedState(readPath);
     const norm = normalizeWorkspacePath(path);
-    if (!norm) {
+    if (!norm || norm === getQuickChatWorkspaceDir()) {
       return computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
     }
     const preserved: string[] = [...prev.workspaces];
@@ -200,7 +190,7 @@ export async function removeServerWorkspace(
   return serializeFileWrite(writePath, async () => {
     const prev = await readPersistedState(readPath);
     const norm = normalizeWorkspacePath(path);
-    if (!norm) {
+    if (!norm || norm === getQuickChatWorkspaceDir()) {
       return computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
     }
     const nextState: PersistedWorkspaceState = {
@@ -264,7 +254,8 @@ export async function saveServerWorkspaces(
   const { readPath, writePath } = getWorkspacesPaths();
   return serializeFileWrite(writePath, async () => {
     const prev = await readPersistedState(readPath);
-    const saved = dedupePaths(nextPaths);
+    const quickChatCwd = getQuickChatWorkspaceDir();
+    const saved = dedupePaths(nextPaths).filter((cwd) => cwd !== quickChatCwd);
     const savedSet = new Set(saved);
 
     const dismissedSet = new Set<string>();

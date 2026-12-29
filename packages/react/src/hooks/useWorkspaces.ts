@@ -18,7 +18,7 @@ import { acpStore, findWorkspaceBySession } from '@acp-components/core';
  */
 export function useWorkspaces() {
   const workspaces = useAcpStore(
-    useShallow((s) => Array.from(s.workspaces.values())),
+    useShallow((s) => Array.from(s.workspaces.values()).filter((ws) => !ws.internal)),
   );
 
   const addWorkspace = useCallback((cwd: string) => {
@@ -33,11 +33,13 @@ export function useWorkspaces() {
     acpStore.getState().reorderWorkspaces(orderedCwds);
   }, []);
 
-  // Derive the workspace cwd holding the global active session (null if none).
+  // Derive the user-visible workspace cwd holding the global active session (null if none or internal).
   const activeWorkspaceCwd = useAcpStore(
     useShallow((s) => {
       if (!s.activeSessionId) return null;
-      return findWorkspaceBySession(s.workspaces, s.activeSessionId);
+      const cwd = findWorkspaceBySession(s.workspaces, s.activeSessionId);
+      if (!cwd || s.workspaces.get(cwd)?.internal) return null;
+      return cwd;
     }),
   );
 

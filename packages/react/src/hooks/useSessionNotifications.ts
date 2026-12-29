@@ -3,6 +3,7 @@ import { acpStore, sessionStore } from '@acp-components/core';
 import { usePlatform } from '../context/PlatformContext';
 import { useI18n } from '../i18n';
 import { sessionPrefsStore } from './useSessionPrefs';
+import { isQuickChatSessionId, quickChatStore } from './useQuickChat';
 import { sessionActivityStore } from './useSessionActivity';
 import { sessionUnreadStore } from './useSessionUnread';
 import { workbenchUiStore } from './useWorkbenchUi';
@@ -30,6 +31,9 @@ export function useSessionNotifications(): void {
     baseTitleRef.current = baseTitle;
 
     const getSessionLabel = (sid: string): string => {
+      if (isQuickChatSessionId(sid)) {
+        return isZh ? '临时会话' : 'Quick Chat';
+      }
       const custom = sessionPrefsStore.getState().titles[sid];
       if (custom) return custom;
       for (const ws of acpStore.getState().workspaces.values()) {
@@ -240,6 +244,7 @@ export function useSessionNotifications(): void {
       }
     });
     const unsubPrefs = sessionPrefsStore.subscribe(applyTitle);
+    const unsubQuickChat = quickChatStore.subscribe(applyTitle);
 
     evaluate();
 
@@ -265,6 +270,7 @@ export function useSessionNotifications(): void {
       unsubAcp();
       unsubUi();
       unsubPrefs();
+      unsubQuickChat();
       document.removeEventListener('visibilitychange', clearOnFocus);
       window.removeEventListener('focus', clearOnFocus);
       document.title = baseTitleRef.current;

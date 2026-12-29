@@ -14,6 +14,7 @@ import {
   CheckCircleFilled,
   CheckCircleOutlined,
   CheckOutlined,
+  ClearOutlined,
   CloseCircleFilled,
   CloseCircleOutlined,
   CloseOutlined,
@@ -55,6 +56,12 @@ import type {
   HostSessionSubagent,
 } from '../../context/PlatformContext';
 import { useAcpStore } from '../../hooks/useAcpStore';
+import {
+  QUICK_CHAT_DRAFT_ID,
+  clearQuickChatContextWithFeedback,
+  isQuickChatSessionId,
+  quickChatStore,
+} from '../../hooks/useQuickChat';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
 import {
@@ -594,6 +601,9 @@ const Pane = memo(function Pane({
   const isViewedStreaming = useSessionIsStreaming(viewedSessionId);
 
   const customTitle = sessionPrefsStore((s) => s.titles[sessionId] ?? null);
+  const quickChatSegments = quickChatStore((s) => s.segments);
+  const quickChatClearing = quickChatStore((s) => s.clearing);
+  const isQuickChat = isQuickChatSessionId(sessionId, quickChatSegments);
   const { sessionTitle: rawSessionTitle, supportsFork, agentId, workspaceCwd } = useAcpStore(
     useShallow((s) => {
       for (const [cwd, ws] of s.workspaces) {
@@ -610,7 +620,11 @@ const Pane = memo(function Pane({
       return { sessionTitle: null, supportsFork: false, agentId: null, workspaceCwd: null };
     }),
   );
-  const sessionTitle = customTitle || rawSessionTitle;
+  const sessionTitle = isQuickChat
+    ? isZh
+      ? '临时会话'
+      : 'Quick Chat'
+    : customTitle || rawSessionTitle;
 
   // Reset per-session mutable refs when switching parent sessions.
   useEffect(() => {
@@ -1208,6 +1222,26 @@ const Pane = memo(function Pane({
     [subagentLevels, agentId, workspaceCwd, getClient],
   );
 
+  const handleClearQuickChat = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (!isQuickChat || sessionId === QUICK_CHAT_DRAFT_ID || isStreaming || quickChatClearing) {
+        return;
+      }
+      onFocus(index);
+      const nextId = await clearQuickChatContextWithFeedback(
+        sessionId,
+        platform?.quickChat,
+        Boolean(isZh),
+      );
+      if (nextId) {
+        setSubagentPath([]);
+        setOpenPopover(null);
+      }
+    },
+    [isQuickChat, sessionId, isStreaming, quickChatClearing, onFocus, index, platform?.quickChat, isZh],
+  );
+
   const handleFork = useCallback(
     async (e: React.MouseEvent) => {
       e.stopPropagation();
@@ -1466,6 +1500,31 @@ const Pane = memo(function Pane({
           )}
 
           <div className={styles.acpSplitPaneActions}>
+            {isQuickChat && effectiveSubagentPath.length === 0 && (
+              <button
+                type="button"
+                className={styles.acpClearContextBtn}
+                disabled={isStreaming || sessionId === QUICK_CHAT_DRAFT_ID || quickChatClearing}
+                onClick={(e) => void handleClearQuickChat(e)}
+                aria-label={isZh ? '清除上下文' : 'Clear context'}
+                title={
+                  sessionId === QUICK_CHAT_DRAFT_ID
+                    ? isZh
+                      ? '当前已是全新上下文'
+                      : 'Already on a fresh context'
+                    : isStreaming
+                      ? isZh
+                        ? '等待当前回复完成后可清除上下文'
+                        : 'Wait for current reply to finish before clearing'
+                      : isZh
+                        ? '清除远程上下文（历史记录保留在当前窗口，下一条消息开启新上下文）'
+                        : 'Clear remote context (keeps history visible; next message starts a fresh session)'
+                }
+              >
+                <ClearOutlined />
+                <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
+              </button>
+            )}
             <button
               type="button"
               className={`${styles.acpSplitPaneBtn} ${styles.acpSplitPaneModeBtn}`}
@@ -1564,7 +1623,7 @@ const Pane = memo(function Pane({
                 <ShareAltOutlined />
               </button>
             )}
-            {supportsFork && effectiveSubagentPath.length === 0 && (
+            {supportsFork && !isQuickChat && effectiveSubagentPath.length === 0 && (
               <button
                 type="button"
                 className={styles.acpSplitPaneBtn}
@@ -2296,6 +2355,33 @@ export function SessionPanes({
       return;
     }
     const activeIdx = Math.min(activePaneRef.current, prev.length - 1);
+    const qcSegments = quickChatStore.getState().segments;
+    if (isQuickChatSessionId(sessionId, qcSegments)) {
+      const hasQuickChatPane = prev.some((p) => isQuickChatSessionId(p.sessionId, qcSegments));
+      if (hasQuickChatPane) {
+        // Keep every split pane showing Quick Chat synchronized across context
+        // clears (`seg-1` -> `draft:quick-chat`) and materializations (`draft:quick-chat` -> `seg-2`)
+        // so no pane remains stranded on a sealed segment.
+        let changed = false;
+        const synced = prev.map((p) => {
+          if (isQuickChatSessionId(p.sessionId, qcSegments) && p.sessionId !== sessionId) {
+            changed = true;
+            return { ...p, sessionId };
+          }
+          return p;
+        });
+        if (changed) {
+          panesRef.current = synced;
+          setPanes(synced);
+        }
+        const firstQcIdx = synced.findIndex((p) => p.sessionId === sessionId);
+        if (firstQcIdx >= 0 && firstQcIdx !== activeIdx && !isQuickChatSessionId(prev[activeIdx]?.sessionId, qcSegments)) {
+          activePaneRef.current = firstQcIdx;
+          setActivePane(firstQcIdx);
+        }
+        return;
+      }
+    }
     if (prev[activeIdx]?.sessionId === sessionId) return;
     const existingIdx = prev.findIndex((p) => p.sessionId === sessionId);
     if (existingIdx >= 0) {
