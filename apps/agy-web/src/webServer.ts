@@ -592,7 +592,9 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
               ? await Bun.file(embeddedIndex).text()
               : await readFile(join(staticDir, 'index.html'), 'utf-8').catch(() => null);
             if (rawHtml !== null) {
-              const html = renderShareShellHtml(rawHtml, share.title, share.shareId);
+              const html = renderShareShellHtml(rawHtml, share.title, share.shareId, {
+                showTitle: share.showTitle,
+              });
               return new Response(req.method === 'HEAD' ? null : html, {
                 status: 200,
                 headers: {

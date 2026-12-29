@@ -175,6 +175,7 @@ describe('In-chat share selection & ShareViewer', () => {
     expect(createMock).toHaveBeenCalledWith({
       sessionId: sid,
       title: 'Fix summary',
+      showTitle: true,
       messages: [
         { id: 'user:u1', role: 'user', text: 'Summarize the fix' },
         {
@@ -331,6 +332,7 @@ describe('In-chat share selection & ShareViewer', () => {
     await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
     expect(updateMock).toHaveBeenCalledWith(existingId, {
       title: 'Latency Report',
+      showTitle: true,
       messages: [
         { id: 'user:u1', role: 'user', text: 'Analyze scheduling latency' },
         {
@@ -434,5 +436,155 @@ describe('In-chat share selection & ShareViewer', () => {
     fireEvent.click(screen.getByRole('button', { name: /合并/ }));
     expect(screen.getAllByRole('checkbox')).toHaveLength(2);
     expect(screen.queryByRole('button', { name: /合并/ })).toBeNull();
+  });
+
+  it('toggles share title visibility off/on when creating or updating, and omits heading in ShareViewer', async () => {
+    const sid = 'sess-title-toggle-1';
+    sessionStore.getState().ensureSession(sid);
+    sessionStore.getState().addMessage(sid, {
+      id: 'a1',
+      role: 'agent',
+      timestamp: 1000,
+      parts: [{ type: 'content', content: [{ type: 'text', text: 'Standalone analysis report.' }] }],
+    });
+
+    const createMock = vi.fn(async (input) => ({
+      shareId: 'NoTitleShare1234567890',
+      sessionId: input.sessionId,
+      title: input.title,
+      ...(input.showTitle === false ? { showTitle: false } : {}),
+      createdAt: '2026-12-29T08:00:00.000Z',
+      messageCount: input.messages.length,
+    }));
+    const getMock = vi.fn(async () => ({
+      version: 1 as const,
+      shareId: 'NoTitleShare1234567890',
+      sessionId: sid,
+      title: 'Unrelated Session Topic',
+      showTitle: false,
+      createdAt: '2026-12-29T08:00:00.000Z',
+      messageCount: 1,
+      messages: [{ id: 'part:a1-0', role: 'assistant' as const, text: 'Standalone analysis report.' }],
+      selectedBlockIds: ['part:a1-0'],
+    }));
+    const updateMock = vi.fn(async (_id, input) => ({
+      shareId: 'NoTitleShare1234567890',
+      sessionId: sid,
+      title: input.title,
+      ...(input.showTitle === false ? { showTitle: false } : {}),
+      createdAt: '2026-12-29T08:00:00.000Z',
+      updatedAt: '2026-12-29T08:05:00.000Z',
+      messageCount: input.messages.length,
+    }));
+
+    const platform = makePlatform({
+      shares: {
+        create: createMock,
+        get: getMock,
+        update: updateMock,
+        list: vi.fn(async () => []),
+        remove: vi.fn(async () => true),
+      },
+    });
+
+    const { unmount } = render(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView
+              sessionId={sid}
+              sessionTitleOverride="Unrelated Session Topic"
+              showHeader={false}
+              showRuntimeBars={false}
+              shareMode={true}
+            />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    const toggle = screen.getByRole('switch', { name: '显示标题' });
+    const titleInput = screen.getByLabelText('分享标题') as HTMLInputElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(titleInput.disabled).toBe(false);
+    expect(titleInput.value).toBe('Unrelated Session Topic');
+
+    // Turn off title display
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(titleInput.disabled).toBe(true);
+    expect(titleInput.value).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: /生成分享链接/ }));
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+    expect(createMock.mock.calls[0][0].showTitle).toBe(false);
+    expect(createMock.mock.calls[0][0].title).toBe('Unrelated Session Topic');
+
+    // Existing shares popover indicates hidden title
+    fireEvent.click(screen.getByRole('button', { name: /已分享 \(1\)/ }));
+    expect(screen.getByText('无标题')).toBeTruthy();
+
+    // Toggling back on after returning to selection preserves the original title input
+    fireEvent.click(screen.getByRole('button', { name: '继续选择' }));
+    fireEvent.click(screen.getByRole('switch', { name: '显示标题' }));
+    expect((screen.getByLabelText('分享标题') as HTMLInputElement).value).toBe(
+      'Unrelated Session Topic',
+    );
+    unmount();
+
+    // Editing an existing share with showTitle: false restores toggle state as off, and toggling on updates it
+    render(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView
+              sessionId={sid}
+              sessionTitleOverride="Unrelated Session Topic"
+              showHeader={false}
+              showRuntimeBars={false}
+              shareMode={true}
+              editingShareId="NoTitleShare1234567890"
+            />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    await waitFor(() => expect(getMock).toHaveBeenCalledWith('NoTitleShare1234567890'));
+    const editToggle = screen.getByRole('switch', { name: '显示标题' });
+    await waitFor(() => expect(editToggle.getAttribute('aria-checked')).toBe('false'));
+
+    fireEvent.click(editToggle);
+    expect(editToggle.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: /更新分享/ }));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
+    expect(updateMock.mock.calls[0][1].showTitle).toBe(true);
+    cleanup();
+
+    // ShareViewer omits <h1> and uses neutral document.title & download filename when showTitle === false
+    const hiddenTitleSnapshot: HostSessionShareSnapshot = {
+      version: 1,
+      shareId: 'NoTitleShare1234567890',
+      title: 'Unrelated Session Topic',
+      showTitle: false,
+      createdAt: '2026-12-29T08:00:00.000Z',
+      messageCount: 1,
+      messages: [{ id: 'part:a1-0', role: 'assistant', text: 'Standalone analysis report.' }],
+    };
+
+    render(
+      <ShareViewer
+        shareId={hiddenTitleSnapshot.shareId}
+        initialSnapshot={hiddenTitleSnapshot}
+      />,
+    );
+
+    expect(screen.queryByRole('heading', { level: 1 })).toBeNull();
+    expect(screen.queryByText('Unrelated Session Topic')).toBeNull();
+    expect(screen.getByText('Standalone analysis report.')).toBeTruthy();
+    expect(document.title).not.toBe('Unrelated Session Topic');
+
+    const downloadLink = screen.getByRole('link', { name: /下载 Markdown|Download \.md/i });
+    expect(downloadLink.getAttribute('download')).toBe('conversation.md');
   });
 });

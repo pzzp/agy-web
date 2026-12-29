@@ -34,6 +34,13 @@
   border-bottom: 1px solid var(--acp-color-border-subtle);
 }
 
+.acp-share-page-doc-head-no-title {
+  justify-content: flex-end;
+  padding-bottom: 0;
+  border-bottom: none;
+  margin-bottom: -10px;
+}
+
 .acp-share-page-doc-title {
   flex: 1 1 240px;
   min-width: 0;

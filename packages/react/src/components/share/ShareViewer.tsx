@@ -67,9 +67,13 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
   }, [setTheme]);
 
   useEffect(() => {
+    const fallbackDocTitle = isZh ? '分享内容' : 'Shared Content';
     if (initialSnapshot) {
-      if (initialSnapshot.title && typeof document !== 'undefined') {
-        document.title = initialSnapshot.title;
+      if (typeof document !== 'undefined') {
+        document.title =
+          initialSnapshot.showTitle !== false && initialSnapshot.title
+            ? initialSnapshot.title
+            : fallbackDocTitle;
       }
       return;
     }
@@ -87,8 +91,9 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
       .then((data) => {
         if (cancelled) return;
         setSnapshot(data);
-        if (data.title && typeof document !== 'undefined') {
-          document.title = data.title;
+        if (typeof document !== 'undefined') {
+          document.title =
+            data.showTitle !== false && data.title ? data.title : fallbackDocTitle;
         }
       })
       .catch((err) => {
@@ -101,7 +106,7 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
     return () => {
       cancelled = true;
     };
-  }, [shareId, initialSnapshot]);
+  }, [shareId, initialSnapshot, isZh]);
 
   const navGroups = useMemo(() => {
     if (!snapshot || snapshot.messages.length < 2) return [];
@@ -202,14 +207,17 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
     return `./${encodeURIComponent(shareId)}.md?download=1`;
   }, [shareId]);
 
+  const showTitle = snapshot?.showTitle !== false;
+
   const markdownDownloadFilename = useMemo(() => {
-    const raw = (snapshot?.title || 'conversation')
+    const sourceTitle = showTitle ? snapshot?.title || '' : '';
+    const raw = (sourceTitle || 'conversation')
       .replace(/[/\\?%*:|"<>]/g, '-')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 100);
     return `${raw || 'conversation'}.md`;
-  }, [snapshot?.title]);
+  }, [showTitle, snapshot?.title]);
 
   return (
     <PlatformContext.Provider value={sharePlatform}>
@@ -236,8 +244,12 @@ export function ShareViewer({ shareId, initialSnapshot = null }: ShareViewerProp
                 </div>
               ) : (
                 <main className={styles.acpSharePageArticle}>
-                  <header className={styles.acpSharePageDocHead}>
-                    <h1 className={styles.acpSharePageDocTitle}>{snapshot.title}</h1>
+                  <header
+                    className={`${styles.acpSharePageDocHead}${
+                      showTitle ? '' : ` ${styles.acpSharePageDocHeadNoTitle}`
+                    }`}
+                  >
+                    {showTitle && <h1 className={styles.acpSharePageDocTitle}>{snapshot.title}</h1>}
                     <a
                       href={markdownDownloadUrl}
                       download={markdownDownloadFilename}

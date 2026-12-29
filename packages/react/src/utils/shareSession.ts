@@ -922,7 +922,10 @@ export function buildSharedMessagesFromBlocks(
 
 /** Render a public share snapshot as plain Markdown (for Copy Markdown on the read-only page). */
 export function buildSharedSnapshotMarkdown(snapshot: HostSessionShareSnapshot): string {
-  const lines: string[] = [`# ${snapshot.title}`, ''];
+  const lines: string[] = [];
+  if (snapshot.showTitle !== false && snapshot.title) {
+    lines.push(`# ${snapshot.title}`, '');
+  }
   if (snapshot.createdAt) {
     lines.push(`- Shared At: ${snapshot.createdAt}`, '');
   }

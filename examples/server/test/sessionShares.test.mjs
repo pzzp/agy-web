@@ -545,3 +545,161 @@ test('share Markdown export, image endpoints, hidden shell hint, and Accept nego
     }
   });
 });
+
+test('sessionShares showTitle: false omits title from public snapshot, Markdown, download filename, and HTML shell, and toggles cleanly on update', async () => {
+  await withTempSharesDir(async (dir) => {
+    const browserBridge = new BrowserBridge();
+    const watchPool = createWorkspaceWatchPool();
+    const handler = createApiHandler({
+      serviceName: 'agy-web',
+      mode: 'embedded',
+      buildInfo: {
+        version: '0.1.0',
+        commit: 'test',
+        buildDate: '',
+        compiled: false,
+        runtime: 'node',
+        platform: 'linux/x64',
+      },
+      defaultCwd: dir,
+      getAgyBin: () => 'agy',
+      setAgyBin: () => {},
+      daemon: {
+        queryHealth: async () => ({ reachable: true, agentPid: null }),
+        queryActiveSessionState: async () => ({
+          agentPid: null,
+          agentStartedAtMs: null,
+          activePromptIds: [],
+          pendingPermissionIds: [],
+        }),
+        discoverSessionCwds: async () => [],
+        triggerBackgroundCwdsRefresh: () => {},
+        notifyActivityRefresh: () => {},
+        notifyDismissSubagent: async () => {},
+        notifyDismissSchedule: async () => {},
+        reloadAgent: async () => true,
+      },
+      browserBridge,
+      watchPool,
+      extensionZipPath: null,
+      serveFile: serveNodeDiskFile,
+    });
+
+    try {
+      const createUrl = new URL('http://127.0.0.1:31004/api/shares');
+      const createRes = await handler(
+        new Request(createUrl, {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:31004',
+            origin: 'http://127.0.0.1:31004',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            sessionId: 'sess-notitle',
+            title: 'Unrelated Session Heading',
+            showTitle: false,
+            messages: [{ id: 'm1', role: 'assistant', text: '## DeepGEMM Notes\n\nStandalone content.' }],
+          }),
+        }),
+        createUrl,
+        '127.0.0.1',
+      );
+      assert.equal(createRes?.status, 201);
+      const { share } = await createRes.json();
+      assert.equal(share.title, 'Unrelated Session Heading');
+      assert.equal(share.showTitle, false);
+
+      // Authenticated list & detail preserve owner title + showTitle: false
+      const listUrl = new URL('http://127.0.0.1:31004/api/shares?sessionId=sess-notitle');
+      const listBody = await (await handler(new Request(listUrl), listUrl, '127.0.0.1')).json();
+      assert.equal(listBody.shares[0].showTitle, false);
+      assert.equal(listBody.shares[0].title, 'Unrelated Session Heading');
+
+      const detailUrl = new URL(`http://127.0.0.1:31004/api/shares/${share.shareId}`);
+      const detailBody = await (await handler(new Request(detailUrl), detailUrl, '127.0.0.1')).json();
+      assert.equal(detailBody.share.showTitle, false);
+      assert.equal(detailBody.share.title, 'Unrelated Session Heading');
+
+      // Public snapshot strips the hidden session title
+      const snapUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}/snapshot.json`);
+      const snap = await (await handler(new Request(snapUrl), snapUrl, '127.0.0.1')).json();
+      assert.equal(snap.showTitle, false);
+      assert.equal(snap.title, '');
+
+      // Public Markdown starts directly with message content, with no # title heading
+      const mdUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}.md`);
+      const mdText = await (await handler(new Request(mdUrl), mdUrl, '127.0.0.1')).text();
+      assert.equal(mdText.startsWith('## DeepGEMM Notes'), true);
+      assert.equal(mdText.includes('Unrelated Session Heading'), false);
+      assert.equal(mdText.includes('# Shared Conversation'), false);
+
+      // Download filename falls back to conversation.md instead of leaking hidden title
+      const dlUrl = new URL(`http://127.0.0.1:31004/share/${share.shareId}.md?download=1`);
+      const dlRes = await handler(new Request(dlUrl), dlUrl, '127.0.0.1');
+      assert.equal(
+        dlRes?.headers.get('content-disposition'),
+        'attachment; filename="conversation.md"; filename*=UTF-8\'\'conversation.md',
+      );
+
+      // HTML shell uses neutral <title> and omits <h1> in hidden hint
+      const rawHtml =
+        '<!doctype html><html><head><title>AGY Web</title></head><body><div id="root"></div></body></html>';
+      const shell = renderShareShellHtml(rawHtml, 'Unrelated Session Heading', share.shareId, {
+        showTitle: false,
+      });
+      assert.equal(shell.includes('<title>Shared Conversation</title>'), true);
+      assert.equal(shell.includes('<h1>'), false);
+      assert.equal(shell.includes('Unrelated Session Heading'), false);
+
+      // Updating without specifying showTitle preserves showTitle: false
+      const keepHiddenRes = await handler(
+        new Request(detailUrl, {
+          method: 'PUT',
+          headers: {
+            host: '127.0.0.1:31004',
+            origin: 'http://127.0.0.1:31004',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            messages: [{ id: 'm1', role: 'assistant', text: 'Updated standalone content.' }],
+          }),
+        }),
+        detailUrl,
+        '127.0.0.1',
+      );
+      assert.equal(keepHiddenRes?.status, 200);
+      assert.equal((await keepHiddenRes.json()).share.showTitle, false);
+
+      // Updating with showTitle: true restores title display across snapshot and Markdown
+      const restoreTitleRes = await handler(
+        new Request(detailUrl, {
+          method: 'PUT',
+          headers: {
+            host: '127.0.0.1:31004',
+            origin: 'http://127.0.0.1:31004',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            title: 'DeepGEMM Notes',
+            showTitle: true,
+            messages: [{ id: 'm1', role: 'assistant', text: 'Updated standalone content.' }],
+          }),
+        }),
+        detailUrl,
+        '127.0.0.1',
+      );
+      assert.equal(restoreTitleRes?.status, 200);
+      const restoredShare = (await restoreTitleRes.json()).share;
+      assert.equal('showTitle' in restoredShare, false);
+      const restoredSnap = await (await handler(new Request(snapUrl), snapUrl, '127.0.0.1')).json();
+      assert.equal(restoredSnap.title, 'DeepGEMM Notes');
+      assert.equal('showTitle' in restoredSnap, false);
+      const restoredMd = await (await handler(new Request(mdUrl), mdUrl, '127.0.0.1')).text();
+      assert.equal(restoredMd.startsWith('# DeepGEMM Notes\n\nUpdated standalone content.'), true);
+    } finally {
+      watchPool.shutdown();
+      browserBridge.shutdown();
+    }
+  });
+});

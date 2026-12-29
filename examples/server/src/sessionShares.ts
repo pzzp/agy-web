@@ -30,6 +30,8 @@ export interface SessionShareSummary {
   shareId: string;
   sessionId: string;
   title: string;
+  /** When false, the title is omitted from the public share page and Markdown export. Defaults to true. */
+  showTitle?: boolean;
   createdAt: string;
   updatedAt?: string;
   messageCount: number;
@@ -46,6 +48,7 @@ export interface PublicSessionShareSnapshot {
   version: 1;
   shareId: string;
   title: string;
+  showTitle?: boolean;
   createdAt: string;
   updatedAt?: string;
   messageCount: number;
@@ -55,12 +58,14 @@ export interface PublicSessionShareSnapshot {
 export interface CreateSessionShareInput {
   sessionId: string;
   title: string;
+  showTitle?: boolean;
   messages: SharedMessage[];
   selectedBlockIds?: string[];
 }
 
 export interface UpdateSessionShareInput {
   title?: string;
+  showTitle?: boolean;
   messages: SharedMessage[];
   selectedBlockIds?: string[];
 }
@@ -236,6 +241,7 @@ async function readIndexFile(): Promise<SessionShareSummary[]> {
         shareId: rec.shareId,
         sessionId: rec.sessionId,
         title: rec.title,
+        ...(rec.showTitle === false ? { showTitle: false } : {}),
         createdAt: rec.createdAt,
         ...(typeof rec.updatedAt === 'string' ? { updatedAt: rec.updatedAt } : {}),
         messageCount: rec.messageCount,
@@ -259,6 +265,7 @@ export async function createSessionShare(
   const title =
     (typeof input.title === 'string' ? input.title.trim() : '').slice(0, MAX_TITLE_CHARS) ||
     'Shared Conversation';
+  const showTitle = input.showTitle !== false;
   const selectedBlockIds = sanitizeSelectedBlockIds(input.selectedBlockIds);
 
   const shareId = randomBytes(18).toString('base64url');
@@ -267,6 +274,7 @@ export async function createSessionShare(
     shareId,
     sessionId,
     title,
+    ...(showTitle ? {} : { showTitle: false }),
     createdAt,
     messageCount: messages.length,
   };
@@ -305,6 +313,7 @@ export async function getSessionShareDetail(
       shareId,
       sessionId: parsed.sessionId,
       title: typeof parsed.title === 'string' ? parsed.title : 'Shared Conversation',
+      ...(parsed.showTitle === false ? { showTitle: false } : {}),
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
       ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
       messageCount:
@@ -335,6 +344,8 @@ export async function updateSessionShare(
     const title =
       (typeof input.title === 'string' ? input.title.trim() : '').slice(0, MAX_TITLE_CHARS) ||
       existing.title;
+    const showTitle =
+      typeof input.showTitle === 'boolean' ? input.showTitle : existing.showTitle !== false;
     const selectedBlockIds = sanitizeSelectedBlockIds(input.selectedBlockIds);
     const updatedAt = new Date().toISOString();
 
@@ -342,6 +353,7 @@ export async function updateSessionShare(
       shareId,
       sessionId: existing.sessionId,
       title,
+      ...(showTitle ? {} : { showTitle: false }),
       createdAt: existing.createdAt,
       updatedAt,
       messageCount: messages.length,
@@ -383,8 +395,16 @@ function escapeHtmlText(text: string): string {
  *   `#root` so browsers render zero flicker before JS mounts while non-JS agents and HTML
  *   extractors immediately discover `./<shareId>.md`.
  */
-export function renderShareShellHtml(rawHtml: string, title: string, shareId?: string): string {
-  const safeTitle = escapeHtmlText(title.trim() || 'Shared Conversation');
+export function renderShareShellHtml(
+  rawHtml: string,
+  title: string,
+  shareId?: string,
+  options?: { showTitle?: boolean },
+): string {
+  const showTitle = options?.showTitle !== false;
+  const safeTitle = escapeHtmlText(
+    (showTitle ? title.trim() : '') || 'Shared Conversation',
+  );
   let out = rawHtml
     .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`)
     .replace(/<meta\s+name=["']description["'][^>]*>\s*/i, '');
@@ -397,8 +417,9 @@ export function renderShareShellHtml(rawHtml: string, title: string, shareId?: s
       `<style>.share-md-hint{display:none}</style>`;
     out = out.replace(/<\/head>/i, () => `${headTags}</head>`);
 
+    const headingHtml = showTitle ? `<h1>${safeTitle}</h1>` : '';
     const rootHint =
-      `<div id="root"><main class="share-md-hint"><h1>${safeTitle}</h1>` +
+      `<div id="root"><main class="share-md-hint">${headingHtml}` +
       `<p>This shared conversation is rendered client-side. Fetch the plain Markdown version directly at ` +
       `<a href="${mdHref}">${mdHref}</a> (append <code>.md</code> to this URL) instead of parsing HTML.</p>` +
       `</main></div>`;
@@ -505,9 +526,11 @@ export function renderShareMarkdown(
   options?: RenderShareMarkdownOptions,
 ): string {
   const lines: string[] = [];
-  const title = (snapshot.title || 'Shared Conversation').replace(/[\r\n]+/g, ' ').trim();
-  lines.push(`# ${title}`);
-  lines.push('');
+  if (snapshot.showTitle !== false) {
+    const title = (snapshot.title || 'Shared Conversation').replace(/[\r\n]+/g, ' ').trim();
+    lines.push(`# ${title}`);
+    lines.push('');
+  }
 
   let hasUser = false;
   let hasAssistant = false;
@@ -614,10 +637,16 @@ export async function getPublicSessionShare(
     const raw = await readFile(getSnapshotPath(shareId), 'utf-8');
     const parsed = JSON.parse(raw) as Partial<SessionShareSnapshot>;
     if (!parsed || !Array.isArray(parsed.messages)) return null;
+    const showTitle = parsed.showTitle !== false;
     return {
       version: 1,
       shareId,
-      title: typeof parsed.title === 'string' ? parsed.title : 'Shared Conversation',
+      title: showTitle
+        ? typeof parsed.title === 'string'
+          ? parsed.title
+          : 'Shared Conversation'
+        : '',
+      ...(showTitle ? {} : { showTitle: false }),
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
       ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
       messageCount:

@@ -12,6 +12,8 @@ import {
   DownOutlined,
   EditOutlined,
   ExportOutlined,
+  EyeInvisibleOutlined,
+  EyeOutlined,
   FileTextOutlined,
   FolderOutlined,
   HistoryOutlined,
@@ -2784,6 +2786,7 @@ export function ChatView({
   const shareBlockSplitsRef = useRef(shareBlockSplits);
   shareBlockSplitsRef.current = shareBlockSplits;
   const [shareTitle, setShareTitle] = useState('');
+  const [shareShowTitle, setShareShowTitle] = useState(true);
   const [creatingShare, setCreatingShare] = useState(false);
   const [createdShare, setCreatedShare] = useState<HostSessionShareSummary | null>(null);
   const [lastShareAction, setLastShareAction] = useState<'created' | 'updated'>('created');
@@ -2942,6 +2945,7 @@ export function ChatView({
       setShareTitle(
         (sessionTitleRef.current || '').trim() || (isZh ? '共享会话' : 'Shared Conversation'),
       );
+      setShareShowTitle(true);
       return;
     }
 
@@ -2964,6 +2968,7 @@ export function ChatView({
           return;
         }
         setShareTitle(detail.title);
+        setShareShowTitle(detail.showTitle !== false);
         const restoredList =
           detail.selectedBlockIds && detail.selectedBlockIds.length > 0
             ? detail.selectedBlockIds
@@ -3204,12 +3209,14 @@ export function ChatView({
       const summary = isUpdating
         ? await platform.shares.update!(activeEditingShareId!, {
             title: resolvedTitle,
+            showTitle: shareShowTitle,
             messages: selectedSharePayload,
             selectedBlockIds: orderedSelectedShareBlockIds,
           })
         : await platform.shares.create({
             sessionId,
             title: resolvedTitle,
+            showTitle: shareShowTitle,
             messages: selectedSharePayload,
             selectedBlockIds: orderedSelectedShareBlockIds,
           });
@@ -3258,6 +3265,7 @@ export function ChatView({
     selectedSharePayload,
     orderedSelectedShareBlockIds,
     shareTitle,
+    shareShowTitle,
     activeEditingShareId,
     isZh,
   ]);
@@ -3968,6 +3976,12 @@ export function ChatView({
                                         ? `${item.messageCount} 条`
                                         : `${item.messageCount} msg`}
                                     </span>
+                                    {item.showTitle === false && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{isZh ? '无标题' : 'No title'}</span>
+                                      </>
+                                    )}
                                   </div>
                                 </div>
                                 <div className={styles.acpShareHistoryActions}>
@@ -4301,12 +4315,42 @@ export function ChatView({
               <div className={styles.acpShareActionBar}>
                 <div className={styles.acpShareActionLeft}>
                   <ShareAltOutlined className={styles.acpShareActionIcon} />
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={shareShowTitle}
+                    className={`${styles.acpShareTitleToggle}${
+                      shareShowTitle ? ` ${styles.acpShareTitleToggleActive}` : ''
+                    }`}
+                    onClick={() => setShareShowTitle((v) => !v)}
+                    title={
+                      isZh
+                        ? '控制分享页面与 Markdown 是否显示标题'
+                        : 'Toggle title visibility on shared page and Markdown'
+                    }
+                  >
+                    {shareShowTitle ? (
+                      <EyeOutlined aria-hidden="true" />
+                    ) : (
+                      <EyeInvisibleOutlined aria-hidden="true" />
+                    )}
+                    <span>{isZh ? '显示标题' : 'Show title'}</span>
+                  </button>
                   <input
                     type="text"
                     className={styles.acpShareTitleInput}
-                    value={shareTitle}
+                    value={shareShowTitle ? shareTitle : ''}
                     onChange={(e) => setShareTitle(e.target.value)}
-                    placeholder={isZh ? '输入分享标题…' : 'Share title…'}
+                    disabled={!shareShowTitle}
+                    placeholder={
+                      shareShowTitle
+                        ? isZh
+                          ? '输入分享标题…'
+                          : 'Share title…'
+                        : isZh
+                          ? '分享页不显示标题'
+                          : 'Title hidden on shared page'
+                    }
                     maxLength={240}
                     aria-label={isZh ? '分享标题' : 'Share title'}
                   />

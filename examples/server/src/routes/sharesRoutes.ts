@@ -74,7 +74,9 @@ export async function handleSharesRoutes(
       'X-Content-Type-Options': 'nosniff',
     };
     if (isDownload) {
-      headers['Content-Disposition'] = buildMarkdownDownloadDisposition(snapshot.title);
+      headers['Content-Disposition'] = buildMarkdownDownloadDisposition(
+        snapshot.showTitle === false ? '' : snapshot.title,
+      );
     }
     return new Response(req.method === 'HEAD' ? null : markdown, {
       status: 200,
@@ -154,11 +156,13 @@ export async function handleSharesRoutes(
       const body = ((await readJsonBody(req, MAX_SHARE_PAYLOAD_BYTES)) ?? {}) as {
         sessionId?: unknown;
         title?: unknown;
+        showTitle?: unknown;
         messages?: unknown;
         selectedBlockIds?: unknown;
       };
       const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
       const title = typeof body.title === 'string' ? body.title : '';
+      const showTitle = typeof body.showTitle === 'boolean' ? body.showTitle : undefined;
       const messages = Array.isArray(body.messages) ? (body.messages as SharedMessage[]) : [];
       const selectedBlockIds = Array.isArray(body.selectedBlockIds)
         ? (body.selectedBlockIds as string[])
@@ -166,7 +170,13 @@ export async function handleSharesRoutes(
       if (!sessionId || messages.length === 0) {
         return jsonRes({ error: 'Expected { sessionId: string, title: string, messages: [...] }' }, 400);
       }
-      const share = await createSessionShare({ sessionId, title, messages, selectedBlockIds });
+      const share = await createSessionShare({
+        sessionId,
+        title,
+        showTitle,
+        messages,
+        selectedBlockIds,
+      });
       return jsonRes({ share }, 201, true);
     } catch (err) {
       return errorRes(err, 'Failed to create session share');
@@ -192,10 +202,12 @@ export async function handleSharesRoutes(
       try {
         const body = ((await readJsonBody(req, MAX_SHARE_PAYLOAD_BYTES)) ?? {}) as {
           title?: unknown;
+          showTitle?: unknown;
           messages?: unknown;
           selectedBlockIds?: unknown;
         };
         const title = typeof body.title === 'string' ? body.title : undefined;
+        const showTitle = typeof body.showTitle === 'boolean' ? body.showTitle : undefined;
         const messages = Array.isArray(body.messages) ? (body.messages as SharedMessage[]) : [];
         const selectedBlockIds = Array.isArray(body.selectedBlockIds)
           ? (body.selectedBlockIds as string[])
@@ -203,7 +215,12 @@ export async function handleSharesRoutes(
         if (messages.length === 0) {
           return jsonRes({ error: 'Expected { title?: string, messages: [...] }' }, 400);
         }
-        const share = await updateSessionShare(shareId, { title, messages, selectedBlockIds });
+        const share = await updateSessionShare(shareId, {
+          title,
+          showTitle,
+          messages,
+          selectedBlockIds,
+        });
         if (!share) return jsonRes({ error: 'Share not found' }, 404, true);
         return jsonRes({ share }, 200, true);
       } catch (err) {
