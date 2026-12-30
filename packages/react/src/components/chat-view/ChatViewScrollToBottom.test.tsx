@@ -19,11 +19,17 @@ interface MockVirtuosoHarness {
   atBottomStateChange?: (atBottom: boolean) => void;
   totalListHeightChanged?: (height: number) => void;
   scrollToIndex: ReturnType<typeof vi.fn>;
+  lastRestoreStateFrom?: { ranges: Array<{ startIndex: number; endIndex: number; size: number }>; scrollTop: number };
+  lastInitialTopMostItemIndex?: unknown;
+  getStateResult?: { ranges: Array<{ startIndex: number; endIndex: number; size: number }>; scrollTop: number } | null;
 }
 
 const mockHarness: MockVirtuosoHarness = {
   scroller: null,
   scrollToIndex: vi.fn(),
+  lastRestoreStateFrom: undefined,
+  lastInitialTopMostItemIndex: undefined,
+  getStateResult: null,
 };
 
 vi.mock('react-virtuoso', () => ({
@@ -37,6 +43,9 @@ vi.mock('react-virtuoso', () => ({
       totalListHeightChanged,
       context,
       components,
+      style,
+      restoreStateFrom,
+      initialTopMostItemIndex,
     }: {
       data: unknown[];
       itemContent: (index: number, item: unknown) => React.ReactNode;
@@ -46,18 +55,29 @@ vi.mock('react-virtuoso', () => ({
       totalListHeightChanged?: (height: number) => void;
       context?: unknown;
       components?: { Header?: React.ComponentType<{ context?: unknown }> };
+      style?: React.CSSProperties;
+      restoreStateFrom?: { ranges: Array<{ startIndex: number; endIndex: number; size: number }>; scrollTop: number };
+      initialTopMostItemIndex?: unknown;
     },
     ref,
   ) {
     mockHarness.atBottomStateChange = atBottomStateChange;
     mockHarness.totalListHeightChanged = totalListHeightChanged;
+    mockHarness.lastRestoreStateFrom = restoreStateFrom;
+    mockHarness.lastInitialTopMostItemIndex = initialTopMostItemIndex;
     useImperativeHandle(ref, () => ({
       scrollToIndex: mockHarness.scrollToIndex,
+      getState: (cb: (state: { ranges: Array<{ startIndex: number; endIndex: number; size: number }>; scrollTop: number }) => void) => {
+        if (mockHarness.getStateResult) {
+          cb(mockHarness.getStateResult);
+        }
+      },
     }));
     const Header = components?.Header;
     return (
       <div
         data-testid="mock-virtuoso-scroller"
+        style={style}
         ref={(node) => {
           mockHarness.scroller = node;
           scrollerRef?.(node);
@@ -182,6 +202,9 @@ describe('ChatView scroll-to-bottom button', () => {
     mockHarness.atBottomStateChange = undefined;
     mockHarness.totalListHeightChanged = undefined;
     mockHarness.scrollToIndex = vi.fn();
+    mockHarness.lastRestoreStateFrom = undefined;
+    mockHarness.lastInitialTopMostItemIndex = undefined;
+    mockHarness.getStateResult = null;
 
     sessionStore.setState({ sessions: new Map() });
     acpStore.setState({
@@ -689,5 +712,232 @@ describe('ChatView scroll-to-bottom button', () => {
       await Promise.resolve();
     });
     expect(screen.queryByRole('button', { name: /系统规则与提示词/ })).toBeNull();
+  });
+
+  it('does not drift upward across repeated session round-trips and reuses exact Virtuoso snapshot when width matches', () => {
+    const sidA = 'sess-roundtrip-a';
+    const sidB = 'sess-roundtrip-b';
+    seedSession(sidA);
+    seedSession(sidB);
+
+    const { rerender } = render(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-rt" sessionId={sidA} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    const scroller1 = mockHarness.scroller!;
+    const geom1 = configureScrollerGeometry(scroller1, {
+      scrollHeight: 4000,
+      clientHeight: 600,
+      scrollTop: 3400,
+    });
+    fireEvent.scroll(scroller1);
+
+    // User scrolls up to scrollTop=1234 with measured Virtuoso ranges
+    mockHarness.getStateResult = {
+      ranges: [{ startIndex: 0, endIndex: 0, size: 3900 }],
+      scrollTop: 1234,
+    };
+    fireEvent.wheel(scroller1, { deltaY: -180 });
+    geom1.setScrollTop(1234);
+    fireEvent.scroll(scroller1);
+
+    const initialSaved = getSessionScrollState(`pane-rt:${sidA}`);
+    expect(initialSaved?.mode).toBe('scrolled');
+    if (initialSaved?.mode === 'scrolled') {
+      expect(initialSaved.virtuosoSnapshot?.scrollTop).toBe(1234);
+    }
+
+    // Switch A -> B -> A five times while simulating non-user layout growth &
+    // stray scroll / totalListHeightChanged callbacks after each return.
+    for (let round = 0; round < 5; round++) {
+      rerender(
+        <PlatformContext.Provider value={makePlatform()}>
+          <I18nProvider defaultLocale="en-US">
+            <AcpContext.Provider value={makeAcpContext()}>
+              <ChatView paneId="pane-rt" sessionId={sidB} />
+            </AcpContext.Provider>
+          </I18nProvider>
+        </PlatformContext.Provider>,
+      );
+
+      rerender(
+        <PlatformContext.Provider value={makePlatform()}>
+          <I18nProvider defaultLocale="en-US">
+            <AcpContext.Provider value={makeAcpContext()}>
+              <ChatView paneId="pane-rt" sessionId={sidA} />
+            </AcpContext.Provider>
+          </I18nProvider>
+        </PlatformContext.Provider>,
+      );
+
+      // Same-width return reuses exact Virtuoso StateSnapshot directly
+      expect(mockHarness.lastRestoreStateFrom).toEqual({
+        ranges: [{ startIndex: 0, endIndex: 0, size: 3900 }],
+        scrollTop: 1234,
+      });
+      expect(mockHarness.lastInitialTopMostItemIndex).toBeUndefined();
+
+      // Simulate non-user scroll/layout shift (e.g. Virtuoso measuring earlier items)
+      const returnedScroller = mockHarness.scroller!;
+      const geomRet = configureScrollerGeometry(returnedScroller, {
+        scrollHeight: 4200 + round * 100,
+        clientHeight: 600,
+        scrollTop: 900 - round * 80,
+      });
+      act(() => {
+        mockHarness.totalListHeightChanged?.(4200 + round * 100);
+        mockHarness.atBottomStateChange?.(false);
+      });
+      geomRet.setScrollTop(800 - round * 80);
+      fireEvent.scroll(returnedScroller);
+
+      // Saved anchor & snapshot must remain bit-for-bit unchanged (zero drift)
+      const afterSaved = getSessionScrollState(`pane-rt:${sidA}`);
+      expect(afterSaved).toEqual(initialSaved);
+    }
+  });
+
+  it('masks Virtuoso initial mount cycle at opacity 0 and reveals cleanly once settled', () => {
+    const sidA = 'sess-reveal-a';
+    const sidB = 'sess-reveal-b';
+    seedSession(sidA);
+    seedSession(sidB);
+
+    const { rerender } = render(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-reveal" sessionId={sidA} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    // Give the next mounted scroller real non-zero viewport geometry
+    const protoSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.getAttribute('data-testid') === 'mock-virtuoso-scroller') {
+          return {
+            top: 0,
+            bottom: 600,
+            left: 0,
+            right: 800,
+            width: 800,
+            height: 600,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return {
+          top: 0,
+          bottom: 0,
+          left: 0,
+          right: 0,
+          width: 0,
+          height: 0,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      });
+
+    rerender(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-reveal" sessionId={sidB} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    // Hidden during initial Virtuoso mount settle frames so je(4) blank frames cannot flash
+    const scrollerB = mockHarness.scroller!;
+    expect(scrollerB.style.opacity).toBe('0');
+
+    // Once animation frames complete, list reveals cleanly to visible (no opacity: 0)
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(scrollerB.style.opacity).toBe('');
+    protoSpy.mockRestore();
+  });
+
+  it('caches internal events and systemPromptAppend per session so switching back avoids header pop-in', async () => {
+    vi.useRealTimers();
+    const sidA = 'sess-cache-a';
+    const sidB = 'sess-cache-b';
+    seedSession(sidA);
+    seedSession(sidB);
+
+    const deferred: {
+      resolve: ((val: { events: []; rules: []; systemPromptAppend: string }) => void) | null;
+    } = { resolve: null };
+    let fetchCountA = 0;
+    const platform: Platform = {
+      ...makePlatform(),
+      system: { getLocale: () => 'zh-CN' },
+      sessionInspector: {
+        getRuntime: vi.fn(async () => ({ subagents: [], tasks: [] })),
+        getInternalEvents: vi.fn(async (sid: string) => {
+          if (sid === sidA) {
+            fetchCountA += 1;
+            if (fetchCountA === 1) {
+              return { events: [], rules: [], systemPromptAppend: 'Cached web prompt' };
+            }
+            return new Promise<{ events: []; rules: []; systemPromptAppend: string }>((resolve) => {
+              deferred.resolve = resolve;
+            });
+          }
+          return { events: [], rules: [], systemPromptAppend: null };
+        }),
+      },
+    };
+
+    const { rerender } = render(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView sessionId={sidA} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    expect(await screen.findByRole('button', { name: /系统规则与提示词 \(1\)/ })).toBeTruthy();
+
+    // Switch to B (no rules)
+    rerender(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView sessionId={sidB} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    expect(screen.queryByRole('button', { name: /系统规则与提示词/ })).toBeNull();
+
+    // Switch back to A: header must render synchronously from cache BEFORE fetch resolves
+    rerender(
+      <PlatformContext.Provider value={platform}>
+        <I18nProvider defaultLocale="zh-CN">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView sessionId={sidA} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+    expect(screen.getByRole('button', { name: /系统规则与提示词 \(1\)/ })).toBeTruthy();
+
+    deferred.resolve?.({ events: [], rules: [], systemPromptAppend: 'Cached web prompt' });
   });
 });
