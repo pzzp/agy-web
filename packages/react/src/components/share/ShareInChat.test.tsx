@@ -13,24 +13,6 @@ import { I18nProvider } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
 import { ShareViewer } from './ShareViewer';
 
-vi.mock('react-virtuoso', () => ({
-  Virtuoso: ({
-    data,
-    itemContent,
-    firstItemIndex = 0,
-  }: {
-    data: unknown[];
-    itemContent: (index: number, item: unknown) => React.ReactNode;
-    firstItemIndex?: number;
-  }) => (
-    <div data-testid="mock-virtuoso">
-      {data.map((item, idx) => (
-        <div key={idx}>{itemContent(firstItemIndex + idx, item)}</div>
-      ))}
-    </div>
-  ),
-}));
-
 function makePlatform(overrides?: Partial<Platform>): Platform {
   return {
     platform: 'web',

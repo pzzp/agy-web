@@ -33,7 +33,7 @@
   }
 }
 
-// ── Message List (Virtuoso virtual scrolling) ─────────────────────────
+// ── Message List (native scroll container) ──────────────────────────────
 .acp-message-list-wrapper {
   position: relative;
   flex: 1;
@@ -43,12 +43,18 @@
 
 .acp-message-list {
   height: 100%;
-  // Disable native browser scroll anchoring so it never fights Virtuoso's
-  // `firstItemIndex` and our synchronous prepend anchor lock (prevents double-shift jumps).
+  overflow-y: auto;
+  overflow-x: hidden;
+  // Synchronous useLayoutEffect handles prepend anchoring and bottom pinning,
+  // so keep native overflow-anchor disabled to avoid double-shift adjustments.
   overflow-anchor: none;
 }
 
-// ── Virtuoso Item Wrapper ─────────────────────────────────────────────
+.acp-message-list-content {
+  width: 100%;
+}
+
+// ── Round Item Wrapper ────────────────────────────────────────────────
 .acp-virtuoso-item {
   display: flex;
   justify-content: center;

@@ -33,28 +33,9 @@ export interface ViewportBottomAnchor {
   fallbackScrollTop?: number;
 }
 
-export interface VirtuosoScrollSnapshot {
-  /** Measured Virtuoso item size ranges (from `VirtuosoHandle.getState`). */
-  ranges: Array<{ startIndex: number; endIndex: number; size: number }>;
-  /** Virtuoso-reported `scrollTop` (already offset-adjusted for header height). */
-  scrollTop: number;
-  /** Virtuoso `firstItemIndex` when the snapshot was captured. */
-  firstItemIndex: number;
-  /** Key of `chatListItems[0]` so snapshot reuse requires identical prefix alignment. */
-  firstItemKey: string | null;
-  /** Local `hiddenRoundCount` when captured so window reset restores the same slice. */
-  hiddenRoundCount: number;
-  /** Container width in pixels when captured; width changes fall back to semantic anchor alignment. */
-  viewportWidth: number;
-}
-
 export type SessionScrollState =
   | { mode: 'bottom' }
-  | {
-      mode: 'scrolled';
-      anchor: ViewportBottomAnchor;
-      virtuosoSnapshot?: VirtuosoScrollSnapshot;
-    };
+  | { mode: 'scrolled'; anchor: ViewportBottomAnchor };
 
 const MAX_SCROLL_STATES = 64;
 const sessionScrollStates = new Map<string, SessionScrollState>();

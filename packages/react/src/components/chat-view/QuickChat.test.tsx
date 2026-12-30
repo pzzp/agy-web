@@ -1,4 +1,4 @@
-import React, { forwardRef, useImperativeHandle } from 'react';
+import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { acpStore, sessionStore } from '@acp-components/core';
@@ -24,43 +24,6 @@ import { PlatformWorkspacesAuto } from '../platform/PlatformWorkspacesAuto';
 import { Sidebar } from '../sidebar/Sidebar';
 import { SessionPanes } from '../session-view/SessionPanes';
 import { ChatView } from './ChatView';
-
-vi.mock('react-virtuoso', () => ({
-  Virtuoso: forwardRef(function MockVirtuoso(
-    {
-      data,
-      itemContent,
-      firstItemIndex = 0,
-      components,
-      context,
-    }: {
-      data: unknown[];
-      itemContent: (index: number, item: unknown) => React.ReactNode;
-      firstItemIndex?: number;
-      components?: {
-        Header?: React.ComponentType<{ context?: unknown }>;
-        Footer?: React.ComponentType<{ context?: unknown }>;
-      };
-      context?: unknown;
-    },
-    ref,
-  ) {
-    useImperativeHandle(ref, () => ({
-      scrollToIndex: vi.fn(),
-    }));
-    const Header = components?.Header;
-    const Footer = components?.Footer;
-    return (
-      <div data-testid="mock-virtuoso">
-        {Header ? <Header context={context} /> : null}
-        {data.map((item, idx) => (
-          <div key={idx}>{itemContent(firstItemIndex + idx, item)}</div>
-        ))}
-        {Footer ? <Footer context={context} /> : null}
-      </div>
-    );
-  }),
-}));
 
 function makePlatform(overrides?: Partial<Platform>): Platform {
   return {

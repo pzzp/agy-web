@@ -13,22 +13,32 @@ import {
   sessionActivityStore,
   setCachedSessionRuntime,
 } from '../../hooks/useSessionActivity';
+import { QUICK_CHAT_DRAFT_ID, quickChatStore } from '../../hooks/useQuickChat';
 import { SessionPanes } from './SessionPanes';
 
-// Stub ChatView: expose which session and share state each pane is showing via data attributes.
+// Stub ChatView: expose which session, pane, visibility, and share state each slot renders.
 vi.mock('../chat-view/ChatView', () => ({
   ChatView: ({
+    paneId,
     sessionId,
     shareMode,
     editingShareId,
+    isVisible = true,
+    isActivePane = true,
   }: {
+    paneId?: string;
     sessionId: SessionId;
     shareMode?: boolean;
     editingShareId?: string | null;
+    isVisible?: boolean;
+    isActivePane?: boolean;
   }) => (
     <div
-      data-testid="acp-pane-chat"
+      data-testid={isVisible ? 'acp-pane-chat' : 'acp-pane-chat-hidden'}
+      data-pane={paneId ?? ''}
       data-session={sessionId}
+      data-visible={isVisible ? 'true' : 'false'}
+      data-active-pane={isActivePane ? 'true' : 'false'}
       data-share-mode={shareMode ? 'true' : 'false'}
       data-editing-share={editingShareId ?? ''}
     />
@@ -1424,5 +1434,182 @@ describe('SessionPanes drop targeting', () => {
     expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('true');
     fireEvent.click(shareBtnWithCount);
     expect(screen.getByTestId('acp-pane-chat').getAttribute('data-share-mode')).toBe('false');
+  });
+
+  it('keeps recently visited sessions and subagents mounted in per-pane Keep-Alive slots without moving DOM nodes', () => {
+    seedStore(['s1', 's2', 's3', 's4', 's5', 's6', 's7']);
+    sessionStore.getState().ensureSession('s1');
+    sessionStore.getState().updateSubagent('s1', {
+      sessionId: 'sub-1',
+      title: 'Worker One',
+      state: { state: 'idle' },
+    });
+    sessionStore.getState().ensureSession('sub-1');
+
+    const { rerender, container } = render(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId="s1" />
+      </AcpContext.Provider>,
+    );
+
+    const s1ChatNode = screen.getByTestId('acp-pane-chat');
+    expect(s1ChatNode.getAttribute('data-session')).toBe('s1');
+
+    // Drill into subagent: s1 stays mounted in a hidden inert slot while sub-1 becomes active
+    fireEvent.click(screen.getByRole('button', { name: /Subagents 1|子代理 1/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Worker One/i }));
+    expect(screen.getByTestId('acp-pane-chat').getAttribute('data-session')).toBe('sub-1');
+    const hiddenS1 = screen.getByTestId('acp-pane-chat-hidden');
+    expect(hiddenS1).toBe(s1ChatNode);
+    const s1SlotWrapper = container.querySelector('[data-acp-keepalive-slot="s1"]') as HTMLElement;
+    expect(s1SlotWrapper.getAttribute('aria-hidden')).toBe('true');
+    expect(s1SlotWrapper.hasAttribute('inert')).toBe(true);
+
+    // Return to s1: exact same DOM node is revealed without remounting
+    fireEvent.click(screen.getByText('s1'));
+    expect(screen.getByTestId('acp-pane-chat')).toBe(s1ChatNode);
+    expect(s1SlotWrapper.getAttribute('aria-hidden')).toBeNull();
+    expect(s1SlotWrapper.hasAttribute('inert')).toBe(false);
+
+    // Fill LRU pool to 6 slots (s1, sub-1, s2, s3, s4, s5), touch s1 to keep it hot,
+    // then open s6: least-recently-used slot (sub-1) is evicted while surviving DOM order
+    // stays intact so native scrollTop is never reset by DOM moves.
+    const switchTo = (sid: SessionId) => {
+      rerender(
+        <AcpContext.Provider value={mockAcpContext}>
+          <SessionPanes sessionId={sid} />
+        </AcpContext.Provider>,
+      );
+    };
+    switchTo('s2');
+    switchTo('s3');
+    switchTo('s4');
+    switchTo('s5');
+    switchTo('s1'); // refresh s1 recency
+    const s2Node = container.querySelector('[data-acp-keepalive-slot="s2"]');
+    const s3Node = container.querySelector('[data-acp-keepalive-slot="s3"]');
+    const s4Node = container.querySelector('[data-acp-keepalive-slot="s4"]');
+    const s5Node = container.querySelector('[data-acp-keepalive-slot="s5"]');
+
+    switchTo('s6'); // capacity exceeded -> evicts sub-1 (oldest inactive)
+    const slotKeys = Array.from(container.querySelectorAll('[data-acp-keepalive-slot]')).map(
+      (el) => el.getAttribute('data-acp-keepalive-slot'),
+    );
+    expect(slotKeys).toEqual(['s1', 's2', 's3', 's4', 's5', 's6']);
+    expect(container.querySelector('[data-acp-keepalive-slot="s1"]')).toBe(s1SlotWrapper);
+    expect(container.querySelector('[data-acp-keepalive-slot="s2"]')).toBe(s2Node);
+    expect(container.querySelector('[data-acp-keepalive-slot="s3"]')).toBe(s3Node);
+    expect(container.querySelector('[data-acp-keepalive-slot="s4"]')).toBe(s4Node);
+    expect(container.querySelector('[data-acp-keepalive-slot="s5"]')).toBe(s5Node);
+
+    // Next new session evicts s2 (oldest after sub-1) while keeping s1 hot
+    switchTo('s7');
+    const slotKeysAfter7 = Array.from(container.querySelectorAll('[data-acp-keepalive-slot]')).map(
+      (el) => el.getAttribute('data-acp-keepalive-slot'),
+    );
+    expect(slotKeysAfter7).toEqual(['s1', 's3', 's4', 's5', 's6', 's7']);
+  });
+
+  it('evicts inactive local draft sessions immediately while sharing one Keep-Alive slot for Quick Chat', () => {
+    const draftId = 'draft:local-1';
+    const qcSeg1 = 'qc-seg-1';
+    const qcSeg2 = 'qc-seg-2';
+    quickChatStore.setState({
+      cwd: '/tmp/qc',
+      segments: [{ sessionId: qcSeg1, createdAt: '2026-12-30T00:00:00.000Z' }],
+      hydrated: true,
+      clearing: false,
+    });
+    seedStore(['s1', draftId, qcSeg1, QUICK_CHAT_DRAFT_ID, qcSeg2]);
+
+    const { rerender, container } = render(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId={draftId} />
+      </AcpContext.Provider>,
+    );
+    expect(container.querySelector('[data-acp-keepalive-slot="draft:local-1"]')).not.toBeNull();
+
+    // Switching away from a non-Quick-Chat draft evicts it immediately so empty drafts auto-discard
+    rerender(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId="s1" />
+      </AcpContext.Provider>,
+    );
+    expect(container.querySelector('[data-acp-keepalive-slot="draft:local-1"]')).toBeNull();
+
+    // Switching to Quick Chat mounts a single 'quick-chat' slot shared across clear/materialize transitions
+    rerender(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId={qcSeg1} />
+      </AcpContext.Provider>,
+    );
+    const qcChatNode = screen.getByTestId('acp-pane-chat');
+    expect(qcChatNode.getAttribute('data-session')).toBe(qcSeg1);
+    expect(container.querySelector('[data-acp-keepalive-slot="quick-chat"]')).not.toBeNull();
+
+    rerender(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId={QUICK_CHAT_DRAFT_ID} />
+      </AcpContext.Provider>,
+    );
+    expect(screen.getByTestId('acp-pane-chat')).toBe(qcChatNode);
+    expect(qcChatNode.getAttribute('data-session')).toBe(QUICK_CHAT_DRAFT_ID);
+
+    act(() => {
+      quickChatStore.setState({
+        cwd: '/tmp/qc',
+        segments: [
+          { sessionId: qcSeg1, createdAt: '2026-12-30T00:00:00.000Z', clearedAt: '2026-12-30T01:00:00.000Z' },
+          { sessionId: qcSeg2, createdAt: '2026-12-30T01:00:01.000Z' },
+        ],
+        hydrated: true,
+        clearing: false,
+      });
+    });
+    rerender(
+      <AcpContext.Provider value={mockAcpContext}>
+        <SessionPanes sessionId={qcSeg2} />
+      </AcpContext.Provider>,
+    );
+    expect(screen.getByTestId('acp-pane-chat')).toBe(qcChatNode);
+    expect(qcChatNode.getAttribute('data-session')).toBe(qcSeg2);
+
+    // Deleting a cached inactive session prunes its Keep-Alive slot cleanly
+    act(() => {
+      acpStore.getState().removeSession('s1');
+    });
+    expect(container.querySelector('[data-acp-keepalive-slot="s1"]')).toBeNull();
+
+    quickChatStore.getState().__resetForTests();
+  });
+
+  it('maintains independent Keep-Alive pools across split panes', () => {
+    sessionStore.setState({ sessions: new Map() });
+    seedStore(['s1', 's2', 's3']);
+    sessionStore.getState().ensureSession('s1');
+    sessionStore.getState().updateSubagent('s1', {
+      sessionId: 'sub-pane0',
+      title: 'Pane0 Sub',
+      state: { state: 'idle' },
+    });
+    sessionStore.getState().ensureSession('sub-pane0');
+
+    const root = mount('s1');
+    dropAt(root, 's2', 995); // two panes: pane-0 (s1), pane-1 (s2)
+    expect(paneSessions()).toEqual(['s1', 's2']);
+
+    // Drill into a subagent only inside pane-0 while pane-1 stays on s2
+    fireEvent.click(screen.getByRole('button', { name: /Subagents 1|子代理 1/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Pane0 Sub/i }));
+
+    // Active visible slots: pane-0 shows sub-pane0, pane-1 still shows s2
+    expect(paneSessions()).toEqual(['sub-pane0', 's2']);
+    // Only pane-0 has a hidden Keep-Alive slot (s1); pane-1 has no hidden slots
+    const hiddenChats = screen.getAllByTestId('acp-pane-chat-hidden');
+    expect(hiddenChats).toHaveLength(1);
+    expect(hiddenChats[0].getAttribute('data-session')).toBe('s1');
+    expect(hiddenChats[0].getAttribute('data-pane')).not.toBe(
+      screen.getAllByTestId('acp-pane-chat')[1].getAttribute('data-pane'),
+    );
   });
 });

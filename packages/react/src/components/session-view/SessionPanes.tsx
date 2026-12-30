@@ -86,6 +86,7 @@ import { useI18n } from '../../i18n';
 import { ChatView } from '../chat-view/ChatView';
 import { clearSessionScrollStates } from '../chat-view/scrollAnchor';
 import { exportFullSessionToMarkdown } from '../../utils/exportSession';
+import { isDraftSessionId } from '../../utils/draftSessions';
 import { buildPublicShareUrl } from '../../utils/shareSession';
 import styles from './session-panes.module.scss';
 import { SESSION_DRAG_MIME } from '../../constants';
@@ -94,7 +95,118 @@ import { SESSION_DRAG_MIME } from '../../constants';
 // too narrow to read; dragging or splitting at the cap swaps the active pane
 // instead of adding a new column.
 const MAX_PANES = 4;
+// Maximum number of recently viewed session/subagent ChatView instances kept
+// mounted per pane so switching back preserves native DOM scrollTop with zero
+// flicker.
+const MAX_KEEP_ALIVE_SLOTS = 6;
 const SPLIT_PANES_STORAGE_KEY = 'acp:split-panes';
+
+interface KeepAliveSlot {
+  /** Stable React key: `'quick-chat'` for Quick Chat (shared across clears), otherwise `sessionId`. */
+  slotKey: string;
+  sessionId: SessionId;
+  rootSessionId: SessionId;
+  isSubagent: boolean;
+  workspaceCwd: string | null;
+  sessionTitle: string | null;
+  agentId: string | null;
+  /** Monotonic activation sequence used for LRU eviction without reordering DOM nodes. */
+  lastActiveSeq: number;
+}
+
+interface KeepAliveState {
+  slots: KeepAliveSlot[];
+  seq: number;
+}
+
+function reconcileKeepAliveState(
+  prev: KeepAliveState,
+  active: Omit<KeepAliveSlot, 'lastActiveSeq'>,
+  knownSessionIds: ReadonlySet<SessionId> | null,
+): KeepAliveState {
+  const prevSlots = prev.slots;
+  let maxSeq = 0;
+  for (const s of prevSlots) {
+    if (s.lastActiveSeq > maxSeq) maxSeq = s.lastActiveSeq;
+  }
+
+  const shouldDropInactive = (slot: KeepAliveSlot): boolean => {
+    if (slot.slotKey === active.slotKey) return false;
+    // Unmount inactive non-Quick-Chat local drafts immediately so empty drafts
+    // auto-discard cleanly on leave.
+    if (slot.slotKey !== 'quick-chat' && isDraftSessionId(slot.sessionId)) {
+      return true;
+    }
+    if (
+      knownSessionIds &&
+      knownSessionIds.size > 0 &&
+      slot.slotKey !== 'quick-chat' &&
+      !knownSessionIds.has(slot.rootSessionId)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  let needsDrop = false;
+  for (const s of prevSlots) {
+    if (shouldDropInactive(s)) {
+      needsDrop = true;
+      break;
+    }
+  }
+
+  const existingIdx = prevSlots.findIndex((s) => s.slotKey === active.slotKey);
+  if (existingIdx >= 0 && !needsDrop) {
+    const existing = prevSlots[existingIdx];
+    const isMostRecent = existing.lastActiveSeq === maxSeq && prevSlots.length > 0;
+    const sameMeta =
+      existing.sessionId === active.sessionId &&
+      existing.rootSessionId === active.rootSessionId &&
+      existing.isSubagent === active.isSubagent &&
+      existing.workspaceCwd === active.workspaceCwd &&
+      existing.sessionTitle === active.sessionTitle &&
+      existing.agentId === active.agentId;
+    if (isMostRecent && sameMeta) {
+      return prev;
+    }
+  }
+
+  const nextSeq = prev.seq + 1;
+  // Keep every surviving slot in stable insertion order so React never moves
+  // existing DOM nodes (reordering a DOM node resets its native scrollTop).
+  const kept = needsDrop ? prevSlots.filter((s) => !shouldDropInactive(s)) : [...prevSlots];
+  const keptIdx = kept.findIndex((s) => s.slotKey === active.slotKey);
+
+  if (keptIdx >= 0) {
+    const existing = kept[keptIdx];
+    const keepSeq = existing.lastActiveSeq === maxSeq;
+    kept[keptIdx] = {
+      ...active,
+      lastActiveSeq: keepSeq ? existing.lastActiveSeq : nextSeq,
+    };
+    return {
+      slots: kept,
+      seq: keepSeq ? prev.seq : nextSeq,
+    };
+  }
+
+  while (kept.length >= MAX_KEEP_ALIVE_SLOTS) {
+    let evictIdx = -1;
+    let oldestSeq = Infinity;
+    for (let i = 0; i < kept.length; i++) {
+      if (kept[i].lastActiveSeq < oldestSeq) {
+        oldestSeq = kept[i].lastActiveSeq;
+        evictIdx = i;
+      }
+    }
+    if (evictIdx < 0) break;
+    kept.splice(evictIdx, 1);
+  }
+
+  kept.push({ ...active, lastActiveSeq: nextSeq });
+  return { slots: kept, seq: nextSeq };
+}
 
 // Drop target computed from the cursor position during a session drag:
 // - kind 'gap'  -> insert a new pane at this index; paneIndex/side record
@@ -311,6 +423,7 @@ function SplitResizeHandle({
 interface PaneProps {
   paneId: string;
   sessionId: SessionId;
+  knownSessionIds: ReadonlySet<SessionId> | null;
   index: number;
   isActive: boolean;
   widthPct: number;
@@ -417,6 +530,7 @@ const EMPTY_HOST_TASKS: HostSessionBackgroundTask[] = [];
 const Pane = memo(function Pane({
   paneId,
   sessionId,
+  knownSessionIds,
   index,
   isActive,
   widthPct,
@@ -1258,6 +1372,47 @@ const Pane = memo(function Pane({
     },
     [forkSession, isForking, sessionId, setActiveSession],
   );
+
+  const activeKeepAliveSlot = useMemo<Omit<KeepAliveSlot, 'lastActiveSeq'>>(
+    () => ({
+      slotKey: isQuickChatSessionId(viewedSessionId, quickChatSegments)
+        ? 'quick-chat'
+        : viewedSessionId,
+      sessionId: viewedSessionId,
+      rootSessionId: sessionId,
+      isSubagent: effectiveSubagentPath.length > 0,
+      workspaceCwd,
+      sessionTitle:
+        effectiveSubagentPath.length > 0
+          ? subagentLevels[effectiveSubagentPath.length - 1]?.selectedItem?.label || sessionTitle
+          : sessionTitle,
+      agentId,
+    }),
+    [
+      viewedSessionId,
+      quickChatSegments,
+      sessionId,
+      effectiveSubagentPath.length,
+      workspaceCwd,
+      subagentLevels,
+      sessionTitle,
+      agentId,
+    ],
+  );
+
+  const [keepAliveState, setKeepAliveState] = useState<KeepAliveState>(() => ({
+    slots: [{ ...activeKeepAliveSlot, lastActiveSeq: 1 }],
+    seq: 1,
+  }));
+  const nextKeepAliveState = reconcileKeepAliveState(
+    keepAliveState,
+    activeKeepAliveSlot,
+    knownSessionIds,
+  );
+  if (nextKeepAliveState !== keepAliveState) {
+    setKeepAliveState(nextKeepAliveState);
+  }
+  const effectiveKeepAliveSlots = nextKeepAliveState.slots;
 
   const cls = [
     styles.acpSplitPane,
@@ -2131,28 +2286,40 @@ const Pane = memo(function Pane({
         )}
       </div>
       <div className={styles.acpSplitPaneBody}>
-        <ChatView
-          paneId={paneId}
-          sessionId={viewedSessionId}
-          onNavigateFile={onNavigateFile}
-          showHeader={false}
-          showRuntimeBars={false}
-          workspaceCwdOverride={workspaceCwd}
-          sessionTitleOverride={
-            effectiveSubagentPath.length > 0
-              ? subagentLevels[effectiveSubagentPath.length - 1]?.selectedItem?.label ||
-                sessionTitle
-              : sessionTitle
-          }
-          agentIdOverride={agentId}
-          isSubagent={effectiveSubagentPath.length > 0}
-          shareMode={shareSelectMode}
-          onExitShareMode={handleExitShareMode}
-          editingShareId={editingShareId}
-          onChangeEditingShareId={setEditingShareId}
-          onSessionSharesChange={handleSessionSharesChange}
-          isActivePane={isActive}
-        />
+        {effectiveKeepAliveSlots.map((slot) => {
+          const isSlotActive = slot.slotKey === activeKeepAliveSlot.slotKey;
+          return (
+            <div
+              key={slot.slotKey}
+              data-acp-keepalive-slot={slot.slotKey}
+              data-acp-keepalive-active={isSlotActive ? 'true' : 'false'}
+              className={`${styles.acpSplitPaneSlot} ${
+                isSlotActive ? styles.acpSplitPaneSlotActive : styles.acpSplitPaneSlotHidden
+              }`}
+              aria-hidden={isSlotActive ? undefined : true}
+              inert={isSlotActive ? undefined : true}
+            >
+              <ChatView
+                paneId={paneId}
+                sessionId={slot.sessionId}
+                onNavigateFile={onNavigateFile}
+                showHeader={false}
+                showRuntimeBars={false}
+                workspaceCwdOverride={slot.workspaceCwd}
+                sessionTitleOverride={slot.sessionTitle}
+                agentIdOverride={slot.agentId}
+                isSubagent={slot.isSubagent}
+                shareMode={isSlotActive ? shareSelectMode : false}
+                onExitShareMode={isSlotActive ? handleExitShareMode : undefined}
+                editingShareId={isSlotActive ? editingShareId : null}
+                onChangeEditingShareId={isSlotActive ? setEditingShareId : undefined}
+                onSessionSharesChange={isSlotActive ? handleSessionSharesChange : undefined}
+                isActivePane={isActive && isSlotActive}
+                isVisible={isSlotActive}
+              />
+            </div>
+          );
+        })}
       </div>
       {dropZoneClass && (
         <div
@@ -2811,6 +2978,7 @@ export function SessionPanes({
           <Pane
             paneId={pane.paneId}
             sessionId={pane.sessionId}
+            knownSessionIds={hadSessionsRef.current ? sessionIdSet : null}
             index={i}
             isActive={i === activePane}
             widthPct={widths[i] ?? 100 / panes.length}
