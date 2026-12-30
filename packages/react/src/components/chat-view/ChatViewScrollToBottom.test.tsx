@@ -335,6 +335,56 @@ describe('ChatView scroll-to-bottom button', () => {
     expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
   });
 
+  it('clicking the button in an idle long session settles to real bottom, updates state to bottom, and does not revert after 200ms', () => {
+    const sid = 'sess-idle-bottom-click';
+    seedSession(sid, { streaming: false });
+    render(
+      <PlatformContext.Provider value={makePlatform()}>
+        <I18nProvider defaultLocale="en-US">
+          <AcpContext.Provider value={makeAcpContext()}>
+            <ChatView paneId="pane-idle" sessionId={sid} />
+          </AcpContext.Provider>
+        </I18nProvider>
+      </PlatformContext.Provider>,
+    );
+
+    const scroller = mockHarness.scroller!;
+    const geom = configureScrollerGeometry(scroller, {
+      scrollHeight: 3000,
+      clientHeight: 500,
+      scrollTop: 2500,
+    });
+    fireEvent.scroll(scroller);
+
+    // Scroll up far from bottom
+    fireEvent.wheel(scroller, { deltaY: -200 });
+    geom.setScrollTop(400);
+    fireEvent.scroll(scroller);
+    expect(screen.getByRole('button', { name: 'Scroll to bottom' })).toBeTruthy();
+    expect(getSessionScrollState(`pane-idle:${sid}`)?.mode).toBe('scrolled');
+
+    // Click scroll-to-bottom button; simulate Virtuoso mounting taller bottom items mid-settle
+    fireEvent.click(screen.getByRole('button', { name: 'Scroll to bottom' }));
+    geom.setScrollHeight(3600);
+    fireEvent.scroll(scroller);
+
+    act(() => {
+      vi.advanceTimersByTime(350);
+    });
+
+    expect(geom.getScrollTop()).toBe(3100);
+    expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
+    expect(getSessionScrollState(`pane-idle:${sid}`)?.mode).toBe('bottom');
+
+    // Subsequent scrollHeight shrink (e.g. Virtuoso re-measuring an earlier item shorter)
+    // clamps scrollTop downward while remaining at bottom; must not flip back to 'scrolled'.
+    geom.setScrollHeight(3400);
+    geom.setScrollTop(2900);
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole('button', { name: 'Scroll to bottom' })).toBeNull();
+    expect(getSessionScrollState(`pane-idle:${sid}`)?.mode).toBe('bottom');
+  });
+
   it('preserves scrolled position when switching to a subagent and back, and follows latest output when returned to bottom', () => {
     const mainSid = 'sess-main-scroll';
     const subSid = 'sess-sub-scroll';

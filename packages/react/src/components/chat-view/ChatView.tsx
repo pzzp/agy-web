@@ -599,11 +599,13 @@ export function ChatView({
   const isPrependingRef = useRef(false);
   const isJumpingRef = useRef(false);
   const isRestoringScrollRef = useRef(false);
+  const isScrollingToBottomRef = useRef(false);
   const isCompensatingResizeRef = useRef(false);
   const jumpTokenRef = useRef(0);
   const jumpRafIdRef = useRef<number | null>(null);
   const restoreTokenRef = useRef(0);
   const restoreRafIdRef = useRef<number | null>(null);
+  const scrollToBottomRafIdRef = useRef<number | null>(null);
   const focusComposerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingJumpRef = useRef<{
     token: number;
@@ -644,6 +646,14 @@ export function ChatView({
     if (restoreRafIdRef.current !== null && typeof window !== 'undefined') {
       window.cancelAnimationFrame(restoreRafIdRef.current);
       restoreRafIdRef.current = null;
+    }
+  }, []);
+
+  const cancelScrollToBottomSettle = useCallback(() => {
+    isScrollingToBottomRef.current = false;
+    if (scrollToBottomRafIdRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(scrollToBottomRafIdRef.current);
+      scrollToBottomRafIdRef.current = null;
     }
   }, []);
   const pendingPrependAnchorRef = useRef<{
@@ -1100,7 +1110,14 @@ export function ChatView({
   const syncBottomStateFromDom = useCallback(
     (opts?: { reengageAutoFollow?: boolean }) => {
       const scroller = scrollerElRef.current;
-      if (!scroller || isPrependingRef.current || isRestoringScrollRef.current) return;
+      if (
+        !scroller ||
+        isPrependingRef.current ||
+        isRestoringScrollRef.current ||
+        isScrollingToBottomRef.current
+      ) {
+        return;
+      }
 
       const distanceFromBottom = getScrollDistanceFromBottom(scroller);
       if (distanceFromBottom <= AT_BOTTOM_THRESHOLD_PX) {
@@ -1142,7 +1159,14 @@ export function ChatView({
         showBtnTimerRef.current = setTimeout(() => {
           showBtnTimerRef.current = null;
           const el = scrollerElRef.current;
-          if (!el || isPrependingRef.current || isRestoringScrollRef.current) return;
+          if (
+            !el ||
+            isPrependingRef.current ||
+            isRestoringScrollRef.current ||
+            isScrollingToBottomRef.current
+          ) {
+            return;
+          }
           const atBottomNow = getScrollDistanceFromBottom(el) <= AT_BOTTOM_THRESHOLD_PX;
           setIsAtBottom(atBottomNow);
           if (atBottomNow) {
@@ -1934,6 +1958,7 @@ export function ChatView({
     (roundIdx: number) => {
       cancelActiveJump();
       cancelActiveRestore();
+      cancelScrollToBottomSettle();
       const token = jumpTokenRef.current;
       // Always pause auto-follow to bottom when jumping to a round's start
       // (even for the latest round, whose model reply may be taller than the viewport).
@@ -1981,7 +2006,16 @@ export function ChatView({
       }
       setJumpRequestSeq((n) => n + 1);
     },
-    [cancelActiveJump, cancelActiveRestore, loadedFromRound, hiddenRoundCount, loadRoundRange, rounds, sessionId],
+    [
+      cancelActiveJump,
+      cancelActiveRestore,
+      cancelScrollToBottomSettle,
+      loadedFromRound,
+      hiddenRoundCount,
+      loadRoundRange,
+      rounds,
+      sessionId,
+    ],
   );
 
   // Align the target round's `<UserMessage>` cleanly to the top of the viewport
@@ -2652,6 +2686,9 @@ export function ChatView({
       if (isRestoringScrollRef.current) {
         cancelActiveRestore();
       }
+      if (isScrollingToBottomRef.current) {
+        cancelScrollToBottomSettle();
+      }
     };
 
     const handleTouchStart = (e: TouchEvent) => {
@@ -2674,18 +2711,32 @@ export function ChatView({
       if (isRestoringScrollRef.current && Math.abs(deltaY) > 3) {
         cancelActiveRestore();
       }
+      if (isScrollingToBottomRef.current && Math.abs(deltaY) > 3) {
+        cancelScrollToBottomSettle();
+      }
     };
 
     let activeTurnRafId: number | null = null;
     const handleScroll = () => {
       const curTop = scroller.scrollTop;
-      if (isCompensatingResizeRef.current || isRestoringScrollRef.current) {
+      if (
+        isCompensatingResizeRef.current ||
+        isRestoringScrollRef.current ||
+        isScrollingToBottomRef.current
+      ) {
         prevScrollTopRef.current = curTop;
         return;
       }
+      const distanceFromBottom = getScrollDistanceFromBottom(scroller);
       const scrolledDown = curTop > prevScrollTopRef.current;
-      if (!isPrependingRef.current && !isJumpingRef.current && curTop < prevScrollTopRef.current - 4) {
+      if (
+        !isPrependingRef.current &&
+        !isJumpingRef.current &&
+        curTop < prevScrollTopRef.current - 4 &&
+        distanceFromBottom > AT_BOTTOM_THRESHOLD_PX
+      ) {
         // Catches scrollbar drags, PageUp/Home, and keyboard scroll upward too.
+        // Ignore browser scrollTop clamping when scrollHeight shrinks while still at bottom.
         userScrolledUpRef.current = true;
       }
       prevScrollTopRef.current = curTop;
@@ -2724,7 +2775,8 @@ export function ChatView({
               !sizeChanged ||
               isPrependingRef.current ||
               isJumpingRef.current ||
-              isRestoringScrollRef.current
+              isRestoringScrollRef.current ||
+              isScrollingToBottomRef.current
             ) {
               syncBottomStateFromDom();
               return;
@@ -2785,7 +2837,13 @@ export function ChatView({
       scroller.removeEventListener('touchmove', handleTouchMove);
       scroller.removeEventListener('scroll', handleScroll);
     };
-  }, [scrollerEl, cancelActiveJump, cancelActiveRestore, syncBottomStateFromDom]);
+  }, [
+    scrollerEl,
+    cancelActiveJump,
+    cancelActiveRestore,
+    cancelScrollToBottomSettle,
+    syncBottomStateFromDom,
+  ]);
 
   // Restore saved per-pane/session scroll state ('bottom' vs 'scrolled' anchor)
   // when switching conversations or drilling into / returning from subagents.
@@ -2794,6 +2852,7 @@ export function ChatView({
   useEffect(() => {
     cancelActiveJump();
     cancelActiveRestore();
+    cancelScrollToBottomSettle();
     if (showBtnTimerRef.current) {
       clearTimeout(showBtnTimerRef.current);
       showBtnTimerRef.current = null;
@@ -2817,8 +2876,9 @@ export function ChatView({
     return () => {
       cancelActiveJump();
       cancelActiveRestore();
+      cancelScrollToBottomSettle();
     };
-  }, [scrollStateKey, cancelActiveJump, cancelActiveRestore]);
+  }, [scrollStateKey, cancelActiveJump, cancelActiveRestore, cancelScrollToBottomSettle]);
 
   // Settle a restored bottom-edge anchor once history and target round mount.
   useEffect(() => {
@@ -3026,24 +3086,98 @@ export function ChatView({
   const handleScrollToBottom = useCallback(() => {
     cancelActiveJump();
     cancelActiveRestore();
+    cancelScrollToBottomSettle();
     userScrolledUpRef.current = false;
     if (showBtnTimerRef.current) {
       clearTimeout(showBtnTimerRef.current);
       showBtnTimerRef.current = null;
     }
     setIsAtBottom(true);
-    setSessionScrollState(scrollStateKeyRef.current, { mode: 'bottom' });
+    const targetKey = scrollStateKeyRef.current;
+    setSessionScrollState(targetKey, { mode: 'bottom' });
+
     const el = scrollerElRef.current;
-    if (isStreaming) {
+    if (
+      !el ||
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
       virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' });
       if (el) {
         el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+        prevScrollTopRef.current = el.scrollTop;
+        const topRound = findTopVisibleRoundIndex(el);
+        if (topRound !== null) {
+          setActiveTurnIdx((prev) => (prev === topRound ? prev : topRound));
+        }
       }
       syncBottomStateFromDom();
-    } else {
-      virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'smooth' });
+      return;
     }
-  }, [cancelActiveJump, cancelActiveRestore, isStreaming, syncBottomStateFromDom]);
+
+    // Settle across a few frames so Virtuoso mounting/measuring tall bottom items
+    // never leaves the viewport short of the real DOM bottom or triggers the
+    // off-bottom timer to overwrite 'bottom' back to 'scrolled'.
+    isScrollingToBottomRef.current = true;
+    virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' });
+    el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+    prevScrollTopRef.current = el.scrollTop;
+
+    let frame = 0;
+    let settledFrames = 0;
+    const MAX_BOTTOM_SETTLE_FRAMES = 12;
+
+    const step = () => {
+      scrollToBottomRafIdRef.current = null;
+      if (
+        !isScrollingToBottomRef.current ||
+        userScrolledUpRef.current ||
+        scrollStateKeyRef.current !== targetKey
+      ) {
+        isScrollingToBottomRef.current = false;
+        return;
+      }
+      frame += 1;
+      const scroller = scrollerElRef.current;
+      if (!scroller) {
+        isScrollingToBottomRef.current = false;
+        return;
+      }
+      const lastRoundIdx = lastRoundServerIdxRef.current;
+      const lastRoundMounted =
+        lastRoundIdx < 0 ||
+        Boolean(scroller.querySelector(`[data-acp-round-index="${lastRoundIdx}"]`));
+      const dist = getScrollDistanceFromBottom(scroller);
+      if (!lastRoundMounted || dist > 2) {
+        settledFrames = 0;
+        virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' });
+        scroller.scrollTop = scroller.scrollHeight;
+        prevScrollTopRef.current = scroller.scrollTop;
+      } else {
+        settledFrames += 1;
+      }
+
+      if (settledFrames >= 2 || frame >= MAX_BOTTOM_SETTLE_FRAMES) {
+        isScrollingToBottomRef.current = false;
+        prevScrollTopRef.current = scroller.scrollTop;
+        const topRound = findTopVisibleRoundIndex(scroller);
+        if (topRound !== null) {
+          setActiveTurnIdx((prev) => (prev === topRound ? prev : topRound));
+        }
+        setSessionScrollState(targetKey, { mode: 'bottom' });
+        syncBottomStateFromDom();
+        return;
+      }
+      scrollToBottomRafIdRef.current = window.requestAnimationFrame(step);
+    };
+
+    scrollToBottomRafIdRef.current = window.requestAnimationFrame(step);
+  }, [
+    cancelActiveJump,
+    cancelActiveRestore,
+    cancelScrollToBottomSettle,
+    syncBottomStateFromDom,
+  ]);
 
 
   // Pixel-exact scroll anchoring across historical prepends: synchronously
