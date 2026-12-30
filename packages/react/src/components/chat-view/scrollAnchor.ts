@@ -25,13 +25,8 @@ export interface ViewportBottomAnchor {
    */
   charOffset: number | null;
   /**
-   * Exact vertical offset `anchorRect.bottom - scrollerRect.bottom` at capture time
-   * so returning or resizing keeps the bottom-right anchor pinned to the bottom edge.
-   */
-  offsetFromViewportBottom: number;
-  /**
    * Proportion `[0, 1]` of the anchored element's height sitting above the viewport
-   * bottom (fallback when a tall non-text block resizes).
+   * bottom (used when a tall non-text block such as an image or diagram is cut mid-viewport).
    */
   withinBlockRatio: number;
   /** Fallback raw `scrollTop` when DOM layout rects are unavailable (e.g. jsdom). */
@@ -183,11 +178,11 @@ function measureTextNodeRect(node: Text): DOMRect | null {
   }
 }
 
-function findLastVisibleCharInElement(
+function findLastVisibleCharOffsetInElement(
   root: HTMLElement,
   viewportTop: number,
   viewportBottom: number,
-): { charOffset: number; rect: DOMRect } | null {
+): number | null {
   const slices = collectMeasurableTextNodes(root);
   if (slices.length === 0) return null;
 
@@ -205,7 +200,7 @@ function findLastVisibleCharInElement(
         if (/\s/.test(value[idx])) continue;
         const rect = measureCharRect(slice.node, idx);
         if (rect && rect.bottom <= viewportBottom + 2) {
-          return { charOffset: slice.start + idx, rect };
+          return slice.start + idx;
         }
       }
       continue;
@@ -215,7 +210,6 @@ function findLastVisibleCharInElement(
     let lo = 0;
     let hi = value.length - 1;
     let bestIdx = -1;
-    let bestRect: DOMRect | null = null;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
       const rect = measureCharRect(slice.node, mid);
@@ -225,7 +219,6 @@ function findLastVisibleCharInElement(
       }
       if (rect.bottom <= viewportBottom + 2) {
         bestIdx = mid;
-        bestRect = rect;
         lo = mid + 1;
       } else {
         hi = mid - 1;
@@ -246,7 +239,6 @@ function findLastVisibleCharInElement(
         }
         if (rect.top < viewportBottom - 1) {
           bestIdx = mid;
-          bestRect = rect;
           lo = mid + 1;
         } else {
           hi = mid - 1;
@@ -254,16 +246,13 @@ function findLastVisibleCharInElement(
       }
     }
 
-    if (bestIdx >= 0 && bestRect) {
+    if (bestIdx >= 0) {
       // Prefer anchoring on a visible non-whitespace glyph when trailing space sits at the cut.
       let snappedIdx = bestIdx;
-      let snappedRect = bestRect;
       for (let back = 0; back < 8 && snappedIdx > 0 && /\s/.test(value[snappedIdx]); back++) {
         snappedIdx -= 1;
-        const r = measureCharRect(slice.node, snappedIdx);
-        if (r) snappedRect = r;
       }
-      return { charOffset: slice.start + snappedIdx, rect: snappedRect };
+      return slice.start + snappedIdx;
     }
   }
 
@@ -329,33 +318,16 @@ export function captureViewportBottomAnchor(
         Math.min(1, (scrollerRect.bottom - targetRect.top) / Math.max(1, targetRect.height)),
       );
 
-      const charHit = findLastVisibleCharInElement(
+      const charOffset = findLastVisibleCharOffsetInElement(
         targetEl,
         scrollerRect.top,
         scrollerRect.bottom,
       );
-      if (charHit) {
-        const offsetFromViewportBottom = Math.min(
-          2,
-          Math.max(-Math.max(48, scrollerRect.height), charHit.rect.bottom - scrollerRect.bottom),
-        );
-        return {
-          roundIndex,
-          ...(quickChatSegmentId ? { quickChatSegmentId } : {}),
-          blockIndex: chosenBlockIndex,
-          charOffset: charHit.charOffset,
-          offsetFromViewportBottom,
-          withinBlockRatio,
-          fallbackScrollTop: scroller.scrollTop,
-        };
-      }
-
       return {
         roundIndex,
         ...(quickChatSegmentId ? { quickChatSegmentId } : {}),
         blockIndex: chosenBlockIndex,
-        charOffset: null,
-        offsetFromViewportBottom: targetRect.bottom - scrollerRect.bottom,
+        charOffset,
         withinBlockRatio,
         fallbackScrollTop: scroller.scrollTop,
       };
@@ -378,7 +350,6 @@ export function captureViewportBottomAnchor(
     ...(fallbackQcSeg ? { quickChatSegmentId: fallbackQcSeg } : {}),
     blockIndex: -1,
     charOffset: null,
-    offsetFromViewportBottom: 0,
     withinBlockRatio: 1,
     fallbackScrollTop: scroller.scrollTop,
   };
@@ -429,11 +400,7 @@ export function alignViewportBottomAnchor(
   if (anchor.charOffset !== null) {
     const charRect = resolveCharRectByOffset(targetEl, anchor.charOffset);
     if (charRect) {
-      const desiredBottom = Math.max(
-        scrollerRect.top + charRect.height,
-        Math.min(scrollerRect.bottom + 2, scrollerRect.bottom + anchor.offsetFromViewportBottom),
-      );
-      delta = charRect.bottom - desiredBottom;
+      delta = charRect.bottom - scrollerRect.bottom;
     }
   }
 
@@ -442,8 +409,7 @@ export function alignViewportBottomAnchor(
       const currentPointY = targetRect.top + targetRect.height * anchor.withinBlockRatio;
       delta = currentPointY - scrollerRect.bottom;
     } else {
-      const desiredBottom = scrollerRect.bottom + Math.min(2, anchor.offsetFromViewportBottom);
-      delta = targetRect.bottom - desiredBottom;
+      delta = targetRect.bottom - scrollerRect.bottom;
     }
   }
 

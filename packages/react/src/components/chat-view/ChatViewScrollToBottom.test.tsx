@@ -559,20 +559,19 @@ describe('ChatView scroll-to-bottom button', () => {
     });
 
     // At scrollTop=500, viewport bottom=500: char 5 has bottom = 260 + 200 + 36 = 496 (<= 500),
-    // char 6 has bottom = 536 (> 500). Anchor must lock onto charOffset=5, offset=-4.
+    // char 6 has bottom = 536 (> 500). Anchor must lock onto charOffset=5.
     const anchor = captureViewportBottomAnchor(scroller);
     expect(anchor).not.toBeNull();
     expect(anchor!.roundIndex).toBe(3);
     expect(anchor!.blockIndex).toBe(0);
     expect(anchor!.charOffset).toBe(5);
-    expect(anchor!.offsetFromViewportBottom).toBe(-4);
 
-    // Narrow viewport wraps lines above char 5, pushing char 5 down by +180px.
+    // Narrow viewport wraps lines above char 5, pushing char 5 bottom from 496 to 676.
     reflowShift = 180;
     const alignResult = alignViewportBottomAnchor(scroller, anchor!);
     expect(alignResult).toBe('adjusted');
-    // scrollTop compensated by +180px so char 5 returns to exact viewport bottom - 4px!
-    expect(scrollTop).toBe(680);
+    // scrollTop compensated by (676 - 500 = +176) so char 5 bottom sits flush at viewport bottom (500).
+    expect(scrollTop).toBe(676);
 
     // LRU cap evicts oldest beyond 64 entries and keeps recently read keys hot.
     clearSessionScrollStates();
