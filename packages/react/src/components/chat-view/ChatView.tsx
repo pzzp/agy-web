@@ -609,6 +609,7 @@ export function ChatView({
   const scrollStateKey = listScopeKey ? `${paneId}:${listScopeKey}` : null;
   const scrollStateKeyRef = useRef<string | null>(scrollStateKey);
   scrollStateKeyRef.current = scrollStateKey;
+  const activeScrollStateKeyRef = useRef<string | null>(null);
   const savedScrollState = getSessionScrollState(scrollStateKey);
   const precedingQuickChatSegments = useMemo(
     () =>
@@ -1205,10 +1206,14 @@ export function ChatView({
       const scroller = scrollerElRef.current;
       if (
         !scroller ||
+        activeScrollStateKeyRef.current !== scrollStateKeyRef.current ||
         isPrependingRef.current ||
         isRestoringScrollRef.current ||
         isScrollingToBottomRef.current
       ) {
+        return;
+      }
+      if (scroller.scrollHeight <= 0 && scroller.clientHeight <= 0) {
         return;
       }
 
@@ -3001,6 +3006,7 @@ export function ChatView({
     const handleScroll = () => {
       const curTop = scroller.scrollTop;
       if (
+        activeScrollStateKeyRef.current !== scrollStateKeyRef.current ||
         isCompensatingResizeRef.current ||
         isRestoringScrollRef.current ||
         isScrollingToBottomRef.current
@@ -3145,9 +3151,11 @@ export function ChatView({
 
   // Restore saved per-pane/session scroll state ('bottom' vs 'scrolled' anchor)
   // when switching conversations or drilling into / returning from subagents.
-  // Keyed on `scrollStateKey` so Quick Chat context clears stay continuous and
-  // split panes maintain independent scroll positions.
-  useEffect(() => {
+  // Runs in `useLayoutEffect` (with `activeScrollStateKeyRef` gating child
+  // Virtuoso mount callbacks) so child mount effects from the newly mounted
+  // Virtuoso never clobber the incoming session's saved state using stale refs
+  // from the previous session.
+  useLayoutEffect(() => {
     cancelActiveJump();
     cancelActiveRestore();
     cancelScrollToBottomSettle();
@@ -3155,6 +3163,7 @@ export function ChatView({
       clearTimeout(showBtnTimerRef.current);
       showBtnTimerRef.current = null;
     }
+    activeScrollStateKeyRef.current = scrollStateKey;
     const saved = getSessionScrollState(scrollStateKey);
     if (saved?.mode === 'scrolled' && scrollStateKey) {
       userScrolledUpRef.current = true;
@@ -3734,7 +3743,9 @@ export function ChatView({
           prevScrollTopRef.current = scroller.scrollTop;
         }
         isPrependingRef.current = false;
-        syncBottomStateFromDom();
+        syncBottomStateFromDom({
+          updateAnchor: userScrolledUpRef.current && userInteractedSinceRestoreRef.current,
+        });
         // If the user kept scrolling up to the very top while this prepend was
         // settling, trigger the next batch cleanly so scrolling never stalls.
         if (
@@ -3750,7 +3761,9 @@ export function ChatView({
       });
     } else {
       isPrependingRef.current = false;
-      syncBottomStateFromDom();
+      syncBottomStateFromDom({
+        updateAnchor: userScrolledUpRef.current && userInteractedSinceRestoreRef.current,
+      });
     }
 
     return () => {
@@ -5152,8 +5165,15 @@ export function ChatView({
                   }
                 }
               }}
-              restoreStateFrom={virtuosoMountConfigRef.current.restoreStateFrom}
-              initialTopMostItemIndex={virtuosoMountConfigRef.current.initialTopMostItemIndex}
+              {...(virtuosoMountConfigRef.current.restoreStateFrom
+                ? { restoreStateFrom: virtuosoMountConfigRef.current.restoreStateFrom }
+                : {})}
+              {...(virtuosoMountConfigRef.current.initialTopMostItemIndex !== undefined
+                ? {
+                    initialTopMostItemIndex:
+                      virtuosoMountConfigRef.current.initialTopMostItemIndex,
+                  }
+                : {})}
             />
           )}
           {!isLoadingHistory && turnNavEntries.length >= 2 && (
