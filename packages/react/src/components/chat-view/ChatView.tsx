@@ -510,6 +510,7 @@ export function ChatView({
   const platform = useContext(PlatformContext);
   const sessionInspector = platform?.sessionInspector;
   const quickChatCwd = quickChatStore((s) => s.cwd);
+  const quickChatIndexFilePath = quickChatStore((s) => s.indexFilePath);
   const quickChatSegments = quickChatStore((s) => s.segments);
   const quickChatClearing = quickChatStore((s) => s.clearing);
   const isQuickChat = !isSubagent && isQuickChatSessionId(sessionId, quickChatSegments);
@@ -650,10 +651,17 @@ export function ChatView({
   const activeRules = activeInternalData?.rules ?? EMPTY_ACTIVE_RULES;
   const sessionSystemPromptAppend = activeInternalData?.systemPromptAppend;
   const webPromptAppend = useMemo(() => {
+    const quickChatPromptCtx = isQuickChat
+      ? {
+          indexFilePath: quickChatIndexFilePath,
+          segments: quickChatSegments,
+          currentSessionId: sessionId && !isDraftSessionId(sessionId) ? sessionId : null,
+        }
+      : undefined;
     if (sessionId && isDraftSessionId(sessionId)) {
       return isSubagent
         ? undefined
-        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt);
+        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt, quickChatPromptCtx);
     }
     if (sessionSystemPromptAppend !== undefined) {
       return sessionSystemPromptAppend || undefined;
@@ -661,12 +669,15 @@ export function ChatView({
     if (!sessionInspector?.getInternalEvents) {
       return isSubagent
         ? undefined
-        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt);
+        : buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt, quickChatPromptCtx);
     }
     return undefined;
   }, [
     sessionId,
     isSubagent,
+    isQuickChat,
+    quickChatIndexFilePath,
+    quickChatSegments,
     sessionSystemPromptAppend,
     sessionInspector,
     webRichPromptEnabled,

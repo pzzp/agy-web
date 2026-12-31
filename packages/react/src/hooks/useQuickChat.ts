@@ -23,6 +23,10 @@ function sanitizeQuickChatState(raw: unknown): HostQuickChatState | null {
   const obj = raw as Partial<HostQuickChatState>;
   const cwd = typeof obj.cwd === 'string' ? canonicalFsPath(obj.cwd) : '';
   if (!cwd) return null;
+  const indexFilePath =
+    typeof obj.indexFilePath === 'string' && obj.indexFilePath.trim()
+      ? obj.indexFilePath.trim()
+      : undefined;
   const segments: HostQuickChatSegment[] = [];
   const seen = new Set<string>();
   if (Array.isArray(obj.segments)) {
@@ -40,10 +44,29 @@ function sanitizeQuickChatState(raw: unknown): HostQuickChatState | null {
         typeof rec.clearedAt === 'string' && rec.clearedAt.trim()
           ? rec.clearedAt.trim()
           : undefined;
-      segments.push(clearedAt ? { sessionId, createdAt, clearedAt } : { sessionId, createdAt });
+      const summary =
+        typeof rec.summary === 'string' && rec.summary.trim()
+          ? rec.summary.trim()
+          : undefined;
+      const turnCount =
+        typeof rec.turnCount === 'number' && Number.isInteger(rec.turnCount) && rec.turnCount > 0
+          ? rec.turnCount
+          : undefined;
+      segments.push({
+        sessionId,
+        createdAt,
+        ...(clearedAt ? { clearedAt } : {}),
+        ...(summary ? { summary } : {}),
+        ...(turnCount !== undefined ? { turnCount } : {}),
+      });
     }
   }
-  return { version: 1, cwd, segments };
+  return {
+    version: 1,
+    cwd,
+    ...(indexFilePath ? { indexFilePath } : {}),
+    segments,
+  };
 }
 
 export function readCachedQuickChatState(): HostQuickChatState | null {
@@ -68,6 +91,7 @@ function writeCachedQuickChatState(state: HostQuickChatState): void {
 
 export interface QuickChatStoreState {
   cwd: string | null;
+  indexFilePath: string | null;
   segments: HostQuickChatSegment[];
   hydrated: boolean;
   loading: boolean;
@@ -88,6 +112,7 @@ let mutationSeq = 0;
 
 export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
   cwd: initialCached?.cwd ?? null,
+  indexFilePath: initialCached?.indexFilePath ?? null,
   segments: initialCached?.segments ?? [],
   hydrated: false,
   loading: false,
@@ -98,7 +123,13 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
     if (!clean) return;
     mutationSeq += 1;
     writeCachedQuickChatState(clean);
-    set({ cwd: clean.cwd, segments: clean.segments, hydrated: true, loading: false });
+    set({
+      cwd: clean.cwd,
+      indexFilePath: clean.indexFilePath ?? get().indexFilePath,
+      segments: clean.segments,
+      hydrated: true,
+      loading: false,
+    });
   },
 
   hydrateFromServer: async (adapter) => {
@@ -117,11 +148,24 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
         if (mutationSeq !== startSeq) {
           set({ hydrated: true, loading: false });
           const cur = get();
-          return cur.cwd ? { version: 1 as const, cwd: cur.cwd, segments: cur.segments } : clean;
+          return cur.cwd
+            ? {
+                version: 1 as const,
+                cwd: cur.cwd,
+                ...(cur.indexFilePath ? { indexFilePath: cur.indexFilePath } : {}),
+                segments: cur.segments,
+              }
+            : clean;
         }
         if (clean) {
           writeCachedQuickChatState(clean);
-          set({ cwd: clean.cwd, segments: clean.segments, hydrated: true, loading: false });
+          set({
+            cwd: clean.cwd,
+            indexFilePath: clean.indexFilePath ?? get().indexFilePath,
+            segments: clean.segments,
+            hydrated: true,
+            loading: false,
+          });
           return clean;
         }
         set({ hydrated: true, loading: false });
@@ -154,6 +198,7 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
       const optimistic: HostQuickChatState = {
         version: 1,
         cwd: prev.cwd,
+        ...(prev.indexFilePath ? { indexFilePath: prev.indexFilePath } : {}),
         segments: optimisticSegments,
       };
       writeCachedQuickChatState(optimistic);
@@ -161,21 +206,38 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
     }
     if (!adapter) {
       const cur = get();
-      return cur.cwd ? { version: 1, cwd: cur.cwd, segments: cur.segments } : null;
+      return cur.cwd
+        ? {
+            version: 1,
+            cwd: cur.cwd,
+            ...(cur.indexFilePath ? { indexFilePath: cur.indexFilePath } : {}),
+            segments: cur.segments,
+          }
+        : null;
     }
     try {
       const res = await adapter.appendSegment(trimmed);
       const clean = sanitizeQuickChatState(res);
       if (clean) {
         writeCachedQuickChatState(clean);
-        set({ cwd: clean.cwd, segments: clean.segments, hydrated: true });
+        set({
+          cwd: clean.cwd,
+          indexFilePath: clean.indexFilePath ?? get().indexFilePath,
+          segments: clean.segments,
+          hydrated: true,
+        });
         return clean;
       }
       throw new Error('Invalid quick-chat response from server');
     } catch (err) {
       if (hadOptimistic && prev.cwd) {
         mutationSeq += 1;
-        writeCachedQuickChatState({ version: 1, cwd: prev.cwd, segments: prevSegments });
+        writeCachedQuickChatState({
+          version: 1,
+          cwd: prev.cwd,
+          ...(prev.indexFilePath ? { indexFilePath: prev.indexFilePath } : {}),
+          segments: prevSegments,
+        });
         set({ segments: prevSegments });
       }
       throw err;
@@ -192,7 +254,12 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
         const clean = sanitizeQuickChatState(res);
         if (clean) {
           writeCachedQuickChatState(clean);
-          set({ cwd: clean.cwd, segments: clean.segments, hydrated: true });
+          set({
+            cwd: clean.cwd,
+            indexFilePath: clean.indexFilePath ?? get().indexFilePath,
+            segments: clean.segments,
+            hydrated: true,
+          });
           return clean;
         }
         return null;
@@ -201,13 +268,23 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
       if (!cur.cwd || cur.segments.length === 0) return null;
       const last = cur.segments[cur.segments.length - 1];
       if (last.clearedAt) {
-        return { version: 1, cwd: cur.cwd, segments: cur.segments };
+        return {
+          version: 1,
+          cwd: cur.cwd,
+          ...(cur.indexFilePath ? { indexFilePath: cur.indexFilePath } : {}),
+          segments: cur.segments,
+        };
       }
       const nowIso = new Date().toISOString();
       const nextSegments = cur.segments.map((seg, idx) =>
         idx === cur.segments.length - 1 ? { ...seg, clearedAt: nowIso } : seg,
       );
-      const nextState: HostQuickChatState = { version: 1, cwd: cur.cwd, segments: nextSegments };
+      const nextState: HostQuickChatState = {
+        version: 1,
+        cwd: cur.cwd,
+        ...(cur.indexFilePath ? { indexFilePath: cur.indexFilePath } : {}),
+        segments: nextSegments,
+      };
       writeCachedQuickChatState(nextState);
       set({ segments: nextSegments });
       return nextState;
@@ -219,7 +296,14 @@ export const quickChatStore = create<QuickChatStoreState>((set, get) => ({
   __resetForTests: () => {
     inFlightHydrate = null;
     mutationSeq = 0;
-    set({ cwd: null, segments: [], hydrated: false, loading: false, clearing: false });
+    set({
+      cwd: null,
+      indexFilePath: null,
+      segments: [],
+      hydrated: false,
+      loading: false,
+      clearing: false,
+    });
   },
 }));
 

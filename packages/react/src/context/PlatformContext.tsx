@@ -629,11 +629,14 @@ export interface HostQuickChatSegment {
   sessionId: string;
   createdAt: string;
   clearedAt?: string;
+  summary?: string;
+  turnCount?: number;
 }
 
 export interface HostQuickChatState {
   version: 1;
   cwd: string;
+  indexFilePath?: string;
   segments: HostQuickChatSegment[];
 }
 

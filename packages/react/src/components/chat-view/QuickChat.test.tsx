@@ -206,10 +206,12 @@ describe('Quick Chat end-to-end behavior', () => {
 
   it('clears context via SessionPanes header, inherits model config on next send, and persists new segment before prompt', async () => {
     const callOrder: string[] = [];
-    const newSessionSpy = vi.fn(async (cwd: string) => {
-      callOrder.push(`newSession:${cwd}`);
-      return { sessionId: 'qc-fresh-2', configOptions: [] };
-    });
+    const newSessionSpy = vi.fn(
+      async (cwd: string, _mcpServers?: unknown, _meta?: Record<string, unknown>) => {
+        callOrder.push(`newSession:${cwd}`);
+        return { sessionId: 'qc-fresh-2', configOptions: [] };
+      },
+    );
     const setConfigOptionSpy = vi.fn(async (sid: string, configId: string, value: string | boolean) => {
       callOrder.push(`setConfig:${sid}:${configId}=${String(value)}`);
       return { configOptions: [] };
@@ -220,7 +222,7 @@ describe('Quick Chat end-to-end behavior', () => {
     });
     const mockClient = {
       protocolVersion: 1,
-      capabilities: {},
+      capabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
       newSession: newSessionSpy,
       setSessionConfigOption: setConfigOptionSpy,
       prompt: promptSpy,
@@ -230,8 +232,15 @@ describe('Quick Chat end-to-end behavior', () => {
     let serverState: HostQuickChatState = {
       version: 1,
       cwd: QC_DIR,
+      indexFilePath: '/tmp/agy-web-config/quick-chat.json',
       segments: [
-        { sessionId: 'qc-old', createdAt: '2026-12-28T10:00:00Z', clearedAt: '2026-12-28T11:00:00Z' },
+        {
+          sessionId: 'qc-old',
+          createdAt: '2026-12-28T10:00:00Z',
+          clearedAt: '2026-12-28T11:00:00Z',
+          summary: 'Older question from yesterday',
+          turnCount: 1,
+        },
         { sessionId: 'qc-cur', createdAt: '2026-12-29T10:00:00Z' },
       ],
     };
@@ -251,7 +260,12 @@ describe('Quick Chat end-to-end behavior', () => {
           ...serverState,
           segments: serverState.segments.map((s, idx) =>
             idx === serverState.segments.length - 1
-              ? { ...s, clearedAt: '2026-12-29T10:15:00Z' }
+              ? {
+                  ...s,
+                  clearedAt: '2026-12-29T10:15:00Z',
+                  summary: 'Current question today',
+                  turnCount: 1,
+                }
               : s,
           ),
         };
@@ -338,6 +352,15 @@ describe('Quick Chat end-to-end behavior', () => {
       'appendSegment:qc-fresh-2',
       'prompt:qc-fresh-2',
     ]);
+    // Verify new Quick Chat segment receives reverse-chronological prior segment guide in systemPrompt.append
+    const newSessionMeta = newSessionSpy.mock.calls[0]?.[2] as
+      | { antigravity?: { systemPrompt?: { append?: string } } }
+      | undefined;
+    const appendedPrompt = newSessionMeta?.antigravity?.systemPrompt?.append ?? '';
+    expect(appendedPrompt).toContain('/tmp/agy-web-config/quick-chat.json');
+    expect(appendedPrompt).toContain('Current question today');
+    expect(appendedPrompt).toContain('Older question from yesterday');
+    expect(appendedPrompt.indexOf('qc-cur')).toBeLessThan(appendedPrompt.indexOf('qc-old'));
     // Historical messages and both clear dividers remain continuously visible
     expect(screen.getByText('Older question from yesterday')).toBeTruthy();
     expect(screen.getByText('Current question today')).toBeTruthy();

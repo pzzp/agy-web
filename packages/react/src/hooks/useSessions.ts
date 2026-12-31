@@ -4,7 +4,7 @@ import { useAcpContext } from '../context/AcpContext';
 import { PlatformContext } from '../context/PlatformContext';
 import { useAcpStore } from './useAcpStore';
 import { sessionPrefsStore } from './useSessionPrefs';
-import { isQuickChatWorkspace } from './useQuickChat';
+import { isQuickChatWorkspace, quickChatStore } from './useQuickChat';
 import { prefetchSessionRuntime } from './useSessionActivity';
 import { gitDiffViewerStore } from './useGitDiffViewer';
 import { workbenchUiStore } from './useWorkbenchUi';
@@ -62,7 +62,15 @@ export function useSessions() {
     const client = getClient(agentId);
     if (!client) throw new Error(`Agent ${agentId} not found`);
     const { webRichPromptEnabled, webCustomPrompt } = workbenchUiStore.getState();
-    const systemPromptAppend = buildWebSystemPromptAppend(webRichPromptEnabled, webCustomPrompt);
+    const isQuickChat = isQuickChatWorkspace(cwd);
+    const qcState = isQuickChat ? quickChatStore.getState() : null;
+    const systemPromptAppend = buildWebSystemPromptAppend(
+      webRichPromptEnabled,
+      webCustomPrompt,
+      qcState
+        ? { indexFilePath: qcState.indexFilePath, segments: qcState.segments }
+        : undefined,
+    );
     try {
       const id = await coreCreateSession(
         client,
@@ -70,7 +78,7 @@ export function useSessions() {
         cwd,
         systemPromptAppend ? { systemPromptAppend } : undefined,
       );
-      if (!isQuickChatWorkspace(cwd)) {
+      if (!isQuickChat) {
         sessionPrefsStore.getState().promoteSession(id, platform?.sessionPrefs);
       }
       return id;

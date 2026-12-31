@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +20,7 @@ import {
 import {
   appendQuickChatSegment,
   clearQuickChatContext,
+  getQuickChatFilePath,
   getQuickChatWorkspaceDir,
   loadQuickChatState,
 } from '../dist/quickChat.js';
@@ -26,9 +35,11 @@ function withIsolatedQuickChatEnv(fn) {
   const prevDir = process.env.AGY_WEB_QUICK_CHAT_DIR;
   const prevFile = process.env.AGY_WEB_QUICK_CHAT_FILE;
   const prevWsFile = process.env.AGY_WEB_WORKSPACES_FILE;
+  const prevBrainDir = process.env.AGY_BRAIN_DIR;
   process.env.AGY_WEB_QUICK_CHAT_DIR = join(root, 'quick-chat');
   process.env.AGY_WEB_QUICK_CHAT_FILE = join(root, 'quick-chat.json');
   process.env.AGY_WEB_WORKSPACES_FILE = join(root, 'workspaces.json');
+  process.env.AGY_BRAIN_DIR = join(root, 'brain');
 
   const cleanup = () => {
     if (prevDir === undefined) delete process.env.AGY_WEB_QUICK_CHAT_DIR;
@@ -37,12 +48,24 @@ function withIsolatedQuickChatEnv(fn) {
     else process.env.AGY_WEB_QUICK_CHAT_FILE = prevFile;
     if (prevWsFile === undefined) delete process.env.AGY_WEB_WORKSPACES_FILE;
     else process.env.AGY_WEB_WORKSPACES_FILE = prevWsFile;
+    if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrainDir;
     rmSync(root, { recursive: true, force: true });
   };
 
   return Promise.resolve()
     .then(() => fn(root))
     .finally(cleanup);
+}
+
+function writeFakeTranscript(brainDir, sessionId, entries) {
+  const logsDir = join(brainDir, sessionId, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  writeFileSync(
+    join(logsDir, 'transcript.jsonl'),
+    entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+    'utf-8',
+  );
 }
 
 function makeTestHandler(discoveredCwds = []) {
@@ -241,5 +264,88 @@ test('loadQuickChatState backs up corrupt quick-chat.json cleanly instead of cra
       files.some((name) => name.startsWith('quick-chat.json.corrupt.')),
       'expected corrupt file backup',
     );
+  });
+});
+
+test('quickChat extracts summary and turnCount on clear and lazily backfills legacy sealed segments', async () => {
+  await withIsolatedQuickChatEnv(async (root) => {
+    const brainDir = join(root, 'brain');
+    const filePath = getQuickChatFilePath();
+    const qcDir = getQuickChatWorkspaceDir();
+
+    // Seed an existing quick-chat.json with a legacy sealed segment lacking summary/turnCount
+    // plus an active unsealed segment.
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        cwd: qcDir,
+        segments: [
+          {
+            sessionId: 'seg-legacy',
+            createdAt: '2026-12-29T09:00:00.000Z',
+            clearedAt: '2026-12-29T10:00:00.000Z',
+          },
+          {
+            sessionId: 'seg-active',
+            createdAt: '2026-12-30T10:00:00.000Z',
+          },
+        ],
+      }),
+      'utf-8',
+    );
+
+    writeFakeTranscript(brainDir, 'seg-legacy', [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content:
+          '<USER_REQUEST>\n统计一下最近半个月的 token 消耗情况\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>',
+      },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'ok' },
+      {
+        step_index: 2,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\n按模型分组再画个表\n</USER_REQUEST>',
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'USER_INPUT',
+        content: 'internal system notification',
+      },
+    ]);
+
+    writeFakeTranscript(brainDir, 'seg-active', [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\n排查 XPU5 调度器回归\n</USER_REQUEST>',
+      },
+    ]);
+
+    // loadQuickChatState exposes indexFilePath and backfills sealed seg-legacy only
+    const loaded = await loadQuickChatState();
+    assert.equal(loaded.indexFilePath, filePath);
+    assert.equal(loaded.segments[0].summary, '统计一下最近半个月的 token 消耗情况');
+    assert.equal(loaded.segments[0].turnCount, 2);
+    assert.equal(loaded.segments[1].summary, undefined);
+    assert.equal(loaded.segments[1].turnCount, undefined);
+
+    // Backfilled metadata is persisted to disk without writing redundant indexFilePath
+    const onDiskAfterLoad = JSON.parse(readFileSync(filePath, 'utf-8'));
+    assert.equal(onDiskAfterLoad.indexFilePath, undefined);
+    assert.equal(onDiskAfterLoad.segments[0].summary, '统计一下最近半个月的 token 消耗情况');
+    assert.equal(onDiskAfterLoad.segments[0].turnCount, 2);
+
+    // Clearing context seals seg-active and extracts its summary & turnCount immediately
+    const cleared = await clearQuickChatContext();
+    assert.equal(cleared.indexFilePath, filePath);
+    assert.ok(cleared.segments[1].clearedAt);
+    assert.equal(cleared.segments[1].summary, '排查 XPU5 调度器回归');
+    assert.equal(cleared.segments[1].turnCount, 1);
   });
 });

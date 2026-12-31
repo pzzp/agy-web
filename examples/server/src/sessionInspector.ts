@@ -295,7 +295,7 @@ function normalizeTaskId(taskId: string): string {
   return trimmed.includes('/') ? trimmed.split('/').pop()! : trimmed;
 }
 
-function getBrainRoot(): string {
+export function getBrainRoot(): string {
   return process.env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain');
 }
 
