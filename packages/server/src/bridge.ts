@@ -1,11 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import { SOCKET_OPEN, type BridgeSocket } from './socketTypes.js';
-import { buildAgySubprocessEnv, findInstalledAgyBinary } from './agyWebConfig.js';
+import { buildAgySubprocessEnv, findInstalledAgyBinary, getAgyBrainDir } from './agyWebConfig.js';
 import {
   inspectSessionsActivity,
   type SessionActivitySummary,
@@ -698,8 +697,7 @@ export class PersistentAcpBridge {
 
   private ensureSubagentDirWatcher(sessionId: string): void {
     if (this.subagentWatchers.has(sessionId)) return;
-    const brainRoot =
-      process.env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain');
+    const brainRoot = getAgyBrainDir();
     const dir = join(brainRoot, sessionId, '.system_generated', 'subagents');
     if (!existsSync(dir)) return;
     try {

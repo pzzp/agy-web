@@ -5,9 +5,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import {
+  appendAgyAppDataDirArg,
   buildAgySubprocessEnv,
+  DEFAULT_AGY_APP_DATA_DIR,
   ensureLoopbackNoProxyInProcess,
   formatHttpUrl,
+  getAgyAppDataDir,
+  getAgyAppDataDirName,
+  getAgyBrainDir,
   getEffectiveProxySummary,
   isLoopbackHost,
   isWildcardHost,
@@ -16,6 +21,7 @@ import {
   resolveAccessibleUrls,
   resolveDataFilePath,
   updateAgyWebConfig,
+  validateAgyAppDataDirName,
   validateProxyUrl,
 } from '../dist/agyWebConfig.js';
 import { parseUsageOutput, stripTerminalControlChars } from '../dist/agySettings.js';
@@ -276,6 +282,47 @@ test('resolveAccessibleUrls returns external network addresses for wildcard bind
     localUrl: 'http://127.0.0.1:31004',
     networkUrls: [],
   });
+});
+
+test('appDataDir helpers validate relative profile names and derive brain dir', () => {
+  const prevApp = process.env.AGY_APP_DATA_DIR;
+  const prevBrain = process.env.AGY_BRAIN_DIR;
+  try {
+    delete process.env.AGY_APP_DATA_DIR;
+    delete process.env.AGY_BRAIN_DIR;
+
+    assert.equal(validateAgyAppDataDirName(''), DEFAULT_AGY_APP_DATA_DIR);
+    assert.equal(validateAgyAppDataDirName('agy-web-desktop'), 'agy-web-desktop');
+    assert.throws(() => validateAgyAppDataDirName('/tmp/abs'), /relative directory name/);
+    assert.throws(() => validateAgyAppDataDirName('../escape'), /relative directory name/);
+    assert.throws(() => validateAgyAppDataDirName('a/b'), /relative directory name/);
+    assert.throws(() => validateAgyAppDataDirName('a\\b'), /relative directory name/);
+
+    assert.equal(getAgyAppDataDirName(), DEFAULT_AGY_APP_DATA_DIR);
+    assert.deepEqual(appendAgyAppDataDirArg(['acp'], DEFAULT_AGY_APP_DATA_DIR), ['acp']);
+    assert.deepEqual(appendAgyAppDataDirArg(['acp'], 'agy-web-desktop'), [
+      'acp',
+      '--app-data-dir',
+      'agy-web-desktop',
+    ]);
+    assert.deepEqual(
+      appendAgyAppDataDirArg(['acp', '--app-data-dir', 'custom'], 'agy-web-desktop'),
+      ['acp', '--app-data-dir', 'custom'],
+    );
+
+    process.env.AGY_APP_DATA_DIR = 'agy-web-desktop';
+    assert.equal(getAgyAppDataDirName(), 'agy-web-desktop');
+    assert.equal(getAgyAppDataDir().endsWith(join('.gemini', 'agy-web-desktop')), true);
+    assert.equal(getAgyBrainDir().endsWith(join('.gemini', 'agy-web-desktop', 'brain')), true);
+
+    process.env.AGY_BRAIN_DIR = '/custom/brain';
+    assert.equal(getAgyBrainDir(), '/custom/brain');
+  } finally {
+    if (prevApp === undefined) delete process.env.AGY_APP_DATA_DIR;
+    else process.env.AGY_APP_DATA_DIR = prevApp;
+    if (prevBrain === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrain;
+  }
 });
 
 test('updateAgyWebConfig refuses to overwrite corrupt config.json and restricts permissions to 0600', async () => {

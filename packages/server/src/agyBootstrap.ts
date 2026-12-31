@@ -7,7 +7,9 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   buildAgySubprocessEnv,
+  DEFAULT_AGY_APP_DATA_DIR,
   findInstalledAgyBinary,
+  getAgyAppDataDirName,
   getEffectiveProxySummary,
   loadAgyWebConfig,
 } from './agyWebConfig.js';
@@ -140,6 +142,78 @@ async function readAgyVersion(agyBin: string, env: Record<string, string>): Prom
   return undefined;
 }
 
+async function runAgyAcpRequest(
+  agyBin: string,
+  appDataDir: string,
+  method: string,
+  params: Record<string, unknown>,
+  env: Record<string, string>,
+  timeoutMs = 12_000,
+): Promise<{ result?: unknown; error?: { code?: number; message?: string } }> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(agyBin, ['acp', '--app-data-dir', appDataDir], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+      windowsHide: true,
+    });
+    let buffer = '';
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // Ignore already exited
+      }
+      fn();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(`Timed out waiting for agy acp ${method}`)));
+    }, timeoutMs);
+
+    proc.on('error', (err) => finish(() => reject(err)));
+    proc.on('close', (code) =>
+      finish(() => reject(new Error(`agy acp ${method} exited early with code ${code}`))),
+    );
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf-8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let msg: { id?: number; result?: unknown; error?: { code?: number; message?: string } };
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id === 1) {
+          proc.stdin?.write(
+            JSON.stringify({ jsonrpc: '2.0', id: 2, method, params }) + '\n',
+          );
+        } else if (msg.id === 2) {
+          finish(() => resolve({ result: msg.result, error: msg.error }));
+        }
+      }
+    });
+    proc.stdin?.on('error', () => {});
+    proc.stdin?.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: 'agy-web', version: '0.1.0' },
+        },
+      }) + '\n',
+    );
+  });
+}
+
 export async function getAgyAuthStatus(options?: {
   agyBin?: string;
   proxy?: string;
@@ -157,6 +231,31 @@ export async function getAgyAuthStatus(options?: {
   const { proxy, noProxy } = await resolveEffectiveProxy(options?.proxy, options?.noProxy);
   const env = buildAgySubprocessEnv({ proxy, noProxy });
   const version = await readAgyVersion(installedPath, env);
+  const appDataDir = getAgyAppDataDirName();
+
+  if (appDataDir !== DEFAULT_AGY_APP_DATA_DIR) {
+    try {
+      const resp = await runAgyAcpRequest(installedPath, appDataDir, 'session/list', {}, env);
+      const authenticated = !resp.error;
+      return {
+        installed: true,
+        agyBin: installedPath,
+        ...(version ? { version } : {}),
+        authenticated,
+        ...(authenticated
+          ? { method: 'Google OAuth' }
+          : { raw: resp.error?.message || 'Authentication required' }),
+      };
+    } catch (err) {
+      return {
+        installed: true,
+        agyBin: installedPath,
+        ...(version ? { version } : {}),
+        authenticated: false,
+        raw: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
 
   try {
     const { stdout, stderr } = await execFileAsync(installedPath, ['login', '--status'], {
@@ -602,7 +701,12 @@ export async function startAgyOAuthLogin(options?: {
 
   const { proxy, noProxy } = await resolveEffectiveProxy(options?.proxy, options?.noProxy);
   const env = buildAgySubprocessEnv({ proxy, noProxy });
-  const proc = spawn(installedPath, ['login', '--no-browser'], {
+  const appDataDir = getAgyAppDataDirName();
+  const loginArgs =
+    appDataDir !== DEFAULT_AGY_APP_DATA_DIR
+      ? ['acp', '--app-data-dir', appDataDir, '--login']
+      : ['login', '--no-browser'];
+  const proc = spawn(installedPath, loginArgs, {
     stdio: ['pipe', 'pipe', 'pipe'],
     env,
     windowsHide: true,
@@ -754,6 +858,11 @@ export async function logoutAgy(options?: {
   }
   const { proxy, noProxy } = await resolveEffectiveProxy(options?.proxy, options?.noProxy);
   const env = buildAgySubprocessEnv({ proxy, noProxy });
+  const appDataDir = getAgyAppDataDirName();
+  if (appDataDir !== DEFAULT_AGY_APP_DATA_DIR) {
+    await runAgyAcpRequest(installedPath, appDataDir, 'logout', {}, env, 15_000);
+    return { ok: true, message: 'Signed out' };
+  }
   await execFileAsync(installedPath, ['logout'], {
     timeout: 15_000,
     env,

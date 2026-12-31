@@ -1,6 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { getAgyAppDataDir } from './agyWebConfig.js';
 
 export interface HostSkill {
   id: string;
@@ -98,11 +99,12 @@ export async function listHostSkills(cwds: string[] = []): Promise<HostSkill[]> 
   const out: HostSkill[] = [];
   const seen = new Set<string>();
 
+  const appDataDir = getAgyAppDataDir();
   await scanSkillsDir(join(home, '.gemini', 'config', 'skills'), 'user', undefined, seen, out);
-  await scanSkillsDir(join(home, '.gemini', 'antigravity-cli', 'skills'), 'user', undefined, seen, out);
+  await scanSkillsDir(join(appDataDir, 'skills'), 'user', undefined, seen, out);
   await scanSkillsDir(join(home, '.agents', 'skills'), 'user', undefined, seen, out);
   await scanPluginSkills(join(home, '.gemini', 'config', 'plugins'), seen, out);
-  await scanSkillsDir(join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), 'builtin', undefined, seen, out);
+  await scanSkillsDir(join(appDataDir, 'builtin', 'skills'), 'builtin', undefined, seen, out);
 
   for (const cwd of cwds) {
     if (!cwd) continue;

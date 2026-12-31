@@ -89,6 +89,10 @@ function buildLocalFormCard({ heading, subtitle, submitLabel, existing, onAfterS
     type: 'checkbox',
     checked: existing ? existing.autoStart !== false : true,
   });
+  const isolateInput = el('input', {
+    type: 'checkbox',
+    checked: existing ? existing.isolateSessions !== false : true,
+  });
 
   const submit = async (connectNow) => {
     await runAction(async () => {
@@ -96,6 +100,7 @@ function buildLocalFormCard({ heading, subtitle, submitLabel, existing, onAfterS
         cwd: cwdInput.value.trim() || undefined,
         binaryPath: binaryInput.value.trim() || undefined,
         autoStart: autoStartInput.checked,
+        isolateSessions: isolateInput.checked,
         connectNow,
       });
       if (res?.state) applyState(res.state, false);
@@ -127,6 +132,10 @@ function buildLocalFormCard({ heading, subtitle, submitLabel, existing, onAfterS
     el('label', { className: 'checkbox-row' }, [
       autoStartInput,
       el('span', { textContent: '打开桌面端时自动拉起本机私有后台' }),
+    ]),
+    el('label', { className: 'checkbox-row' }, [
+      isolateInput,
+      el('span', { textContent: '隔离会话记录（独立于本机 CLI，需单独登录一次）' }),
     ]),
     el('details', {}, [
       el('summary', { className: 'muted', style: 'cursor:pointer', textContent: '高级选项（自定义可执行文件）' }),

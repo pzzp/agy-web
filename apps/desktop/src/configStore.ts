@@ -6,6 +6,7 @@ export interface LocalServiceConfig {
   cwd?: string;
   binaryPath?: string;
   autoStart: boolean;
+  isolateSessions: boolean;
 }
 
 export interface RemoteProfile {
@@ -53,6 +54,7 @@ export function createDefaultLocalServiceConfig(
     ...(patch?.cwd?.trim() ? { cwd: patch.cwd.trim() } : {}),
     ...(patch?.binaryPath?.trim() ? { binaryPath: patch.binaryPath.trim() } : {}),
     autoStart: patch?.autoStart !== false,
+    isolateSessions: patch?.isolateSessions !== false,
   };
 }
 
@@ -83,6 +85,7 @@ function sanitizeLocalService(raw: unknown): LocalServiceConfig | null {
   const obj = raw as Record<string, unknown>;
   const out: LocalServiceConfig = {
     autoStart: typeof obj.autoStart === 'boolean' ? obj.autoStart : true,
+    isolateSessions: typeof obj.isolateSessions === 'boolean' ? obj.isolateSessions : true,
   };
   if (typeof obj.cwd === 'string' && obj.cwd.trim()) out.cwd = obj.cwd.trim();
   if (typeof obj.binaryPath === 'string' && obj.binaryPath.trim()) {

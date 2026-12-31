@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { serializeFileWrite, writeJsonAtomic } from './atomicFile.js';
 import {
   buildAgySubprocessEnv,
+  getAgyAppDataDir,
   getEffectiveProxySummary,
   loadAgyWebConfig,
 } from './agyWebConfig.js';
@@ -74,10 +74,7 @@ export interface AgyStatusResponse {
 }
 
 function getAgySettingsPath(): string {
-  return (
-    process.env.AGY_SETTINGS_FILE ??
-    join(homedir(), '.gemini', 'antigravity-cli', 'settings.json')
-  );
+  return process.env.AGY_SETTINGS_FILE ?? join(getAgyAppDataDir(), 'settings.json');
 }
 
 function computeRevision(raw: string): string {

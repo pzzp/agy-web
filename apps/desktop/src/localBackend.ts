@@ -42,6 +42,8 @@ export interface HealthProbeResult {
   error?: string;
 }
 
+export const DESKTOP_ISOLATED_APP_DATA_DIR = 'agy-web-desktop';
+
 export interface LocalBackendRecord {
   instanceId: string;
   daemonPid: number;
@@ -49,6 +51,7 @@ export interface LocalBackendRecord {
   webPid: number;
   webPort: number;
   authToken: string;
+  appDataDir: string;
   startedAt: string;
   binaryPath: string;
 }
@@ -221,6 +224,10 @@ export function resolveAgyWebLauncher(opts: ResolveLauncherOptions = {}): Resolv
   return null;
 }
 
+export function resolveEffectiveAppDataDir(cfg: LocalServiceConfig): string {
+  return cfg.isolateSessions === false ? '' : DESKTOP_ISOLATED_APP_DATA_DIR;
+}
+
 export function buildServeDaemonArgs(port: number, cfg: LocalServiceConfig): string[] {
   const args = [
     'serve-daemon',
@@ -229,6 +236,10 @@ export function buildServeDaemonArgs(port: number, cfg: LocalServiceConfig): str
     '--daemon-port',
     String(port),
   ];
+  const appDataDir = resolveEffectiveAppDataDir(cfg);
+  if (appDataDir) {
+    args.push('--app-data-dir', appDataDir);
+  }
   if (cfg.cwd?.trim()) {
     args.push('--cwd', cfg.cwd.trim());
   }
@@ -249,6 +260,10 @@ export function buildServeWebArgs(
     '--daemon-url',
     `http://127.0.0.1:${daemonPort}`,
   ];
+  const appDataDir = resolveEffectiveAppDataDir(cfg);
+  if (appDataDir) {
+    args.push('--app-data-dir', appDataDir);
+  }
   if (cfg.cwd?.trim()) {
     args.push('--cwd', cfg.cwd.trim());
   }
@@ -335,6 +350,7 @@ export async function readLocalBackendRecord(
       webPid: parsed.webPid,
       webPort: parsed.webPort,
       authToken: parsed.authToken,
+      appDataDir: typeof parsed.appDataDir === 'string' ? parsed.appDataDir : '',
       startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : '',
       binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath : '',
     };
@@ -399,10 +415,15 @@ export function isOwnedWebHealthy(
 function buildChildEnv(
   configDir: string,
   instanceId: string,
+  appDataDir: string,
   authToken?: string,
 ): NodeJS.ProcessEnv {
   const stateDir = getLocalBackendStateDir(configDir);
   mkdirSync(stateDir, { recursive: true });
+  const isolatedConfigDir = appDataDir ? join(getPrivateBackendDir(configDir), 'config') : '';
+  if (isolatedConfigDir) {
+    mkdirSync(isolatedConfigDir, { recursive: true });
+  }
   const existingNoProxy = [process.env.NO_PROXY, process.env.no_proxy]
     .filter(Boolean)
     .join(',');
@@ -419,6 +440,7 @@ function buildChildEnv(
     AGY_WEB_INSTANCE_ID: instanceId,
     NO_PROXY: mergedNoProxy,
     no_proxy: mergedNoProxy,
+    ...(appDataDir ? { AGY_APP_DATA_DIR: appDataDir, AGY_WEB_CONFIG_DIR: isolatedConfigDir } : {}),
     ...(authToken ? { AGY_WEB_AUTH_TOKEN: authToken } : {}),
   };
 }
@@ -579,8 +601,12 @@ export async function ensureLocalBackendRunning(
   configDir: string,
   resolveOpts: ResolveLauncherOptions = {},
 ): Promise<EnsureLocalBackendResult> {
+  const desiredAppDataDir = resolveEffectiveAppDataDir(cfg);
   const existing = await readLocalBackendRecord(configDir);
-  if (existing) {
+  if (existing && existing.appDataDir !== desiredAppDataDir) {
+    // Isolation mode changed: stop our old owned backend before launching the new profile.
+    await stopLocalBackend(configDir, true);
+  } else if (existing) {
     const daemonAlive = isPidAlive(existing.daemonPid);
     const webAlive = isPidAlive(existing.webPid);
     const daemonHealth = daemonAlive
@@ -624,7 +650,12 @@ export async function ensureLocalBackendRunning(
       const logsDir = getLocalBackendLogsDir(configDir);
       const webLog = join(logsDir, 'web.log');
       const webPort = await findFreeLoopbackPort(new Set([existing.daemonPort]));
-      const env = buildChildEnv(configDir, existing.instanceId, existing.authToken);
+      const env = buildChildEnv(
+        configDir,
+        existing.instanceId,
+        desiredAppDataDir,
+        existing.authToken,
+      );
       const { child: webChild, spawnError } = spawnOwnedProcess(
         launcher,
         buildServeWebArgs(webPort, existing.daemonPort, cfg),
@@ -699,7 +730,7 @@ export async function ensureLocalBackendRunning(
   const daemonLog = join(logsDir, 'daemon.log');
   const webLog = join(logsDir, 'web.log');
 
-  const daemonEnv = buildChildEnv(configDir, instanceId);
+  const daemonEnv = buildChildEnv(configDir, instanceId, desiredAppDataDir);
   const { child: daemonChild, spawnError: daemonSpawnErr } = spawnOwnedProcess(
     launcher,
     buildServeDaemonArgs(daemonPort, cfg),
@@ -726,7 +757,7 @@ export async function ensureLocalBackendRunning(
     };
   }
 
-  const webEnv = buildChildEnv(configDir, instanceId, authToken);
+  const webEnv = buildChildEnv(configDir, instanceId, desiredAppDataDir, authToken);
   const { child: webChild, spawnError: webSpawnErr } = spawnOwnedProcess(
     launcher,
     buildServeWebArgs(webPort, daemonPort, cfg),
@@ -762,6 +793,7 @@ export async function ensureLocalBackendRunning(
     webPid: webChild.pid,
     webPort,
     authToken,
+    appDataDir: desiredAppDataDir,
     startedAt: new Date().toISOString(),
     binaryPath: launcher.displayPath,
   };

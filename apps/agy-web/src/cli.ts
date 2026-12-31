@@ -11,9 +11,11 @@ import {
 } from '../../../packages/server/src/agyBootstrap.js';
 import {
   buildAgySubprocessEnv,
+  DEFAULT_AGY_APP_DATA_DIR,
   ensureLoopbackNoProxyInProcess,
   findInstalledAgyBinary,
   formatHttpUrl,
+  getAgyAppDataDirName,
   getAgyWebConfigPath,
   getAgyWebStateDir,
   getEffectiveProxySummary,
@@ -23,6 +25,7 @@ import {
   resolveAccessibleUrls,
   resolveAgyBinary,
   updateAgyWebConfig,
+  validateAgyAppDataDirName,
   validateProxyUrl,
   type AgyWebConfig,
 } from '../../../packages/server/src/agyWebConfig.js';
@@ -340,6 +343,7 @@ Options:
   --daemon-port <num>    Daemon listen port (default: 31006)
   --daemon-url <url>     Upstream daemon URL for serve-web (omit for single-process embedded)
   --agy <path>           Path to agy binary (auto-detected if omitted)
+  --app-data-dir <name>  Isolated profile dir under ~/.gemini/ (default: antigravity-cli)
   --cwd <dir>            Default workspace directory (default: $HOME)
   --proxy <url>          Outbound proxy for agy (http://, https://, socks5://)
   --no-proxy <list>      Extra comma-separated NO_PROXY hosts
@@ -370,6 +374,10 @@ async function resolveRuntimeParams(flags: Record<string, string | boolean>) {
     (parseInt(process.env.AGY_WEB_DAEMON_PORT ?? '', 10) || cfg.daemonPort || 31006);
   const explicitAgyBin = flagString(flags, 'agy', 'agy-bin');
   const agyBin = resolveAgyBinary(explicitAgyBin ?? cfg.agyBin);
+  const explicitAppDataDir = flagString(flags, 'app-data-dir');
+  const appDataDir = getAgyAppDataDirName(
+    explicitAppDataDir ? validateAgyAppDataDirName(explicitAppDataDir) : cfg.appDataDir,
+  );
   const cwd = flagString(flags, 'cwd') || process.env.AGY_WEB_CWD?.trim() || cfg.cwd || homedir();
   const proxyRaw = flagString(flags, 'proxy');
   const proxy = proxyRaw ? validateProxyUrl(proxyRaw) : undefined;
@@ -385,6 +393,7 @@ async function resolveRuntimeParams(flags: Record<string, string | boolean>) {
     daemonPort,
     explicitAgyBin,
     agyBin,
+    appDataDir,
     cwd,
     proxy,
     noProxy,
@@ -426,6 +435,9 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     '--daemon-port',
     String(params.daemonPort),
     ...(params.explicitAgyBin ? ['--agy', params.explicitAgyBin] : []),
+    ...(params.appDataDir !== DEFAULT_AGY_APP_DATA_DIR
+      ? ['--app-data-dir', params.appDataDir]
+      : []),
     '--cwd',
     params.cwd,
     ...(params.proxy ? ['--proxy', params.proxy] : []),
@@ -440,6 +452,9 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     '--daemon-url',
     daemonUrl,
     ...(params.explicitAgyBin ? ['--agy', params.explicitAgyBin] : []),
+    ...(params.appDataDir !== DEFAULT_AGY_APP_DATA_DIR
+      ? ['--app-data-dir', params.appDataDir]
+      : []),
     '--cwd',
     params.cwd,
     ...(params.proxy ? ['--proxy', params.proxy] : []),
@@ -920,6 +935,7 @@ async function main(): Promise<void> {
         host: flagString(flags, 'daemon-host', 'host'),
         port: flagInt(flags, 'daemon-port', 'port', 'p'),
         agyBin: flagString(flags, 'agy', 'agy-bin'),
+        appDataDir: flagString(flags, 'app-data-dir'),
         cwd: flagString(flags, 'cwd'),
         proxy: proxyRaw ? validateProxyUrl(proxyRaw) : undefined,
         noProxy: flagString(flags, 'no-proxy'),
@@ -933,6 +949,7 @@ async function main(): Promise<void> {
         port: flagInt(flags, 'port', 'p'),
         daemonUrl: flagBool(flags, 'embedded') ? '' : flagString(flags, 'daemon-url'),
         agyBin: flagString(flags, 'agy', 'agy-bin'),
+        appDataDir: flagString(flags, 'app-data-dir'),
         cwd: flagString(flags, 'cwd'),
         staticDir: flagString(flags, 'static-dir'),
         proxy: proxyRaw ? validateProxyUrl(proxyRaw) : undefined,

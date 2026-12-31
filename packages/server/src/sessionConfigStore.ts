@@ -1,8 +1,7 @@
 import { open, readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { serializeFileWrite, writeJsonAtomic } from './atomicFile.js';
-import { resolveDataFilePath } from './agyWebConfig.js';
+import { getAgyBrainDir, resolveDataFilePath } from './agyWebConfig.js';
 
 export type SessionConfigValue = string | boolean;
 
@@ -302,10 +301,7 @@ export async function inferSessionConfigFromTranscriptTail(
   brainRoot?: string,
 ): Promise<Record<string, SessionConfigValue> | null> {
   if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
-  const root =
-    brainRoot ??
-    (process.env.AGY_BRAIN_DIR?.trim() ||
-      join(homedir(), '.gemini', 'antigravity-cli', 'brain'));
+  const root = brainRoot ?? getAgyBrainDir();
   const transcriptPath = join(root, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 
   let tailText = '';

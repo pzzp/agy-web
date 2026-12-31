@@ -7,6 +7,7 @@ export interface DesktopStateSnapshot {
       cwd?: string;
       binaryPath?: string;
       autoStart: boolean;
+      isolateSessions: boolean;
     } | null;
     remoteProfiles: Array<{
       id: string;
@@ -54,6 +55,7 @@ const api = {
     cwd?: string;
     binaryPath?: string;
     autoStart: boolean;
+    isolateSessions?: boolean;
     connectNow?: boolean;
   }): Promise<{ ok: boolean; error?: string; state: DesktopStateSnapshot }> =>
     ipcRenderer.invoke('desktop:save-local', input),

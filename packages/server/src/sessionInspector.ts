@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { getAgyBrainDir } from './agyWebConfig.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -296,7 +297,7 @@ function normalizeTaskId(taskId: string): string {
 }
 
 export function getBrainRoot(): string {
-  return process.env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain');
+  return getAgyBrainDir();
 }
 
 function getConversationsRoot(): string {

@@ -46,7 +46,11 @@ test('sanitizeDesktopConfig strips legacy port/host fields and drops dangling ac
 
   assert.equal(cleaned.activeTarget, null);
   assert.equal(cleaned.closeToTray, false);
-  assert.deepEqual(cleaned.localService, { cwd: '/work', autoStart: true });
+  assert.deepEqual(cleaned.localService, {
+    cwd: '/work',
+    autoStart: true,
+    isolateSessions: true,
+  });
   assert.deepEqual(cleaned.remoteProfiles, [
     { id: 'r1', name: 'Office', url: 'https://office.example.com', authToken: 'tok' },
   ]);
@@ -77,7 +81,11 @@ test('loadDesktopConfig and updateDesktopConfig persist atomically with 0600 per
     );
 
     assert.deepEqual(saved.activeTarget, { kind: 'local' });
-    assert.deepEqual(saved.localService, { cwd: '/tmp/work', autoStart: true });
+    assert.deepEqual(saved.localService, {
+      cwd: '/tmp/work',
+      autoStart: true,
+      isolateSessions: true,
+    });
     assert.equal(saved.remoteProfiles[0]?.url, 'http://192.168.1.20:9527');
     if (process.platform !== 'win32') {
       assert.equal(statSync(cfgPath).mode & 0o777, 0o600);

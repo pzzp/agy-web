@@ -6,14 +6,18 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { cancelAgyOAuthLogin } from '../../../packages/server/src/agyBootstrap.js';
 import {
+  appendAgyAppDataDirArg,
+  DEFAULT_AGY_APP_DATA_DIR,
   ensureLoopbackNoProxyInProcess,
   formatHttpUrl,
+  getAgyAppDataDirName,
   getEffectiveProxySummary,
   isLoopbackHost,
   isWildcardHost,
   loadAgyWebConfig,
   resolveAccessibleUrls,
   resolveAgyBinary,
+  validateAgyAppDataDirName,
 } from '../../../packages/server/src/agyWebConfig.js';
 import { PersistentAcpBridge } from '../../../packages/server/src/bridge.js';
 import { BrowserBridge } from '../../../packages/server/src/browserBridge.js';
@@ -54,6 +58,7 @@ export interface WebServerOptions {
   noProxy?: string;
   authToken?: string;
   noAuth?: boolean;
+  appDataDir?: string;
 }
 
 const AUTH_COOKIE_NAME = 'agy_web_token';
@@ -176,11 +181,18 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     ? `${daemonHttpUrl.replace(/^http/i, 'ws')}/ws`
     : (process.env.ACP_AGENT_WS_URL?.trim() || '');
   let agyBin = resolveAgyBinary(opts.agyBin ?? cfg.agyBin);
-  const agyArgs =
+  const appDataDir = getAgyAppDataDirName(
+    opts.appDataDir ? validateAgyAppDataDirName(opts.appDataDir) : cfg.appDataDir,
+  );
+  if (appDataDir !== DEFAULT_AGY_APP_DATA_DIR) {
+    process.env.AGY_APP_DATA_DIR = appDataDir;
+  }
+  const rawAgyArgs =
     opts.agyArgs ??
     (process.env.AGY_WEB_AGY_ARGS ?? process.env.ACP_AGENT_ARGS ?? 'acp')
       .split(' ')
       .filter(Boolean);
+  const agyArgs = appendAgyAppDataDirArg(rawAgyArgs, appDataDir);
   const cwd =
     opts.cwd?.trim() ||
     process.env.AGY_WEB_CWD?.trim() ||

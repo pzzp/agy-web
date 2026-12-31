@@ -602,6 +602,7 @@ function registerIpcHandlers(): void {
         cwd?: string;
         binaryPath?: string;
         autoStart?: boolean;
+        isolateSessions?: boolean;
         connectNow?: boolean;
       },
     ) => {
@@ -611,6 +612,7 @@ function registerIpcHandlers(): void {
           cwd: input.cwd?.trim() || undefined,
           binaryPath: input.binaryPath?.trim() || undefined,
           autoStart: input.autoStart !== false,
+          isolateSessions: input.isolateSessions !== false,
         });
         config = await updateDesktopConfig(
           (cur) => ({

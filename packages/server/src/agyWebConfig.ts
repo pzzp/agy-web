@@ -17,6 +17,61 @@ export interface AgyWebConfig {
   noProxy?: string;
   /** Optional auth token when binding to non-loopback interfaces. */
   authToken?: string;
+  /** Optional relative profile directory name under `~/.gemini/` for `agy acp --app-data-dir`. */
+  appDataDir?: string;
+}
+
+export const DEFAULT_AGY_APP_DATA_DIR = 'antigravity-cli';
+
+/**
+ * Validate an `agy acp --app-data-dir` profile name. Matches `agy`'s own
+ * contract: must be a relative directory name under `~/.gemini/`.
+ */
+export function validateAgyAppDataDirName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_AGY_APP_DATA_DIR;
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    !/^[A-Za-z0-9._-]+$/.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid app-data-dir "${trimmed}": must be a relative directory name containing only letters, numbers, '.', '_', or '-'`,
+    );
+  }
+  return trimmed;
+}
+
+export function getAgyAppDataDirName(explicit?: string): string {
+  const raw = explicit?.trim() || process.env.AGY_APP_DATA_DIR?.trim();
+  if (!raw) return DEFAULT_AGY_APP_DATA_DIR;
+  return validateAgyAppDataDirName(raw);
+}
+
+export function getAgyAppDataDir(explicit?: string): string {
+  return join(homedir(), '.gemini', getAgyAppDataDirName(explicit));
+}
+
+export function getAgyBrainDir(explicitAppDataDir?: string): string {
+  return (
+    process.env.AGY_BRAIN_DIR?.trim() || join(getAgyAppDataDir(explicitAppDataDir), 'brain')
+  );
+}
+
+export function appendAgyAppDataDirArg(args: string[], appDataDir: string): string[] {
+  const name = validateAgyAppDataDirName(appDataDir);
+  if (name === DEFAULT_AGY_APP_DATA_DIR) return args;
+  const alreadyPresent = args.some(
+    (a) =>
+      a === '--app-data-dir' ||
+      a === '--app_data_dir' ||
+      a.startsWith('--app-data-dir=') ||
+      a.startsWith('--app_data_dir='),
+  );
+  return alreadyPresent ? args : [...args, '--app-data-dir', name];
 }
 
 const VALID_PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:']);
@@ -215,6 +270,14 @@ function sanitizeConfig(raw: unknown): AgyWebConfig {
   if (typeof obj.noProxy === 'string' && obj.noProxy.trim()) out.noProxy = obj.noProxy.trim();
   if (typeof obj.authToken === 'string' && obj.authToken.trim()) {
     out.authToken = obj.authToken.trim();
+  }
+  if (typeof obj.appDataDir === 'string' && obj.appDataDir.trim()) {
+    try {
+      const validated = validateAgyAppDataDirName(obj.appDataDir);
+      if (validated !== DEFAULT_AGY_APP_DATA_DIR) out.appDataDir = validated;
+    } catch {
+      // Ignore malformed appDataDir stored on disk rather than crashing startup
+    }
   }
   return out;
 }

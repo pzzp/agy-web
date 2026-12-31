@@ -6,11 +6,15 @@ import {
   isSafeSubagentId,
 } from '../../../packages/server/src/sessionInspector.js';
 import {
+  appendAgyAppDataDirArg,
+  DEFAULT_AGY_APP_DATA_DIR,
   ensureLoopbackNoProxyInProcess,
+  getAgyAppDataDirName,
   getEffectiveProxySummary,
   isLoopbackHost,
   loadAgyWebConfig,
   resolveAgyBinary,
+  validateAgyAppDataDirName,
   validateProxyUrl,
 } from '../../../packages/server/src/agyWebConfig.js';
 import { getBuildInfo } from '../../../packages/server/src/buildInfo.js';
@@ -25,6 +29,7 @@ export interface DaemonServerOptions {
   cwd?: string;
   proxy?: string;
   noProxy?: string;
+  appDataDir?: string;
 }
 
 interface DaemonWsData {
@@ -56,11 +61,18 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
       cfg.daemonPort ||
       31006);
   let currentAgyBin = resolveAgyBinary(opts.agyBin ?? cfg.agyBin);
-  const agyArgs =
+  const appDataDir = getAgyAppDataDirName(
+    opts.appDataDir ? validateAgyAppDataDirName(opts.appDataDir) : cfg.appDataDir,
+  );
+  if (appDataDir !== DEFAULT_AGY_APP_DATA_DIR) {
+    process.env.AGY_APP_DATA_DIR = appDataDir;
+  }
+  const rawAgyArgs =
     opts.agyArgs ??
     (process.env.AGY_WEB_AGY_ARGS ?? process.env.ACP_AGENT_ARGS ?? 'acp')
       .split(' ')
       .filter(Boolean);
+  const agyArgs = appendAgyAppDataDirArg(rawAgyArgs, appDataDir);
   const cwd =
     opts.cwd?.trim() ||
     process.env.AGY_WEB_CWD?.trim() ||

@@ -19,13 +19,23 @@ import {
   stopLocalBackend,
 } from '../dist/localBackend.js';
 
-test('buildServeDaemonArgs and buildServeWebArgs bind strictly to 127.0.0.1', () => {
+test('buildServeDaemonArgs and buildServeWebArgs bind strictly to 127.0.0.1 and honor session isolation', () => {
   assert.deepEqual(
-    buildServeDaemonArgs(41001, { cwd: '/work', autoStart: true }),
-    ['serve-daemon', '--daemon-host', '127.0.0.1', '--daemon-port', '41001', '--cwd', '/work'],
+    buildServeDaemonArgs(41001, { cwd: '/work', autoStart: true, isolateSessions: true }),
+    [
+      'serve-daemon',
+      '--daemon-host',
+      '127.0.0.1',
+      '--daemon-port',
+      '41001',
+      '--app-data-dir',
+      'agy-web-desktop',
+      '--cwd',
+      '/work',
+    ],
   );
   assert.deepEqual(
-    buildServeWebArgs(41002, 41001, { cwd: '/work', autoStart: true }),
+    buildServeWebArgs(41002, 41001, { cwd: '/work', autoStart: true, isolateSessions: false }),
     [
       'serve-web',
       '--host',
@@ -212,13 +222,14 @@ srv.listen(port, '127.0.0.1');
   const configDir = join(dir, 'cfg');
   try {
     const first = await ensureLocalBackendRunning(
-      { binaryPath: fakeBin, autoStart: true },
+      { binaryPath: fakeBin, autoStart: true, isolateSessions: true },
       configDir,
     );
     assert.equal(first.ok, true, first.error);
     assert.equal(first.reusedDaemon, false);
     assert.equal(first.reusedWeb, false);
     assert.ok(first.record);
+    assert.equal(first.record.appDataDir, 'agy-web-desktop');
     assert.notEqual(first.record.daemonPort, first.record.webPort);
 
     const status = await probeOwnedLocalStatus(configDir);
@@ -226,13 +237,22 @@ srv.listen(port, '127.0.0.1');
     assert.equal(status.instanceId, first.record.instanceId);
 
     const second = await ensureLocalBackendRunning(
-      { binaryPath: fakeBin, autoStart: true },
+      { binaryPath: fakeBin, autoStart: true, isolateSessions: true },
       configDir,
     );
     assert.equal(second.ok, true);
     assert.equal(second.reusedDaemon, true);
     assert.equal(second.reusedWeb, true);
     assert.equal(second.record.instanceId, first.record.instanceId);
+
+    const switched = await ensureLocalBackendRunning(
+      { binaryPath: fakeBin, autoStart: true, isolateSessions: false },
+      configDir,
+    );
+    assert.equal(switched.ok, true);
+    assert.equal(switched.reusedDaemon, false);
+    assert.equal(switched.record.appDataDir, '');
+    assert.notEqual(switched.record.instanceId, first.record.instanceId);
 
     await stopLocalBackend(configDir, true);
     assert.equal(await readLocalBackendRecord(configDir), null);
