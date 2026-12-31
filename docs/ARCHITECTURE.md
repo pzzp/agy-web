@@ -41,7 +41,8 @@ flowchart TB
 
 - `packages/core` 是框架无关核心包，只暴露协议、状态和 actions。
 - `packages/react` 只依赖 core，把 vanilla store 转为 React hooks 和组件。
-- `examples/*` 只作为集成示例，不反向决定核心 API。
+- `apps/*` 作为具体应用入口（`apps/agy-web`、`apps/web`），不反向污染 `@acp-components/core` 与 `@acp-components/react` 的公共 API。
+- `packages/server` 承载服务端共享模块，不依赖 `@acp-components/core` 或 React。
 
 ### 3.2 状态边界
 

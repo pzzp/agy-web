@@ -34,11 +34,11 @@ AGY Web 是面向 **Google Antigravity（`agy`）** 的第三方自托管 Web �
 | 目录 | 说明 |
 | --- | --- |
 | [`apps/agy-web`](apps/agy-web) | 独立 CLI、Bun HTTP/WS 服务端（`serve-web`、`serve-daemon`）、代理与配置管理、单文件打包脚本 |
+| [`apps/web`](apps/web) | Web 前端 Vite 应用入口 |
 | [`packages/core`](packages/core) | 无框架依赖的 ACP 客户端、传输层与 Zustand vanilla 状态仓库 |
 | [`packages/react`](packages/react) | React 工作台组件、Hooks 以及 Markdown / Mermaid / Monaco / xterm 集成 |
-| [`examples/server`](examples/server) | 共享服务端模块（常驻 ACP 桥接、会话/任务/子代理检查器、文件系统、Git、PTY、Browser Bridge） |
-| [`examples/demo`](examples/demo) | Web 前端应用入口 |
-| [`examples/browser-bridge-extension`](examples/browser-bridge-extension) | 可选的 MV3 浏览器扩展，用于复用本地浏览器登录态读取白名单页面 |
+| [`packages/server`](packages/server) | 共享服务端模块（常驻 ACP 桥接、会话/任务/子代理检查器、文件系统、Git、PTY、Browser Bridge） |
+| [`extensions/browser-bridge`](extensions/browser-bridge) | 可选的 MV3 浏览器扩展，用于复用本地浏览器登录态读取白名单页面 |
 
 ## 构建与运行
 

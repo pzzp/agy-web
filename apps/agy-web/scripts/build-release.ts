@@ -3,9 +3,9 @@
  * Builds the standalone native `agy-web` executable via `bun build --compile`.
  *
  * Pipeline:
- * 1. Build frontend packages (@acp-components/core, @acp-components/react, @acp-components/demo)
+ * 1. Build frontend packages (@acp-components/core, @acp-components/react, @acp-components/web)
  *    unless `--skip-web` is passed.
- * 2. Package `examples/browser-bridge-extension/` into `examples/browser-bridge-extension.zip`.
+ * 2. Package `extensions/browser-bridge/` into `dist/browser-bridge-extension.zip`.
  * 3. Generate a temporary `apps/agy-web/src/embeddedAssets.ts` importing every static file
  *    and the extension zip via `with { type: 'file' }` so Bun embeds them in the binary.
  * 4. Compile `apps/agy-web/src/cli.ts` into `dist/agy-web` (or `--outfile <path>`).
@@ -21,9 +21,9 @@ import { deflateRawSync } from 'node:zlib';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(__dirname, '../../..');
-const demoDistDir = join(repoRoot, 'examples/demo/dist');
-const extSourceDir = join(repoRoot, 'examples/browser-bridge-extension');
-const extZipPath = join(repoRoot, 'examples/browser-bridge-extension.zip');
+const webDistDir = join(repoRoot, 'apps/web/dist');
+const extSourceDir = join(repoRoot, 'extensions/browser-bridge');
+const extZipPath = join(repoRoot, 'dist/browser-bridge-extension.zip');
 const embeddedAssetsPath = join(repoRoot, 'apps/agy-web/src/embeddedAssets.ts');
 const cliEntryPath = join(repoRoot, 'apps/agy-web/src/cli.ts');
 
@@ -47,7 +47,7 @@ function parseArgs(argv: string[]) {
       console.log(`Usage: bun apps/agy-web/scripts/build-release.ts [options]
 
 Options:
-  --skip-web          Reuse existing examples/demo/dist without rebuilding frontend
+  --skip-web          Reuse existing apps/web/dist without rebuilding frontend
   --outfile <path>    Output binary path (default: dist/agy-web or dist/agy-web.exe)
   --target <target>   Bun cross-compile target:
                         bun-linux-x64 | bun-windows-x64 | bun-darwin-arm64 | all
@@ -266,7 +266,7 @@ function generateEmbeddedManifest(assetFiles: string[], includeExtZip: boolean):
   assetFiles.forEach((absPath, idx) => {
     const relImport = relative(srcDir, absPath).split('\\').join('/');
     const importSpec = relImport.startsWith('.') ? relImport : `./${relImport}`;
-    const urlPath = `/${relative(demoDistDir, absPath).split('\\').join('/')}`;
+    const urlPath = `/${relative(webDistDir, absPath).split('\\').join('/')}`;
     lines.push(`import asset_${idx} from ${JSON.stringify(importSpec)} with { type: 'file' };`);
     mapEntries.push(`  [${JSON.stringify(urlPath)}, asset_${idx}],`);
   });
@@ -297,16 +297,16 @@ async function main() {
   if (!skipWeb) {
     runOrFail('pnpm', ['--filter', '@acp-components/core', 'build'], repoRoot);
     runOrFail('pnpm', ['--filter', '@acp-components/react', 'build'], repoRoot);
-    runOrFail('pnpm', ['--filter', '@acp-components/demo', 'build'], repoRoot);
+    runOrFail('pnpm', ['--filter', '@acp-components/web', 'build'], repoRoot);
   }
 
-  if (!existsSync(join(demoDistDir, 'index.html'))) {
-    throw new Error(`Frontend build missing: ${join(demoDistDir, 'index.html')}`);
+  if (!existsSync(join(webDistDir, 'index.html'))) {
+    throw new Error(`Frontend build missing: ${join(webDistDir, 'index.html')}`);
   }
 
   packageBrowserExtensionZip();
 
-  const assetFiles = collectFiles(demoDistDir);
+  const assetFiles = collectFiles(webDistDir);
   const includeExtZip = existsSync(extZipPath);
   console.log(
     `[build-release] Embedding ${assetFiles.length} static files${includeExtZip ? ' + browser-bridge-extension.zip' : ''}...`,

@@ -2,7 +2,6 @@ node_modules
 dist
 *.tsbuildinfo
 .vite
-examples/browser-bridge-extension.zip
 .DS_Store
 .bitfun/
 .claude

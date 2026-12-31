@@ -1,5 +1,5 @@
 import type { ServerWebSocket } from 'bun';
-import { SOCKET_OPEN, type BridgeSocket, type SocketRawData } from '../../../examples/server/src/socketTypes.js';
+import { SOCKET_OPEN, type BridgeSocket, type SocketRawData } from '../../../packages/server/src/socketTypes.js';
 
 type MessageListener = (data: SocketRawData) => void;
 type CloseListener = () => void;

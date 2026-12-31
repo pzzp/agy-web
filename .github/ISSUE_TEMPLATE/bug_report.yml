@@ -13,9 +13,10 @@ body:
       options:
         - '@acp-components/core'
         - '@acp-components/react'
-        - Web demo
-        - Tauri example
-        - Server bridge
+        - '@acp-components/server'
+        - 'apps/web (Web UI)'
+        - 'apps/agy-web (CLI / runtime)'
+        - 'extensions/browser-bridge'
         - Documentation
     validations:
       required: true

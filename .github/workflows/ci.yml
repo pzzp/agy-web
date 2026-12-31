@@ -45,5 +45,5 @@ jobs:
       - name: Build packages
         run: pnpm build
 
-      - name: Build demo
-        run: pnpm --filter @acp-components/demo build
+      - name: Build web
+        run: pnpm --filter @acp-components/web build

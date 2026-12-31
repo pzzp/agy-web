@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { cancelAgyOAuthLogin } from '../../../examples/server/src/agyBootstrap.js';
+import { cancelAgyOAuthLogin } from '../../../packages/server/src/agyBootstrap.js';
 import {
   ensureLoopbackNoProxyInProcess,
   formatHttpUrl,
@@ -14,16 +14,16 @@ import {
   loadAgyWebConfig,
   resolveAccessibleUrls,
   resolveAgyBinary,
-} from '../../../examples/server/src/agyWebConfig.js';
-import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
-import { BrowserBridge } from '../../../examples/server/src/browserBridge.js';
-import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
+} from '../../../packages/server/src/agyWebConfig.js';
+import { PersistentAcpBridge } from '../../../packages/server/src/bridge.js';
+import { BrowserBridge } from '../../../packages/server/src/browserBridge.js';
+import { getBuildInfo } from '../../../packages/server/src/buildInfo.js';
 import {
   getPublicSessionShare,
   prefersShareMarkdown,
   renderShareMarkdown,
   renderShareShellHtml,
-} from '../../../examples/server/src/sessionShares.js';
+} from '../../../packages/server/src/sessionShares.js';
 import {
   COMPRESSIBLE_STATIC_EXTS,
   createApiHandler,
@@ -33,11 +33,11 @@ import {
   isLoopbackDirect,
   jsonRes,
   MIME,
-} from '../../../examples/server/src/routes/index.js';
+} from '../../../packages/server/src/routes/index.js';
 import {
   attachTerminalWebSocket,
   shutdownAllTerminals,
-} from '../../../examples/server/src/terminalBridge.js';
+} from '../../../packages/server/src/terminalBridge.js';
 import { BunBridgeSocket } from './bunSocket.js';
 import { EMBEDDED_ASSETS, EMBEDDED_EXTENSION_ZIP } from './embeddedAssets.js';
 
@@ -197,7 +197,7 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     process.env.AGY_WEB_STATIC_DIR?.trim() ||
     process.env.ACP_STATIC_DIR?.trim() ||
     '';
-  const staticDir = resolve(explicitStaticDir || join(__dirname, '../../../examples/demo/dist'));
+  const staticDir = resolve(explicitStaticDir || join(__dirname, '../../web/dist'));
   const useEmbeddedStatic = !explicitStaticDir && EMBEDDED_ASSETS.size > 0;
 
   const explicitExtZip =
@@ -206,7 +206,7 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     process.env.ACP_BROWSER_BRIDGE_ZIP?.trim() ||
     '';
   const diskExtZip = resolve(
-    explicitExtZip || join(__dirname, '../../../examples/browser-bridge-extension.zip'),
+    explicitExtZip || join(__dirname, '../../../dist/browser-bridge-extension.zip'),
   );
   const extensionZipPath =
     !explicitExtZip && EMBEDDED_EXTENSION_ZIP ? EMBEDDED_EXTENSION_ZIP : diskExtZip;

@@ -9,16 +9,15 @@ pnpm install                         # Install all deps
 pnpm build                           # Build both packages (core → react)
 pnpm build:core                      # Build only @acp-components/core
 pnpm build:react                     # Build only @acp-components/react
-pnpm lint                            # Lint all TypeScript in packages/*/src
+pnpm lint                            # Lint packages/*/src/**/*.{ts,tsx} and apps/agy-web/src/**/*.ts
+pnpm test:server                     # Build and test @acp-components/server
 ```
 
-### Web Demo
+### Web App
 
 ```bash
-pnpm dev:server                      # Terminal 1 — WebSocket ↔ stdio bridge
-pnpm dev                             # Terminal 2 — Vite dev server at localhost:5173
-pnpm dev:tauri                       # Tauri desktop dev (stdio transport)
-pnpm build:tauri                     # Tauri production build
+pnpm dev:agy-web                     # Run agy-web daemon + web server in foreground
+pnpm dev                             # Vite dev server at localhost:5173 (proxies /api, /share, /ws to 31004)
 ```
 
 ### Running a single test
@@ -53,7 +52,7 @@ Application Layer (Vite Demo / Tauri / Custom Apps)
        built on ↓
      @agentclientprotocol/sdk (ACP protocol types + ClientSideConnection)
 
-Platform Layer (orthogonal to the above): a `Platform` interface (defined in `@acp-components/react`) + `PlatformContext`/`usePlatform()` provide host-native capabilities to the UI. The interface is **sharded** into cohesive slices — `fs?` (readDirectory/readFileContent/writeFileContent?/watchFileTree?), `dialogs?` (openLink/openFilePicker/notify), `storage` (always required), `openExternalEditor?` (host takes over file opening, bypassing built-in FileViewer), `updater?`, `system?` (restart?/exportLogs?) — capability is expressed by slice / method presence; callers guard with `?.` at the use site. Each host (web demo, Tauri template) implements its own `Platform` (`createWebPlatform` / `createTauriPlatform`). Workspace load/save is NOT on `Platform` — it lives in the `useWorkspacesPersistence` hook, backed by `storage('workspaces')`. core does NOT implement `Platform` — it only owns the shared primitive types (`PlatformKind`, `PlatformStorage`, `UpdaterState`, …).
+Platform Layer (orthogonal to the above): a `Platform` interface (defined in `@acp-components/react`) + `PlatformContext`/`usePlatform()` provide host-native capabilities to the UI. The interface is **sharded** into cohesive slices — `fs?` (readDirectory/readFileContent/writeFileContent?/watchFileTree?), `dialogs?` (openLink/openFilePicker/notify), `storage` (always required), `openExternalEditor?` (host takes over file opening, bypassing built-in FileViewer), `updater?`, `system?` (restart?/exportLogs?) — capability is expressed by slice / method presence; callers guard with `?.` at the use site. Each host implements its own `Platform` (e.g. `createWebPlatform`). Workspace load/save is NOT on `Platform` — it lives in the `useWorkspacesPersistence` hook, backed by `storage('workspaces')`. core does NOT implement `Platform` — it only owns the shared primitive types (`PlatformKind`, `PlatformStorage`, `UpdaterState`, …).
 ```
 
 **Critical rules**:
@@ -140,7 +139,7 @@ Implement `AcpTransport` interface (`connect/disconnect/onClose/onError`) and pa
 
 ### Platform Extension Point
 
-Implement the `Platform` interface (defined in `packages/react/src/context/PlatformContext.tsx`) and inject it via `<PlatformProvider platform={instance}>` at the app root (above `I18nProvider` and `AcpProvider`). Provide whichever slices your host backs (`fs` / `dialogs` / `openExternalEditor` / `updater` / `system`); `storage` is required. Capability is expressed by slice / method presence — callers guard with `?.`; no separate capability flags. Reference factories: `createWebPlatform()` (`examples/demo/src/webPlatform.ts`) and `createTauriPlatform()` (`examples/tauri/src/tauriPlatform.ts`). By default `PlatformProvider` mounts `<PlatformWorkspacesAuto>` (workspace load/save via `platform.storage('workspaces')`), `<PlatformFileTreeAuto>` (drives `fileTreeStore` from `platform.fs.readDirectory` / `watchFileTree`), and `<PlatformFileViewerAuto>` (wires `platform.fs.readFileContent` + `platform.openExternalEditor` to `fileViewerStore`) — set `autoWorkspaces={false}` / `autoFileTree={false}` / `autoFileViewer={false}` to wire your own. `AcpProvider` no longer takes `defaultCwd`; the initial workspace set comes from `<PlatformWorkspacesAuto>`.
+Implement the `Platform` interface (defined in `packages/react/src/context/PlatformContext.tsx`) and inject it via `<PlatformProvider platform={instance}>` at the app root (above `I18nProvider` and `AcpProvider`). Provide whichever slices your host backs (`fs` / `dialogs` / `openExternalEditor` / `updater` / `system`); `storage` is required. Capability is expressed by slice / method presence — callers guard with `?.`; no separate capability flags. Reference factory: `createWebPlatform()` (`apps/web/src/webPlatform.ts`). By default `PlatformProvider` mounts `<PlatformWorkspacesAuto>` (workspace load/save via `platform.storage('workspaces')`), `<PlatformFileTreeAuto>` (drives `fileTreeStore` from `platform.fs.readDirectory` / `watchFileTree`), and `<PlatformFileViewerAuto>` (wires `platform.fs.readFileContent` + `platform.openExternalEditor` to `fileViewerStore`) — set `autoWorkspaces={false}` / `autoFileTree={false}` / `autoFileViewer={false}` to wire your own. `AcpProvider` no longer takes `defaultCwd`; the initial workspace set comes from `<PlatformWorkspacesAuto>`.
 
 ## Style Rules
 
@@ -152,7 +151,7 @@ Implement the `Platform` interface (defined in `packages/react/src/context/Platf
 
 ## Key Conventions
 
-- Monorepo with pnpm workspaces (no npm/yarn). `packages/*` and `examples/*` are workspace packages.
+- Monorepo with pnpm workspaces (no npm/yarn). `packages/*` and `apps/*` are workspace packages.
 - TypeScript strict mode. ES2022 target, ESNext modules, bundler module resolution.
 - Each package builds with Vite library mode (dual ESM/CJS output) + `tsc --emitDeclarationOnly` for types.
 - SCSS Modules for React component styles. Global theme variables in `react/src/styles/`.

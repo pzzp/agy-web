@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import {
   getAgyBootstrapStatus,
   installAgyBinary,
-} from '../../../examples/server/src/agyBootstrap.js';
+} from '../../../packages/server/src/agyBootstrap.js';
 import {
   buildAgySubprocessEnv,
   ensureLoopbackNoProxyInProcess,
@@ -25,8 +25,8 @@ import {
   updateAgyWebConfig,
   validateProxyUrl,
   type AgyWebConfig,
-} from '../../../examples/server/src/agyWebConfig.js';
-import { formatBuildVersion, getBuildInfo } from '../../../examples/server/src/buildInfo.js';
+} from '../../../packages/server/src/agyWebConfig.js';
+import { formatBuildVersion, getBuildInfo } from '../../../packages/server/src/buildInfo.js';
 import { runDaemonServer } from './daemonServer.js';
 import { runWebServer } from './webServer.js';
 
@@ -788,7 +788,7 @@ async function handleInstallAgy(flags: Record<string, string | boolean>): Promis
     ? join(flagString(flags, 'dir')!, process.platform === 'win32' ? 'agy.exe' : 'agy')
     : undefined;
   let lastPct = -1;
-  const unsub = (await import('../../../examples/server/src/agyBootstrap.js')).subscribeAgyInstallProgress((p) => {
+  const unsub = (await import('../../../packages/server/src/agyBootstrap.js')).subscribeAgyInstallProgress((p) => {
     if (p.state === 'downloading' && p.percent !== lastPct) {
       lastPct = p.percent;
       const mb = (p.downloadedBytes / (1024 * 1024)).toFixed(1);

@@ -34,11 +34,11 @@ The CLI supports both self-managed daemon/web execution and single-process foreg
 | Path | Role |
 | --- | --- |
 | [`apps/agy-web`](apps/agy-web) | Standalone CLI, Bun HTTP/WS server (`serve-web`, `serve-daemon`), proxy/config management, and release build script |
+| [`apps/web`](apps/web) | Web frontend Vite application entry point |
 | [`packages/core`](packages/core) | Framework-agnostic ACP client, transport layer, and Zustand vanilla stores |
 | [`packages/react`](packages/react) | React workbench UI components, hooks, Markdown/Mermaid/Monaco/xterm integrations |
-| [`examples/server`](examples/server) | Shared server modules (persistent ACP bridge, session/task/subagent inspector, filesystem, git, PTY, browser bridge) |
-| [`examples/demo`](examples/demo) | Web frontend application entry point |
-| [`examples/browser-bridge-extension`](examples/browser-bridge-extension) | Optional MV3 browser extension for authenticated local page reading |
+| [`packages/server`](packages/server) | Shared server modules (persistent ACP bridge, session/task/subagent inspector, filesystem, git, PTY, browser bridge) |
+| [`extensions/browser-bridge`](extensions/browser-bridge) | Optional MV3 browser extension for authenticated local page reading |
 
 ## Build & Run
 

@@ -20,7 +20,7 @@ export interface BuildInfo {
 let cachedBuildInfo: BuildInfo | null = null;
 
 function readSourcePackageVersion(repoRoot: string): string {
-  for (const rel of ['apps/agy-web/package.json', 'examples/server/package.json']) {
+  for (const rel of ['apps/agy-web/package.json', 'packages/server/package.json']) {
     try {
       const raw = JSON.parse(readFileSync(join(repoRoot, rel), 'utf-8')) as { version?: unknown };
       if (typeof raw.version === 'string' && raw.version.trim()) {

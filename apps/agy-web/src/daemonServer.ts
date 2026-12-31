@@ -1,10 +1,10 @@
 import { homedir } from 'node:os';
-import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
+import { PersistentAcpBridge } from '../../../packages/server/src/bridge.js';
 import {
   dismissSessionSubagent,
   isSafeSessionId,
   isSafeSubagentId,
-} from '../../../examples/server/src/sessionInspector.js';
+} from '../../../packages/server/src/sessionInspector.js';
 import {
   ensureLoopbackNoProxyInProcess,
   getEffectiveProxySummary,
@@ -12,9 +12,9 @@ import {
   loadAgyWebConfig,
   resolveAgyBinary,
   validateProxyUrl,
-} from '../../../examples/server/src/agyWebConfig.js';
-import { getBuildInfo } from '../../../examples/server/src/buildInfo.js';
-import { isLoopbackDirect } from '../../../examples/server/src/routes/httpUtils.js';
+} from '../../../packages/server/src/agyWebConfig.js';
+import { getBuildInfo } from '../../../packages/server/src/buildInfo.js';
+import { isLoopbackDirect } from '../../../packages/server/src/routes/httpUtils.js';
 import { BunBridgeSocket } from './bunSocket.js';
 
 export interface DaemonServerOptions {

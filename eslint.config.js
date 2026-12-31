@@ -15,7 +15,6 @@ export default tseslint.config(
     // Lint package, server, and app sources (matches the root `lint` script target).
     files: [
       'packages/*/src/**/*.{ts,tsx}',
-      'examples/server/src/**/*.ts',
       'apps/agy-web/src/**/*.ts',
     ],
     languageOptions: {
