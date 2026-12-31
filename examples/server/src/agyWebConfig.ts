@@ -1,6 +1,6 @@
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { serializeFileWrite, writeJsonAtomic } from './atomicFile.js';
 
@@ -29,6 +29,64 @@ const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
  */
 export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTNAMES.has(host.trim().toLowerCase());
+}
+
+export function isWildcardHost(host: string): boolean {
+  const trimmed = host.trim();
+  return !trimmed || trimmed === '0.0.0.0' || trimmed === '::' || trimmed === '[::]';
+}
+
+export function formatHttpUrl(host: string, port: number): string {
+  const trimmed = host.trim();
+  const formatted =
+    trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+  return `http://${formatted}:${port}`;
+}
+
+export function resolveAccessibleUrls(
+  host: string,
+  port: number,
+  interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
+): { localUrl: string | null; networkUrls: string[] } {
+  const trimmed = host.trim();
+  if (!isWildcardHost(trimmed)) {
+    const url = formatHttpUrl(trimmed, port);
+    return isLoopbackHost(trimmed)
+      ? { localUrl: url, networkUrls: [] }
+      : { localUrl: null, networkUrls: [url] };
+  }
+
+  const includeIpv6 = trimmed === '::' || trimmed === '[::]';
+  const ipv4: string[] = [];
+  const ipv6: string[] = [];
+  const seen = new Set<string>();
+
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.internal || !info.address) continue;
+      if (info.family === 'IPv4') {
+        if (info.address === '0.0.0.0' || info.address.startsWith('169.254.')) continue;
+        if (!seen.has(info.address)) {
+          seen.add(info.address);
+          ipv4.push(formatHttpUrl(info.address, port));
+        }
+      } else if (includeIpv6 && info.family === 'IPv6') {
+        const addr = info.address.split('%')[0];
+        if (!addr || addr === '::' || /^fe[89ab][0-9a-f]:/i.test(addr)) continue;
+        const key = addr.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          ipv6.push(formatHttpUrl(addr, port));
+        }
+      }
+    }
+  }
+
+  return {
+    localUrl: formatHttpUrl('127.0.0.1', port),
+    networkUrls: [...ipv4, ...ipv6],
+  };
 }
 
 export function getAgyWebConfigDir(): string {

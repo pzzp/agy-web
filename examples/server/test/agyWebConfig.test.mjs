@@ -7,10 +7,13 @@ import test from 'node:test';
 import {
   buildAgySubprocessEnv,
   ensureLoopbackNoProxyInProcess,
+  formatHttpUrl,
   getEffectiveProxySummary,
   isLoopbackHost,
+  isWildcardHost,
   loadAgyWebConfig,
   mergeNoProxyList,
+  resolveAccessibleUrls,
   resolveDataFilePath,
   updateAgyWebConfig,
   validateProxyUrl,
@@ -205,6 +208,74 @@ test('isLoopbackHost matches loopback addresses case-insensitively and excludes 
   assert.equal(isLoopbackHost('::'), false);
   assert.equal(isLoopbackHost('[::]'), false);
   assert.equal(isLoopbackHost('192.168.1.20'), false);
+});
+
+test('isWildcardHost and formatHttpUrl handle IPv4, IPv6, and wildcard bind addresses', () => {
+  assert.equal(isWildcardHost(''), true);
+  assert.equal(isWildcardHost('0.0.0.0'), true);
+  assert.equal(isWildcardHost('::'), true);
+  assert.equal(isWildcardHost('[::]'), true);
+  assert.equal(isWildcardHost('127.0.0.1'), false);
+  assert.equal(isWildcardHost('192.168.1.20'), false);
+  assert.equal(isWildcardHost('::1'), false);
+
+  assert.equal(formatHttpUrl('127.0.0.1', 31004), 'http://127.0.0.1:31004');
+  assert.equal(formatHttpUrl('::1', 31004), 'http://[::1]:31004');
+  assert.equal(formatHttpUrl('[::1]', 31004), 'http://[::1]:31004');
+  assert.equal(formatHttpUrl('2001:db8::1', 31004), 'http://[2001:db8::1]:31004');
+});
+
+test('resolveAccessibleUrls returns external network addresses for wildcard binds', () => {
+  const sampleInterfaces = {
+    lo: [
+      { address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' },
+      { address: '::1', netmask: 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', family: 'IPv6', mac: '00:00:00:00:00:00', internal: true, cidr: '::1/128' },
+    ],
+    eth0: [
+      { address: '192.168.1.20', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.168.1.20/24' },
+      { address: '192.168.1.20', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.168.1.20/24' },
+      { address: 'fe80::1234', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '00:11:22:33:44:55', internal: false, cidr: 'fe80::1234/64' },
+      { address: '2001:DB8::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '00:11:22:33:44:55', internal: false, cidr: '2001:db8::1/64' },
+      { address: '2001:db8::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '00:11:22:33:44:55', internal: false, cidr: '2001:db8::1/64' },
+    ],
+    apipa: [
+      { address: '169.254.10.2', netmask: '255.255.0.0', family: 'IPv4', mac: '00:11:22:33:44:56', internal: false, cidr: '169.254.10.2/16' },
+      { address: '0.0.0.0', netmask: '0.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '0.0.0.0/0' },
+      { address: '::', netmask: '::', family: 'IPv6', mac: '00:00:00:00:00:00', internal: false, cidr: '::/0' },
+    ],
+    tailscale0: [
+      { address: '100.64.0.8', netmask: '255.255.255.255', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '100.64.0.8/32' },
+    ],
+  };
+
+  assert.deepEqual(resolveAccessibleUrls('127.0.0.1', 31004, sampleInterfaces), {
+    localUrl: 'http://127.0.0.1:31004',
+    networkUrls: [],
+  });
+  assert.deepEqual(resolveAccessibleUrls('192.168.1.20', 31004, sampleInterfaces), {
+    localUrl: null,
+    networkUrls: ['http://192.168.1.20:31004'],
+  });
+  assert.deepEqual(resolveAccessibleUrls('2001:db8::2', 31004, sampleInterfaces), {
+    localUrl: null,
+    networkUrls: ['http://[2001:db8::2]:31004'],
+  });
+  assert.deepEqual(resolveAccessibleUrls('0.0.0.0', 31004, sampleInterfaces), {
+    localUrl: 'http://127.0.0.1:31004',
+    networkUrls: ['http://192.168.1.20:31004', 'http://100.64.0.8:31004'],
+  });
+  assert.deepEqual(resolveAccessibleUrls('::', 31004, sampleInterfaces), {
+    localUrl: 'http://127.0.0.1:31004',
+    networkUrls: [
+      'http://192.168.1.20:31004',
+      'http://100.64.0.8:31004',
+      'http://[2001:DB8::1]:31004',
+    ],
+  });
+  assert.deepEqual(resolveAccessibleUrls('[::]', 31004, { lo: sampleInterfaces.lo }), {
+    localUrl: 'http://127.0.0.1:31004',
+    networkUrls: [],
+  });
 });
 
 test('updateAgyWebConfig refuses to overwrite corrupt config.json and restricts permissions to 0600', async () => {

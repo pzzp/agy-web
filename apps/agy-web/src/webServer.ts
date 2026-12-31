@@ -7,9 +7,12 @@ import { gzipSync } from 'node:zlib';
 import { cancelAgyOAuthLogin } from '../../../examples/server/src/agyBootstrap.js';
 import {
   ensureLoopbackNoProxyInProcess,
+  formatHttpUrl,
   getEffectiveProxySummary,
   isLoopbackHost,
+  isWildcardHost,
   loadAgyWebConfig,
+  resolveAccessibleUrls,
   resolveAgyBinary,
 } from '../../../examples/server/src/agyWebConfig.js';
 import { PersistentAcpBridge } from '../../../examples/server/src/bridge.js';
@@ -699,7 +702,15 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
   });
 
   serverRef = server;
-  console.log(`[agy-web] listening on http://${host}:${server.port}`);
+  const bindUrl = formatHttpUrl(host, server.port);
+  const { localUrl, networkUrls } = resolveAccessibleUrls(host, server.port);
+  console.log(`[agy-web] listening on ${bindUrl}`);
+  if (isWildcardHost(host)) {
+    if (localUrl) console.log(`[agy-web] local:   ${localUrl}`);
+    for (const url of networkUrls) {
+      console.log(`[agy-web] network: ${url}`);
+    }
+  }
   console.log(
     `[agy-web] assets: ${useEmbeddedStatic ? `embedded (${EMBEDDED_ASSETS.size} files)` : staticDir}`,
   );
@@ -709,7 +720,12 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     console.log(`[agy-web] embedded agent: ${agyBin} ${agyArgs.join(' ')} (cwd=${cwd})`);
   }
   if (requiredAuthToken) {
-    console.log(`[agy-web] auth enabled — open http://${host}:${server.port}/ and sign in with token:`);
+    const loginUrl = networkUrls.length === 1 ? networkUrls[0] : (localUrl ?? bindUrl);
+    console.log(
+      networkUrls.length > 1
+        ? '[agy-web] auth enabled — open any URL above and sign in with token:'
+        : `[agy-web] auth enabled — open ${loginUrl}/ and sign in with token:`,
+    );
     console.log(`[agy-web] token: ${requiredAuthToken}`);
   }
 

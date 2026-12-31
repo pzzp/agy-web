@@ -13,11 +13,14 @@ import {
   buildAgySubprocessEnv,
   ensureLoopbackNoProxyInProcess,
   findInstalledAgyBinary,
+  formatHttpUrl,
   getAgyWebConfigPath,
   getAgyWebStateDir,
   getEffectiveProxySummary,
   isLoopbackHost,
+  isWildcardHost,
   loadAgyWebConfig,
+  resolveAccessibleUrls,
   resolveAgyBinary,
   updateAgyWebConfig,
   validateProxyUrl,
@@ -191,14 +194,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 function probeBaseUrl(host: string, port: number): string {
-  const trimmed = host.trim();
-  const target =
-    !trimmed || trimmed === '0.0.0.0' || trimmed === '::' || trimmed === '[::]'
-      ? '127.0.0.1'
-      : trimmed;
-  const formatted =
-    target.includes(':') && !target.startsWith('[') ? `[${target}]` : target;
-  return `http://${formatted}:${port}`;
+  return formatHttpUrl(isWildcardHost(host) ? '127.0.0.1' : host, port);
 }
 
 async function stopPid(name: string, label: string): Promise<boolean> {
@@ -585,7 +581,9 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
   // Ensure web server is running
   const webRec = await readPidRecord('web.pid');
   if (webRec && isPidAlive(webRec.pid)) {
-    console.log(`[agy-web] web server already running (pid ${webRec.pid}, ${probeBaseUrl(webRec.host, webRec.port)})`);
+    const { localUrl, networkUrls } = resolveAccessibleUrls(webRec.host, webRec.port);
+    const displayUrl = [localUrl, ...networkUrls].filter(Boolean).join(', ');
+    console.log(`[agy-web] web server already running (pid ${webRec.pid}, ${displayUrl})`);
     return;
   }
 
@@ -603,8 +601,18 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
     await stopPid('web.pid', 'agy-web');
     throw new Error(`agy-web failed to start (check ${webLog})`);
   }
+  const { localUrl, networkUrls } = resolveAccessibleUrls(params.host, params.port);
   console.log(`[agy-web] started agy-web (pid ${webPid})`);
-  console.log(`[agy-web] open: ${webProbeUrl}`);
+  if (localUrl) {
+    console.log(`[agy-web] open: ${localUrl}`);
+    for (const url of networkUrls) {
+      console.log(`[agy-web] network: ${url}`);
+    }
+  } else {
+    for (const url of networkUrls) {
+      console.log(`[agy-web] open: ${url}`);
+    }
+  }
   if (effectiveAuthToken) {
     console.log(`[agy-web] auth token: ${effectiveAuthToken}`);
   }
@@ -639,8 +647,12 @@ async function handleStatus(flags: Record<string, string | boolean>): Promise<vo
     typeof webHealth?.version === 'string' && typeof webHealth?.commit === 'string'
       ? ` [${webHealth.version}/${webHealth.commit}]`
       : '';
+  const webUrls = resolveAccessibleUrls(webHost, webPort);
+  const webDisplayUrls = isWildcardHost(webHost)
+    ? [formatHttpUrl(webHost, webPort), ...webUrls.networkUrls].join(', ')
+    : formatHttpUrl(webHost, webPort);
   console.log(
-    `  web:          ${webHealth ? 'running' : 'stopped'}${webRec && isPidAlive(webRec.pid) ? ` (pid ${webRec.pid})` : ''}  http://${webHost}:${webPort}${webBuildTag}`,
+    `  web:          ${webHealth ? 'running' : 'stopped'}${webRec && isPidAlive(webRec.pid) ? ` (pid ${webRec.pid})` : ''}  ${webDisplayUrls}${webBuildTag}`,
   );
   const activeSessions = Array.isArray(daemonHealth?.activePromptSessions)
     ? daemonHealth.activePromptSessions.length
