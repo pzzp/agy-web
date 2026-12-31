@@ -41,6 +41,7 @@ export async function handleAntigravityRoutes(
   // ── Health ────────────────────────────────────────────────────────────────
   if (url.pathname === '/api/health' && req.method === 'GET') {
     const daemon = await ctx.daemon.queryHealth();
+    const instanceId = process.env.AGY_WEB_INSTANCE_ID?.trim();
     return jsonRes(
       {
         ok: true,
@@ -50,6 +51,8 @@ export async function handleAntigravityRoutes(
         commit: ctx.buildInfo.commit,
         buildDate: ctx.buildInfo.buildDate,
         runtime: ctx.buildInfo.runtime,
+        platform: ctx.buildInfo.platform,
+        ...(instanceId ? { instanceId } : {}),
         agentReachable: daemon.reachable,
         agentPid: daemon.agentPid,
       },

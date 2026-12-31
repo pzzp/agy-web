@@ -1,0 +1,38 @@
+appId: dev.agy-web.desktop
+productName: AGY Web
+directories:
+  output: release
+  buildResources: assets
+files:
+  - dist/**/*
+  - assets/**/*
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: assets/icon.png
+  extraResources:
+    - from: ../../dist
+      to: bin
+      filter:
+        - agy-web.exe
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+linux:
+  target:
+    - AppImage
+  category: Development
+  icon: assets/icon.png
+  extraResources:
+    - from: ../../dist
+      to: bin
+      filter:
+        - agy-web

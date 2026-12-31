@@ -10,10 +10,11 @@
     "build:react": "pnpm --filter @acp-components/react build",
     "build:agy-web": "bun apps/agy-web/scripts/build-release.ts",
     "agy-web": "bun apps/agy-web/src/cli.ts",
-    "typecheck": "pnpm --filter @acp-components/core exec tsc --noEmit && pnpm --filter @acp-components/react exec tsc --noEmit && pnpm --filter @acp-components/server exec tsc --noEmit && pnpm --filter @acp-components/web exec tsc --noEmit && pnpm --filter @acp-components/server exec tsc -p ../../apps/agy-web/tsconfig.json --noEmit",
+    "typecheck": "pnpm --filter @acp-components/core exec tsc --noEmit && pnpm --filter @acp-components/react exec tsc --noEmit && pnpm --filter @acp-components/server exec tsc --noEmit && pnpm --filter @acp-components/web exec tsc --noEmit && pnpm --filter @acp-components/server exec tsc -p ../../apps/agy-web/tsconfig.json --noEmit && pnpm --filter @acp-components/desktop typecheck",
     "test": "pnpm --filter @acp-components/core test && pnpm --filter @acp-components/react test",
     "test:server": "pnpm --filter @acp-components/server build && node --test packages/server/test/*.test.mjs",
-    "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\" \"apps/agy-web/src/**/*.ts\"",
+    "test:desktop": "pnpm --filter @acp-components/desktop test",
+    "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\" \"apps/agy-web/src/**/*.ts\" \"apps/desktop/src/**/*.ts\"",
     "publish:core": "pnpm --filter @acp-components/core publish --access public",
     "publish:react": "pnpm --filter @acp-components/react publish --access public",
     "publish:all": "pnpm publish:core && pnpm publish:react"

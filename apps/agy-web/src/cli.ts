@@ -556,7 +556,18 @@ async function handleStart(flags: Record<string, string | boolean>): Promise<voi
   let daemonAlive = Boolean(daemonRec && isPidAlive(daemonRec.pid));
   if (!daemonAlive) {
     const existingHealth = await waitForHealth(`${daemonUrl}/healthz`, 600);
-    if (!existingHealth) {
+    if (existingHealth) {
+      const expectedPlatform = getBuildInfo().platform;
+      const actualPlatform =
+        typeof existingHealth.platform === 'string' ? existingHealth.platform : 'unknown';
+      if (existingHealth.service !== 'agy-web-daemon' || actualPlatform !== expectedPlatform) {
+        throw new Error(
+          `Port ${params.daemonPort} is already serving a daemon from another environment (expected agy-web-daemon on ${expectedPlatform}, got ${String(existingHealth.service ?? 'unknown')} on ${actualPlatform}, e.g. WSL2 localhost forwarding). Choose a different --daemon-port.`,
+        );
+      }
+      daemonAlive = true;
+      console.log(`[agy-web] reusing running agy-web-daemon (${daemonUrl})`);
+    } else {
       const logPath = stateFilePath('daemon.log');
       const pid = spawnDetached(commonDaemonArgs, logPath);
       daemonRec = {

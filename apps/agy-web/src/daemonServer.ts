@@ -139,6 +139,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
 
       if (url.pathname === '/healthz' && req.method === 'GET') {
         const build = getBuildInfo();
+        const instanceId = process.env.AGY_WEB_INSTANCE_ID?.trim();
         return jsonResponse({
           ok: true,
           service: 'agy-web-daemon',
@@ -146,6 +147,8 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
           commit: build.commit,
           buildDate: build.buildDate,
           compiled: build.compiled,
+          platform: build.platform,
+          ...(instanceId ? { instanceId } : {}),
           installed: bridge.isAgentInstalled(),
           agentPid: bridge.getAgentPid(),
           agentStartedAtMs: bridge.getAgentStartedAtMs(),

@@ -16,6 +16,7 @@ export default tseslint.config(
     files: [
       'packages/*/src/**/*.{ts,tsx}',
       'apps/agy-web/src/**/*.ts',
+      'apps/desktop/src/**/*.ts',
     ],
     languageOptions: {
       ecmaVersion: 2022,
