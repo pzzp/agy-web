@@ -4,6 +4,11 @@ import { usePlatform } from '../context/PlatformContext';
 import { useI18n } from '../i18n';
 import { sessionPrefsStore } from './useSessionPrefs';
 import { isQuickChatSessionId, quickChatStore } from './useQuickChat';
+import {
+  dispatcherStore,
+  findManagedTaskBySessionId,
+  isDispatcherSessionId,
+} from './useDispatcher';
 import { sessionActivityStore } from './useSessionActivity';
 import { sessionUnreadStore } from './useSessionUnread';
 import { workbenchUiStore } from './useWorkbenchUi';
@@ -34,6 +39,11 @@ export function useSessionNotifications(): void {
       if (isQuickChatSessionId(sid)) {
         return isZh ? '临时会话' : 'Quick Chat';
       }
+      if (isDispatcherSessionId(sid)) {
+        return isZh ? '总控台' : 'Dispatcher';
+      }
+      const managedTask = findManagedTaskBySessionId(sid);
+      if (managedTask?.title) return managedTask.title;
       const custom = sessionPrefsStore.getState().titles[sid];
       if (custom) return custom;
       for (const ws of acpStore.getState().workspaces.values()) {
@@ -245,6 +255,7 @@ export function useSessionNotifications(): void {
     });
     const unsubPrefs = sessionPrefsStore.subscribe(applyTitle);
     const unsubQuickChat = quickChatStore.subscribe(applyTitle);
+    const unsubDispatcher = dispatcherStore.subscribe(applyTitle);
 
     evaluate();
 
@@ -271,6 +282,7 @@ export function useSessionNotifications(): void {
       unsubUi();
       unsubPrefs();
       unsubQuickChat();
+      unsubDispatcher();
       document.removeEventListener('visibilitychange', clearOnFocus);
       window.removeEventListener('focus', clearOnFocus);
       document.title = baseTitleRef.current;

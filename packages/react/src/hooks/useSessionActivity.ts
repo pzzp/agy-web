@@ -11,6 +11,7 @@ import type {
 } from '../context/PlatformContext';
 import { useAcpStore } from './useAcpStore';
 import { getQuickChatActiveSegment, quickChatStore } from './useQuickChat';
+import { dispatcherStore, getDispatcherActiveSegment } from './useDispatcher';
 
 interface SessionActivityStoreState {
   bySession: Record<string, HostSessionActivity>;
@@ -361,6 +362,15 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
   const quickChatActiveId = quickChatStore(
     (s) => getQuickChatActiveSegment(s.segments)?.sessionId ?? null,
   );
+  const dispatcherActiveId = dispatcherStore(
+    (s) => getDispatcherActiveSegment(s.segments)?.sessionId ?? null,
+  );
+  const managedTaskSessionIdsKey = dispatcherStore((s) =>
+    s.tasks
+      .filter((t) => t.status !== 'archived' && t.sessionId)
+      .map((t) => t.sessionId!)
+      .join(','),
+  );
   const sessionIds = useAcpStore(
     useShallow((s) => {
       const ids: string[] = [];
@@ -370,6 +380,14 @@ export function usePollSessionsActivity(inspector?: PlatformSessionInspector): v
       }
       if (quickChatActiveId && !ids.includes(quickChatActiveId)) {
         ids.push(quickChatActiveId);
+      }
+      if (dispatcherActiveId && !ids.includes(dispatcherActiveId)) {
+        ids.push(dispatcherActiveId);
+      }
+      if (managedTaskSessionIdsKey) {
+        for (const sid of managedTaskSessionIdsKey.split(',')) {
+          if (sid && !ids.includes(sid)) ids.push(sid);
+        }
       }
       return ids;
     }),

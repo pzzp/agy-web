@@ -93,9 +93,10 @@ export const acpStore = createStore<AcpStoreState>((set) => ({
     set((state) => {
       const existing = state.workspaces.get(cwd);
       if (existing) {
-        if (options?.internal && !existing.internal) {
+        const nextInternal = Boolean(options?.internal);
+        if (nextInternal !== Boolean(existing.internal)) {
           const next = new Map(state.workspaces);
-          next.set(cwd, { ...existing, internal: true });
+          next.set(cwd, { ...existing, internal: nextInternal });
           return { workspaces: next };
         }
         return state;

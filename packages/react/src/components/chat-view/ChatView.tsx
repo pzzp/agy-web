@@ -56,6 +56,14 @@ import {
   isQuickChatSessionId,
   quickChatStore,
 } from '../../hooks/useQuickChat';
+import {
+  DISPATCHER_DRAFT_ID,
+  clearDispatcherContextWithFeedback,
+  dispatcherStore,
+  findManagedTaskBySessionId,
+  isDispatcherSessionId,
+} from '../../hooks/useDispatcher';
+import { ManagedTaskInfoStrip } from '../dispatcher/ManagedTaskInfoStrip';
 import { useSkills } from '../../hooks/useSkills';
 import {
   getComposerDraft,
@@ -514,6 +522,14 @@ export function ChatView({
   const quickChatSegments = quickChatStore((s) => s.segments);
   const quickChatClearing = quickChatStore((s) => s.clearing);
   const isQuickChat = !isSubagent && isQuickChatSessionId(sessionId, quickChatSegments);
+  const dispatcherSegments = dispatcherStore((s) => s.segments);
+  const dispatcherClearing = dispatcherStore((s) => s.clearing);
+  const dispatcherTasks = dispatcherStore((s) => s.tasks);
+  const isDispatcher = !isSubagent && isDispatcherSessionId(sessionId, dispatcherSegments);
+  const managedTask = useMemo(
+    () => (!isSubagent ? findManagedTaskBySessionId(sessionId, dispatcherTasks) : null),
+    [isSubagent, sessionId, dispatcherTasks],
+  );
   const listScopeKey = isQuickChat ? 'quick-chat' : sessionId;
   const listScopeKeyRef = useRef<string | null>(listScopeKey);
   listScopeKeyRef.current = listScopeKey;
@@ -742,13 +758,17 @@ export function ChatView({
         }
       }
     }
-    if (!isSubagent && !isQuickChat && supportsFork && !map.has('fork')) {
+    if (!isSubagent && !isQuickChat && !isDispatcher && supportsFork && !map.has('fork')) {
       map.set('fork', { name: 'fork', description: `[builtin] ${t('sessionList.forkSession')}` });
     }
-    if (isQuickChat && !map.has('clear')) {
+    if ((isQuickChat || isDispatcher) && !map.has('clear')) {
       map.set('clear', {
         name: 'clear',
-        description: `[builtin] ${isZh ? '清除远程上下文并开启新对话（保留历史记录）' : 'Clear remote context and start fresh (keeps history)'}`,
+        description: `[builtin] ${
+          isDispatcher
+            ? isZh ? '清除总控台上下文并开启新对话' : 'Clear Dispatcher context and start fresh'
+            : isZh ? '清除远程上下文并开启新对话（保留历史记录）' : 'Clear remote context and start fresh (keeps history)'
+        }`,
       });
     }
     if (!map.has('export')) {
@@ -757,14 +777,14 @@ export function ChatView({
         description: `[builtin] ${isZh ? '导出当前会话为 Markdown 文件' : 'Export current session as Markdown'}`,
       });
     }
-    if (!isSubagent && !isQuickChat && !map.has('new')) {
+    if (!isSubagent && !isQuickChat && !isDispatcher && !map.has('new')) {
       map.set('new', {
         name: 'new',
         description: `[builtin] ${isZh ? '在当前工作区新建会话' : 'Start a new session in this workspace'}`,
       });
     }
     return Array.from(map.values());
-  }, [availableCommands, agentSkills, isSubagent, isQuickChat, supportsFork, t, isZh]);
+  }, [availableCommands, agentSkills, isSubagent, isQuickChat, isDispatcher, supportsFork, t, isZh]);
   const { openFile: openFileAction } = useFileViewer();
   // Host override takes precedence; otherwise route to the global file viewer.
   const navigateFile = onNavigateFile ?? openFileAction;
@@ -778,7 +798,9 @@ export function ChatView({
   });
   const sessionTitle = isQuickChat
     ? sessionTitleOverride || (isZh ? '临时会话' : 'Quick Chat')
-    : sessionTitleOverride || storeSessionTitle;
+    : isDispatcher
+      ? sessionTitleOverride || (isZh ? '总控台' : 'Dispatcher')
+      : managedTask?.title || sessionTitleOverride || storeSessionTitle;
   const storeWorkspaceCwd = useAcpStore((s) => {
     if (!sessionId) return null;
     for (const ws of s.workspaces.values()) {
@@ -2304,6 +2326,13 @@ export function ChatView({
     await clearQuickChatContextWithFeedback(sessionId, platform?.quickChat, Boolean(isZh));
   }, [sessionId, isQuickChat, isStreaming, quickChatClearing, platform?.quickChat, isZh]);
 
+  const handleClearDispatcher = useCallback(async () => {
+    if (!sessionId || !isDispatcher || sessionId === DISPATCHER_DRAFT_ID || isStreaming || dispatcherClearing) {
+      return;
+    }
+    await clearDispatcherContextWithFeedback(sessionId, platform?.dispatcher, Boolean(isZh));
+  }, [sessionId, isDispatcher, isStreaming, dispatcherClearing, platform?.dispatcher, isZh]);
+
   const materializeDraftAndSend = useCallback(
     async (draftId: SessionId, blocks: ContentBlock[]): Promise<boolean> => {
       if (isDraftMaterializing(draftId)) return false;
@@ -2315,6 +2344,7 @@ export function ChatView({
       if (!client) return false;
 
       const isQuickChatDraft = draftId === QUICK_CHAT_DRAFT_ID;
+      const isDispatcherDraft = draftId === DISPATCHER_DRAFT_ID;
       markDraftMaterializing(draftId, true);
       let createdRealId: SessionId | null = null;
       try {
@@ -2332,6 +2362,8 @@ export function ChatView({
           // Persist segment registration before sending so a host write failure
           // never produces an unindexed orphan Quick Chat conversation.
           await quickChatStore.getState().appendSegment(realId, platform?.quickChat);
+        } else if (isDispatcherDraft) {
+          await dispatcherStore.getState().appendSegment(realId, platform?.dispatcher);
         }
         syncScrollIntentOnSend();
         setComposerValue('');
@@ -2346,7 +2378,7 @@ export function ChatView({
         });
         return true;
       } catch (err) {
-        if (isQuickChatDraft && createdRealId) {
+        if ((isQuickChatDraft || isDispatcherDraft) && createdRealId) {
           acpStore.getState().removeSession(createdRealId);
           sessionStore.getState().removeSession(createdRealId);
         }
@@ -2365,6 +2397,7 @@ export function ChatView({
       getClient,
       createSession,
       platform?.quickChat,
+      platform?.dispatcher,
       syncScrollIntentOnSend,
       setComposerValue,
       setActiveSession,
@@ -2380,7 +2413,7 @@ export function ChatView({
         blocks.length === 1 && blocks[0].type === 'text'
           ? blocks[0].text.trim()
           : '';
-      if (isQuickChat && singleText === '/clear') {
+      if ((isQuickChat || isDispatcher) && singleText === '/clear') {
         setComposerValue('');
         if (isStreaming) {
           showToast({
@@ -2391,17 +2424,24 @@ export function ChatView({
           });
           return;
         }
-        if (sessionId === QUICK_CHAT_DRAFT_ID) {
+        if (
+          (isQuickChat && sessionId === QUICK_CHAT_DRAFT_ID) ||
+          (isDispatcher && sessionId === DISPATCHER_DRAFT_ID)
+        ) {
           showToast({
             kind: 'info',
             message: isZh ? '当前已是全新上下文' : 'Already on a fresh context',
           });
           return;
         }
-        await handleClearQuickChat();
+        if (isDispatcher) {
+          await handleClearDispatcher();
+        } else {
+          await handleClearQuickChat();
+        }
         return;
       }
-      if (!isSubagent && !isQuickChat && supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
+      if (!isSubagent && !isQuickChat && !isDispatcher && supportsFork && !isDraftSessionId(sessionId) && singleText === '/fork') {
         setComposerValue('');
         try {
           const newId = await forkSession(sessionId);
@@ -2435,7 +2475,7 @@ export function ChatView({
         }
         return;
       }
-      if (!isSubagent && !isQuickChat && singleText === '/new' && agent && workspaceCwd) {
+      if (!isSubagent && !isQuickChat && !isDispatcher && singleText === '/new' && agent && workspaceCwd) {
         setComposerValue('');
         const newId = createDraftSession(agent.id, workspaceCwd);
         setActiveSession(newId);
@@ -2465,8 +2505,10 @@ export function ChatView({
       sessionId,
       isSubagent,
       isQuickChat,
+      isDispatcher,
       isStreaming,
       handleClearQuickChat,
+      handleClearDispatcher,
       supportsFork,
       forkSession,
       setActiveSession,
@@ -3764,7 +3806,7 @@ export function ChatView({
       const isLastRound =
         !isHistoricalSegment && localIndex === chatListItemsRef.current.length - 1;
       const isSearchHit = activeMatchedRoundIdx === anchorIndex;
-      const canBranch = !isSubagent && !isQuickChat && !isHistoricalSegment && !!agent;
+      const canBranch = !isSubagent && !isQuickChat && !isDispatcher && !isHistoricalSegment && !!agent;
       const roundEvents = isHistoricalSegment
         ? EMPTY_INTERNAL_EVENTS
         : (internalEventsByRound.get(actualRoundIdx) ?? EMPTY_INTERNAL_EVENTS);
@@ -3857,6 +3899,7 @@ export function ChatView({
       activeMatchedRoundIdx,
       isSubagent,
       isQuickChat,
+      isDispatcher,
       agent,
       internalEventsByRound,
       isZh,
@@ -4046,8 +4089,26 @@ export function ChatView({
                 <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
               </button>
             )}
+            {isDispatcher && (
+              <button
+                type="button"
+                className={styles.acpChatHeaderClearBtn}
+                disabled={isStreaming || sessionId === DISPATCHER_DRAFT_ID || dispatcherClearing}
+                onClick={() => void handleClearDispatcher()}
+                aria-label={isZh ? '清除上下文' : 'Clear context'}
+                title={
+                  sessionId === DISPATCHER_DRAFT_ID
+                    ? isZh ? '当前已是全新上下文' : 'Already on a fresh context'
+                    : isZh ? '清除总控台上下文' : 'Clear Dispatcher context'
+                }
+              >
+                <ClearOutlined />
+                <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
+              </button>
+            )}
           </div>
         )}
+        {managedTask && <ManagedTaskInfoStrip key={managedTask.taskId} task={managedTask} />}
         {searchOpen && (
           <div className={styles.acpChatSearchBar} role="search">
             <SearchOutlined className={styles.acpChatSearchIcon} />
@@ -4461,6 +4522,12 @@ export function ChatView({
                     {isZh
                       ? '临时会话 · 适合随时提问与临时任务，可点击右上角「清除上下文」或输入 /clear 开启新上下文并保留全部历史'
                       : 'Quick Chat · Ready for quick tasks. Click "Clear Context" or type /clear anytime to start fresh while keeping history.'}
+                  </div>
+                ) : isDispatcher && chatListItems.length === 0 ? (
+                  <div className={styles.acpQuickChatEmpty}>
+                    {isZh
+                      ? '总控台 · 直接输入项目路径、Git 链接和任务描述，我会为你准备好工作空间并发起待确认任务；也可以让我按时间/内容搜索、重命名或查看所有会话状态。'
+                      : 'Dispatcher Console · Describe a project path, Git URL, and task to stage a managed session, or ask me to search, monitor, and rename sessions.'}
                   </div>
                 ) : (
                   <div className={styles.acpVirtuosoFooterSpacer} />
@@ -4946,7 +5013,7 @@ export function ChatView({
                     sessionId={sessionId}
                     agentIdOverride={agent?.id ?? agentIdOverride}
                   />
-                  {workspaceCwd && !isQuickChat && (
+                  {workspaceCwd && !isQuickChat && !isDispatcher && !managedTask && (
                     <button
                       type="button"
                       className={styles.acpChatFooterCwd}

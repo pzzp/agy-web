@@ -1609,15 +1609,17 @@ export class PersistentAcpBridge {
   }
 
   /**
-   * Query `session/list` directly on the persistent ACP agent to discover all
-   * distinct workspace directories that have recorded sessions.
+   * Query `session/list` directly on the persistent ACP agent to enumerate
+   * recorded sessions with their workspace `cwd`, title, and `updatedAt`.
    */
-  async discoverSessionCwds(): Promise<string[]> {
+  async listSessions(): Promise<
+    Array<{ sessionId: string; cwd?: string; title?: string; updatedAt?: string }>
+  > {
     if (!this.isAgentInstalled()) return [];
     try {
       await this.ensureInitialized();
-      const cwds: string[] = [];
-      const seen = new Set<string>();
+      const sessions: Array<{ sessionId: string; cwd?: string; title?: string; updatedAt?: string }> = [];
+      const seenIds = new Set<string>();
       const seenCursors = new Set<string>();
       let cursor: string | undefined;
 
@@ -1626,16 +1628,32 @@ export class PersistentAcpBridge {
         if (cursor !== undefined) params.cursor = cursor;
         const msg = await this.requestInternal('session/list', params);
         const result = msg.result as
-          | { sessions?: Array<{ cwd?: string }>; nextCursor?: string | null }
+          | {
+              sessions?: Array<{
+                sessionId?: string;
+                cwd?: string;
+                title?: string;
+                updatedAt?: string;
+              }>;
+              nextCursor?: string | null;
+            }
           | undefined;
         for (const sess of result?.sessions ?? []) {
-          if (typeof sess.cwd === 'string' && sess.cwd.trim()) {
-            const cleaned = sess.cwd === '/' ? '/' : sess.cwd.replace(/[/\\]+$/, '');
-            if (cleaned && !seen.has(cleaned)) {
-              seen.add(cleaned);
-              cwds.push(cleaned);
-            }
-          }
+          const sid = typeof sess.sessionId === 'string' ? sess.sessionId.trim() : '';
+          if (!sid || seenIds.has(sid)) continue;
+          seenIds.add(sid);
+          const rawCwd = typeof sess.cwd === 'string' ? sess.cwd.trim() : '';
+          const cleanedCwd = rawCwd === '/' ? '/' : rawCwd.replace(/[/\\]+$/, '');
+          sessions.push({
+            sessionId: sid,
+            ...(cleanedCwd ? { cwd: cleanedCwd } : {}),
+            ...(typeof sess.title === 'string' && sess.title.trim()
+              ? { title: sess.title.trim() }
+              : {}),
+            ...(typeof sess.updatedAt === 'string' && sess.updatedAt.trim()
+              ? { updatedAt: sess.updatedAt.trim() }
+              : {}),
+          });
         }
         const nextCursor = result?.nextCursor;
         if (typeof nextCursor !== 'string' || nextCursor === '' || seenCursors.has(nextCursor)) {
@@ -1644,11 +1662,28 @@ export class PersistentAcpBridge {
         seenCursors.add(nextCursor);
         cursor = nextCursor;
       }
-      return cwds;
+      return sessions;
     } catch (err) {
-      console.warn('[acp-server] failed to discover session workspaces:', err);
+      console.warn('[acp-server] failed to list sessions:', err);
       return [];
     }
+  }
+
+  /**
+   * Query `session/list` directly on the persistent ACP agent to discover all
+   * distinct workspace directories that have recorded sessions.
+   */
+  async discoverSessionCwds(): Promise<string[]> {
+    const sessions = await this.listSessions();
+    const cwds: string[] = [];
+    const seen = new Set<string>();
+    for (const sess of sessions) {
+      if (sess.cwd && !seen.has(sess.cwd)) {
+        seen.add(sess.cwd);
+        cwds.push(sess.cwd);
+      }
+    }
+    return cwds;
   }
 
   private async ensureInitialized(): Promise<void> {

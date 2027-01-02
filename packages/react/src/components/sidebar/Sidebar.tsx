@@ -1,5 +1,6 @@
 import React, { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
+  CompassOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   ReloadOutlined,
@@ -8,6 +9,7 @@ import {
 } from '@ant-design/icons';
 import { useStore } from 'zustand/react';
 import { SessionList } from '../session-list';
+import { ManagedTaskList } from '../dispatcher';
 import { acpStore, sessionStore } from '@acp-components/core';
 import type { SessionMeta } from '@acp-components/core';
 import { SettingsMenu } from '../settings-menu/SettingsMenu';
@@ -24,6 +26,14 @@ import {
   quickChatStore,
   resolveQuickChatAgentId,
 } from '../../hooks/useQuickChat';
+import {
+  DISPATCHER_DRAFT_ID,
+  dispatcherStore,
+  getDispatcherActiveSegment,
+  isDispatcherSessionId,
+  prepareDispatcherSession,
+  resolveDispatcherAgentId,
+} from '../../hooks/useDispatcher';
 import { sessionActivityStore } from '../../hooks/useSessionActivity';
 import { sessionUnreadStore } from '../../hooks/useSessionUnread';
 import { showToast } from '../../hooks/useToast';
@@ -252,6 +262,13 @@ export function Sidebar({
   const quickChatSegments = quickChatStore((s) => s.segments);
   const hasQuickChat = Boolean(platform.quickChat || quickChatCwd);
 
+  const dispatcherCwd = dispatcherStore((s) => s.cwd);
+  const dispatcherSegments = dispatcherStore((s) => s.segments);
+  const managedTasks = dispatcherStore((s) => s.tasks);
+  const sidebarTab = dispatcherStore((s) => s.sidebarTab);
+  const setSidebarTab = dispatcherStore((s) => s.setSidebarTab);
+  const hasDispatcher = Boolean(platform.dispatcher || dispatcherCwd);
+
   useEffect(() => {
     if (!platform.quickChat) return;
     void quickChatStore.getState().hydrateFromServer(platform.quickChat);
@@ -261,15 +278,28 @@ export function Sidebar({
     () => getQuickChatActiveSegment(quickChatSegments),
     [quickChatSegments],
   );
+  const dispatcherActiveSeg = useMemo(
+    () => getDispatcherActiveSegment(dispatcherSegments),
+    [dispatcherSegments],
+  );
   const activeSegId = quickChatActiveSeg?.sessionId ?? null;
+  const activeDispatcherSegId = dispatcherActiveSeg?.sessionId ?? null;
   const isAnyNavItemActive = navItems.some((item) => item.id === activeView);
   const isQuickChatActive =
     !isAnyNavItemActive && isQuickChatSessionId(activeSessionId, quickChatSegments);
+  const isDispatcherActive =
+    !isAnyNavItemActive && isDispatcherSessionId(activeSessionId, dispatcherSegments);
   const isQuickChatStreaming = useStore(sessionStore, (s) =>
     activeSegId ? Boolean(s.sessions.get(activeSegId)?.isStreaming) : false,
   );
+  const isDispatcherStreaming = useStore(sessionStore, (s) =>
+    activeDispatcherSegId ? Boolean(s.sessions.get(activeDispatcherSegId)?.isStreaming) : false,
+  );
   const quickChatHostActivity = sessionActivityStore((s) =>
     activeSegId ? s.bySession[activeSegId] : undefined,
+  );
+  const dispatcherHostActivity = sessionActivityStore((s) =>
+    activeDispatcherSegId ? s.bySession[activeDispatcherSegId] : undefined,
   );
   const isQuickChatRunning = Boolean(
     isQuickChatStreaming ||
@@ -277,8 +307,22 @@ export function Sidebar({
       (quickChatHostActivity?.runningTasks ?? 0) > 0 ||
       (quickChatHostActivity?.runningSubagents ?? 0) > 0,
   );
+  const isDispatcherRunning = Boolean(
+    isDispatcherStreaming ||
+      dispatcherHostActivity?.activePrompt ||
+      (dispatcherHostActivity?.runningTasks ?? 0) > 0 ||
+      (dispatcherHostActivity?.runningSubagents ?? 0) > 0,
+  );
   const isQuickChatUnread = sessionUnreadStore((s) =>
     Boolean(activeSegId && !isQuickChatActive && s.unreadIds.has(activeSegId)),
+  );
+  const stagedTaskCount = useMemo(
+    () => managedTasks.filter((task) => task.status === 'staged').length,
+    [managedTasks],
+  );
+  const openTaskCount = useMemo(
+    () => managedTasks.filter((task) => task.status !== 'archived').length,
+    [managedTasks],
   );
 
   const handleOpenQuickChat = useCallback(async () => {
@@ -318,6 +362,43 @@ export function Sidebar({
     }
   }, [platform.quickChat, isZh, selectSession, onSelectSession]);
 
+  const handleOpenDispatcher = useCallback(async () => {
+    let cwd = dispatcherStore.getState().cwd;
+    let segs = dispatcherStore.getState().segments;
+    if (platform.dispatcher) {
+      const loaded = await dispatcherStore.getState().hydrateFromServer(platform.dispatcher);
+      if (loaded) {
+        cwd = loaded.cwd;
+        segs = loaded.segments;
+      }
+    }
+    if (!cwd) {
+      showToast({
+        kind: 'error',
+        message: isZh ? '总控台尚未就绪，请稍后重试' : 'Dispatcher is not ready yet',
+      });
+      return;
+    }
+    const agentId = resolveDispatcherAgentId();
+    if (!agentId) {
+      showToast({
+        kind: 'warning',
+        message: isZh ? '暂无可用的 Agent 连接' : 'No agent available',
+      });
+      return;
+    }
+    const targetId = prepareDispatcherSession(cwd, segs, agentId);
+    const meta = acpStore.getState().workspaces.get(cwd)?.sessions.get(targetId);
+    if (targetId === DISPATCHER_DRAFT_ID) {
+      acpStore.getState().setActiveSession(DISPATCHER_DRAFT_ID);
+    } else {
+      void selectSession(targetId);
+    }
+    if (meta) {
+      onSelectSession?.(meta);
+    }
+  }, [platform.dispatcher, isZh, selectSession, onSelectSession]);
+
   const handleQuickChatDragStart = useCallback(
     (e: React.DragEvent) => {
       if (!quickChatCwd) return;
@@ -334,6 +415,10 @@ export function Sidebar({
   const quickChatTitle = isZh
     ? '临时会话：独立于工作区，可随时清除远程上下文并保留历史'
     : 'Quick Chat: outside workspaces, clear context anytime while keeping history';
+  const dispatcherLabel = isZh ? '总控台' : 'Dispatcher';
+  const dispatcherTitle = isZh
+    ? '总控台：描述项目路径、Git 链接与需求，由调度 Agent 自动准备工作区并发起预确认任务，也可查询与管理所有会话'
+    : 'Dispatcher Console: prepare workspaces, stage tasks, and search/manage sessions';
 
   if (collapsed) {
     return (
@@ -397,6 +482,34 @@ export function Sidebar({
               )}
             </button>
           )}
+          {hasDispatcher && (
+            <button
+              type="button"
+              className={`${styles.acpSidebarNavBtn} ${styles.acpSidebarNavBtnCollapsed}${
+                isDispatcherActive ? ` ${styles.acpSidebarNavBtnActive}` : ''
+              }`}
+              aria-current={isDispatcherActive ? 'page' : undefined}
+              aria-label={dispatcherLabel}
+              title={dispatcherTitle}
+              onClick={() => void handleOpenDispatcher()}
+            >
+              <span
+                className={`${styles.acpSidebarNavBtnIcon}${
+                  isDispatcherRunning ? ` ${styles.acpSidebarQuickChatIconRunning}` : ''
+                }`}
+                aria-hidden="true"
+              >
+                {isDispatcherRunning ? (
+                  <span className={styles.acpSidebarQuickChatSpinner} />
+                ) : (
+                  <CompassOutlined />
+                )}
+              </span>
+              {stagedTaskCount > 0 && (
+                <span className={styles.acpSidebarQuickChatRailDot} aria-hidden="true" />
+              )}
+            </button>
+          )}
         </nav>
         <div className={styles.acpSidebarRailSpacer} />
         <div className={`${styles.acpSidebarFooter} ${styles.acpSidebarFooterCollapsed}`}>
@@ -410,7 +523,7 @@ export function Sidebar({
 
   return (
     <div className={`${styles.acpSidebar}${className ? ` ${className}` : ''}`}>
-      {(navItems.length > 0 || hasQuickChat || onToggleCollapse) && (
+      {(navItems.length > 0 || hasQuickChat || hasDispatcher || onToggleCollapse) && (
         <div className={styles.acpSidebarTopBar}>
           <nav
             className={styles.acpSidebarNav}
@@ -498,8 +611,45 @@ export function Sidebar({
                 )}
               </div>
             )}
+            {hasDispatcher && (
+              <div className={styles.acpSidebarTopRow}>
+                <button
+                  type="button"
+                  className={`${styles.acpSidebarNavBtn}${
+                    isDispatcherActive ? ` ${styles.acpSidebarNavBtnActive}` : ''
+                  }`}
+                  aria-current={isDispatcherActive ? 'page' : undefined}
+                  onClick={() => void handleOpenDispatcher()}
+                  title={dispatcherTitle}
+                  data-dispatcher-nav="true"
+                >
+                  <span
+                    className={`${styles.acpSidebarNavBtnIcon}${
+                      isDispatcherRunning ? ` ${styles.acpSidebarQuickChatIconRunning}` : ''
+                    }`}
+                    aria-hidden="true"
+                  >
+                    {isDispatcherRunning ? (
+                      <span className={styles.acpSidebarQuickChatSpinner} />
+                    ) : (
+                      <CompassOutlined />
+                    )}
+                  </span>
+                  <span className={styles.acpSidebarNavBtnLabel}>{dispatcherLabel}</span>
+                  {isDispatcherRunning ? (
+                    <span className={styles.acpSidebarQuickChatStatus}>
+                      {isZh ? '调度中' : 'Running'}
+                    </span>
+                  ) : stagedTaskCount > 0 ? (
+                    <span className={styles.acpSidebarDispatcherBadge}>
+                      {stagedTaskCount} {isZh ? '待确认' : 'staged'}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            )}
           </nav>
-          {navItems.length === 0 && !hasQuickChat && onToggleCollapse && (
+          {navItems.length === 0 && !hasQuickChat && !hasDispatcher && onToggleCollapse && (
             <button
               type="button"
               className={styles.acpSidebarCollapseBtn}
@@ -513,8 +663,53 @@ export function Sidebar({
         </div>
       )}
 
+      {hasDispatcher && (
+        <div
+          className={styles.acpSidebarColumnTabs}
+          role="tablist"
+          aria-label={isZh ? '会话栏切换' : 'Session column tabs'}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'workspaces'}
+            className={`${styles.acpSidebarColumnTab}${
+              sidebarTab === 'workspaces' ? ` ${styles.acpSidebarColumnTabActive}` : ''
+            }`}
+            onClick={() => setSidebarTab('workspaces')}
+          >
+            <span>{isZh ? '工作区' : 'Workspaces'}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'tasks'}
+            data-sidebar-tab-tasks="true"
+            className={`${styles.acpSidebarColumnTab}${
+              sidebarTab === 'tasks' ? ` ${styles.acpSidebarColumnTabActive}` : ''
+            }`}
+            onClick={() => setSidebarTab('tasks')}
+          >
+            <span>{isZh ? '托管任务' : 'Tasks'}</span>
+            {openTaskCount > 0 && (
+              <span
+                className={`${styles.acpSidebarColumnTabCount}${
+                  stagedTaskCount > 0 ? ` ${styles.acpSidebarColumnTabCountStaged}` : ''
+                }`}
+              >
+                {openTaskCount}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+
       <div className={styles.acpSidebarBody}>
-        <SessionList onSelectSession={onSelectSession} />
+        {hasDispatcher && sidebarTab === 'tasks' ? (
+          <ManagedTaskList onSelectSession={onSelectSession} />
+        ) : (
+          <SessionList onSelectSession={onSelectSession} />
+        )}
       </div>
 
       <div className={styles.acpSidebarFooter}>

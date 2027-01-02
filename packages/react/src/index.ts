@@ -33,6 +33,12 @@ export {
   SESSION_VIEW_TAB_SEARCH,
 } from './components/session-view/SessionPanel';
 export { SessionList } from './components/session-list';
+export { ManagedTaskList, StagedTaskModal, ManagedTaskInfoStrip } from './components/dispatcher';
+export type {
+  ManagedTaskListProps,
+  StagedTaskModalProps,
+  ManagedTaskInfoStripProps,
+} from './components/dispatcher';
 export { Sidebar } from './components/sidebar';
 export type {
   SidebarProps,
@@ -148,6 +154,18 @@ export {
   ensureQuickChatDraft,
   prepareQuickChatSession,
 } from './hooks/useQuickChat';
+export {
+  DISPATCHER_DRAFT_ID,
+  dispatcherStore,
+  getDispatcherActiveSegment,
+  isDispatcherSessionId,
+  isDispatcherWorkspace,
+  findManagedTaskBySessionId,
+  ensureDispatcherDraft,
+  prepareDispatcherSession,
+  clearDispatcherContextWithFeedback,
+} from './hooks/useDispatcher';
+export type { SidebarColumnTab, DispatcherStoreState } from './hooks/useDispatcher';
 export type {
   WorkbenchUiState,
   RightPanelTabId,
@@ -201,6 +219,16 @@ export type {
   PlatformQuickChat,
   HostQuickChatSegment,
   HostQuickChatState,
+  PlatformDispatcher,
+  HostDispatcherSegment,
+  HostDispatcherState,
+  HostDispatcherEvent,
+  HostManagedProject,
+  HostManagedTask,
+  HostManagedTaskStatus,
+  HostRecommendedModelTier,
+  HostManagedTaskProjectRef,
+  HostManagedTaskWorktree,
   SessionPrefPatch,
   PlatformWebTerminal,
   HostTerminalShell,

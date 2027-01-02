@@ -3,6 +3,7 @@ import { useAcpContext } from '../context/AcpContext';
 import { PlatformContext } from '../context/PlatformContext';
 import { sessionPrefsStore } from './useSessionPrefs';
 import { isQuickChatSessionId } from './useQuickChat';
+import { findManagedTaskBySessionId, isDispatcherSessionId } from './useDispatcher';
 import {
   queuePrompt,
   steerPrompt,
@@ -45,7 +46,13 @@ export function usePrompt(
 
   const promoteIfUnpinned = useCallback(
     (sid: SessionId) => {
-      if (isQuickChatSessionId(sid)) return;
+      if (
+        isQuickChatSessionId(sid) ||
+        isDispatcherSessionId(sid) ||
+        Boolean(findManagedTaskBySessionId(sid))
+      ) {
+        return;
+      }
       // Only promote top-level workspace sessions in the sidebar; subagents do not live there.
       let isTopLevel = false;
       for (const [, ws] of acpStore.getState().workspaces) {

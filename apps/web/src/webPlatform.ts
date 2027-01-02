@@ -733,6 +733,129 @@ const serverQuickChat: NonNullable<Platform['quickChat']> = {
   },
 };
 
+const serverDispatcher: NonNullable<Platform['dispatcher']> = {
+  async load() {
+    const res = await fetch('./api/dispatcher/state', {
+      cache: 'no-store',
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  async appendSegment(sessionId: string) {
+    const res = await fetch('./api/dispatcher/segments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  async clear() {
+    const res = await fetch('./api/dispatcher/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  async updateTask(taskId, patch) {
+    const res = await fetch(`./api/dispatcher/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+      signal: createTimeoutSignal(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  async deleteTask(taskId, options) {
+    const qs = new URLSearchParams();
+    if (options?.removeWorktree) qs.set('removeWorktree', '1');
+    if (options?.force) qs.set('force', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await fetch(`./api/dispatcher/tasks/${encodeURIComponent(taskId)}${suffix}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: createTimeoutSignal(15_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error ?? `HTTP ${res.status}`);
+    }
+    return body;
+  },
+  subscribeEvents(onEvent) {
+    if (typeof EventSource === 'undefined') return () => {};
+    let closed = false;
+    let hadDisconnect = false;
+    let es: EventSource | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource('./api/dispatcher/events');
+      es.onopen = () => {
+        if (closed) return;
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          // Force full re-sync after any disconnect window so staged tasks are never missed.
+          onEvent({ type: 'state_changed', revision: 0 });
+        }
+      };
+      es.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(ev.data);
+          if (parsed && typeof parsed.type === 'string') {
+            onEvent(parsed);
+          }
+        } catch {
+          // Ignore keepalive or malformed frame
+        }
+      };
+      es.onerror = () => {
+        if (closed) return;
+        hadDisconnect = true;
+        es?.close();
+        es = null;
+        if (retryTimer === null) {
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            connect();
+          }, 3000);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      es?.close();
+      es = null;
+    };
+  },
+};
+
 const serverShares: NonNullable<Platform['shares']> = {
   async create(input) {
     const res = await fetch('./api/shares', {
@@ -1135,6 +1258,7 @@ export function createWebPlatform({ enableFs = false }: WebPlatformOptions = {})
           webTerminal: serverWebTerminal,
           shares: serverShares,
           quickChat: serverQuickChat,
+          dispatcher: serverDispatcher,
         }
       : {}),
 

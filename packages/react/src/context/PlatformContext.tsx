@@ -646,6 +646,100 @@ export interface PlatformQuickChat {
   clear(): Promise<HostQuickChatState>;
 }
 
+export interface HostDispatcherSegment {
+  sessionId: string;
+  createdAt: string;
+  clearedAt?: string;
+  summary?: string;
+}
+
+export interface HostManagedProject {
+  id: string;
+  name: string;
+  rootPath: string;
+  gitUrl?: string;
+  defaultBranch?: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type HostManagedTaskStatus = 'staged' | 'active' | 'archived';
+export type HostRecommendedModelTier = 'fast' | 'balanced' | 'deep';
+
+export interface HostManagedTaskProjectRef {
+  name: string;
+  rootPath: string;
+  branch?: string;
+  isWorktree?: boolean;
+  gitUrl?: string;
+  role: 'primary' | 'reference';
+}
+
+export interface HostManagedTaskWorktree {
+  repoRoot: string;
+  path: string;
+  branch: string;
+  baseBranch?: string;
+}
+
+export interface HostManagedTask {
+  taskId: string;
+  sessionId: string | null;
+  status: HostManagedTaskStatus;
+  title: string;
+  cwd: string;
+  additionalDirectories?: string[];
+  projects: HostManagedTaskProjectRef[];
+  initialPrompt: string;
+  workspaceContext: string;
+  recommendedTier?: HostRecommendedModelTier;
+  worktree?: HostManagedTaskWorktree;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  archivedAt?: string;
+}
+
+export interface HostDispatcherState {
+  version: 1;
+  cwd: string;
+  revision: number;
+  segments: HostDispatcherSegment[];
+  projects: HostManagedProject[];
+  tasks: HostManagedTask[];
+}
+
+export interface HostDispatcherEvent {
+  type: 'state_changed' | 'task_staged' | 'task_updated' | 'task_removed' | 'focus_target';
+  revision: number;
+  taskId?: string;
+  sessionId?: string | null;
+}
+
+export interface PlatformDispatcher {
+  load(): Promise<HostDispatcherState>;
+  appendSegment(sessionId: string): Promise<HostDispatcherState>;
+  clear(): Promise<HostDispatcherState>;
+  updateTask(
+    taskId: string,
+    patch: {
+      status?: HostManagedTaskStatus;
+      sessionId?: string | null;
+      title?: string;
+      initialPrompt?: string;
+      workspaceContext?: string;
+      startedAt?: string;
+      archivedAt?: string | null;
+    },
+  ): Promise<{ task: HostManagedTask; revision: number }>;
+  deleteTask(
+    taskId: string,
+    options?: { removeWorktree?: boolean; force?: boolean },
+  ): Promise<{ ok: boolean; worktreeRemoved: boolean; revision: number }>;
+  subscribeEvents?(onEvent: (event: HostDispatcherEvent) => void): () => void;
+}
+
 export interface Platform {
   /** Host runtime kind. */
   platform: PlatformKind;
@@ -674,6 +768,8 @@ export interface Platform {
   shares?: PlatformShares;
   /** Optional host-backed persistent Quick Chat (scratch conversation with context clearing). */
   quickChat?: PlatformQuickChat;
+  /** Optional host-backed Project & Session Dispatcher Console + Managed Tasks control plane. */
+  dispatcher?: PlatformDispatcher;
   /** Named async KV storage. web: localStorage; tauri: shell command / file. */
   storage(name?: string): PlatformStorage;
   /** External-editor delegate. When set, file opening is delegated to the host. */

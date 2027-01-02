@@ -46,9 +46,13 @@ import {
   SIDEBAR_VIEW_SESSIONS,
   WorkbenchShell,
   deleteUiCookie,
+  dispatcherStore,
   ensureQuickChatDraft,
+  findManagedTaskBySessionId,
   getUiCookie,
   hydrateSessionFromCache,
+  isDispatcherSessionId,
+  isDispatcherWorkspace,
   isQuickChatSessionId,
   isQuickChatWorkspace,
   prefetchSessionRuntime,
@@ -170,11 +174,20 @@ function writeCachedSidebarSessions(): void {
     const out: CachedSidebarSession[] = [];
     const qcCwd = quickChatStore.getState().cwd;
     const qcSegments = quickChatStore.getState().segments;
+    const dispState = dispatcherStore.getState();
     for (const [wsCwd, ws] of acpStore.getState().workspaces) {
-      if (ws.internal || isQuickChatWorkspace(wsCwd, qcCwd)) continue;
+      if (
+        ws.internal ||
+        isQuickChatWorkspace(wsCwd, qcCwd) ||
+        isDispatcherWorkspace(wsCwd, dispState.cwd)
+      ) {
+        continue;
+      }
       for (const meta of ws.sessions.values()) {
         if (meta.agentId !== 'agy' || meta.id.startsWith('draft:')) continue;
         if (isQuickChatSessionId(meta.id, qcSegments)) continue;
+        if (isDispatcherSessionId(meta.id, dispState.segments)) continue;
+        if (findManagedTaskBySessionId(meta.id, dispState.tasks)) continue;
         const cwd = normalizeWorkspacePath(meta.cwd || wsCwd) || wsCwd;
         out.push({
           id: meta.id,
@@ -356,6 +369,11 @@ function persistQuickChatHash(): void {
 function persistSessionId(sessionId: string | null, cwd?: string): void {
   if (sessionId && isQuickChatSessionId(sessionId)) {
     persistQuickChatHash();
+    return;
+  }
+  if (sessionId && (isDispatcherSessionId(sessionId) || findManagedTaskBySessionId(sessionId))) {
+    // Keep Dispatcher and managed task sessions strictly isolated from
+    // manual workspace persistence & last-session cache.
     return;
   }
   if (sessionId) {

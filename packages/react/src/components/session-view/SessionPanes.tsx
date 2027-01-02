@@ -60,6 +60,13 @@ import {
   isQuickChatSessionId,
   quickChatStore,
 } from '../../hooks/useQuickChat';
+import {
+  DISPATCHER_DRAFT_ID,
+  clearDispatcherContextWithFeedback,
+  dispatcherStore,
+  findManagedTaskBySessionId,
+  isDispatcherSessionId,
+} from '../../hooks/useDispatcher';
 import { useFileViewer } from '../../hooks/useFileViewer';
 import { sessionPrefsStore } from '../../hooks/useSessionPrefs';
 import {
@@ -132,15 +139,20 @@ function reconcileKeepAliveState(
 
   const shouldDropInactive = (slot: KeepAliveSlot): boolean => {
     if (slot.slotKey === active.slotKey) return false;
-    // Unmount inactive non-Quick-Chat local drafts immediately so empty drafts
-    // auto-discard cleanly on leave.
-    if (slot.slotKey !== 'quick-chat' && isDraftSessionId(slot.sessionId)) {
+    // Unmount inactive non-Quick-Chat / non-Dispatcher local drafts immediately
+    // so empty drafts auto-discard cleanly on leave.
+    if (
+      slot.slotKey !== 'quick-chat' &&
+      slot.slotKey !== 'dispatcher' &&
+      isDraftSessionId(slot.sessionId)
+    ) {
       return true;
     }
     if (
       knownSessionIds &&
       knownSessionIds.size > 0 &&
       slot.slotKey !== 'quick-chat' &&
+      slot.slotKey !== 'dispatcher' &&
       !knownSessionIds.has(slot.rootSessionId)
     ) {
       return true;
@@ -718,6 +730,11 @@ const Pane = memo(function Pane({
   const quickChatSegments = quickChatStore((s) => s.segments);
   const quickChatClearing = quickChatStore((s) => s.clearing);
   const isQuickChat = isQuickChatSessionId(sessionId, quickChatSegments);
+  const dispatcherSegments = dispatcherStore((s) => s.segments);
+  const dispatcherClearing = dispatcherStore((s) => s.clearing);
+  const dispatcherTasks = dispatcherStore((s) => s.tasks);
+  const isDispatcher = isDispatcherSessionId(sessionId, dispatcherSegments);
+  const managedTask = findManagedTaskBySessionId(sessionId, dispatcherTasks);
   const { sessionTitle: rawSessionTitle, supportsFork, agentId, workspaceCwd } = useAcpStore(
     useShallow((s) => {
       for (const [cwd, ws] of s.workspaces) {
@@ -738,7 +755,11 @@ const Pane = memo(function Pane({
     ? isZh
       ? '临时会话'
       : 'Quick Chat'
-    : customTitle || rawSessionTitle;
+    : isDispatcher
+      ? isZh
+        ? '总控台'
+        : 'Dispatcher'
+      : managedTask?.title || customTitle || rawSessionTitle;
 
   // Reset per-session mutable refs when switching parent sessions.
   useEffect(() => {
@@ -1356,6 +1377,26 @@ const Pane = memo(function Pane({
     [isQuickChat, sessionId, isStreaming, quickChatClearing, onFocus, index, platform?.quickChat, isZh],
   );
 
+  const handleClearDispatcher = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (!isDispatcher || sessionId === DISPATCHER_DRAFT_ID || isStreaming || dispatcherClearing) {
+        return;
+      }
+      onFocus(index);
+      const nextId = await clearDispatcherContextWithFeedback(
+        sessionId,
+        platform?.dispatcher,
+        Boolean(isZh),
+      );
+      if (nextId) {
+        setSubagentPath([]);
+        setOpenPopover(null);
+      }
+    },
+    [isDispatcher, sessionId, isStreaming, dispatcherClearing, onFocus, index, platform?.dispatcher, isZh],
+  );
+
   const handleFork = useCallback(
     async (e: React.MouseEvent) => {
       e.stopPropagation();
@@ -1377,7 +1418,9 @@ const Pane = memo(function Pane({
     () => ({
       slotKey: isQuickChatSessionId(viewedSessionId, quickChatSegments)
         ? 'quick-chat'
-        : viewedSessionId,
+        : isDispatcherSessionId(viewedSessionId, dispatcherSegments)
+          ? 'dispatcher'
+          : viewedSessionId,
       sessionId: viewedSessionId,
       rootSessionId: sessionId,
       isSubagent: effectiveSubagentPath.length > 0,
@@ -1391,6 +1434,7 @@ const Pane = memo(function Pane({
     [
       viewedSessionId,
       quickChatSegments,
+      dispatcherSegments,
       sessionId,
       effectiveSubagentPath.length,
       workspaceCwd,
@@ -1656,6 +1700,25 @@ const Pane = memo(function Pane({
                 <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
               </button>
             )}
+            {isDispatcher && effectiveSubagentPath.length === 0 && (
+              <button
+                type="button"
+                className={styles.acpClearContextBtn}
+                disabled={isStreaming || sessionId === DISPATCHER_DRAFT_ID || dispatcherClearing}
+                onClick={(e) => void handleClearDispatcher(e)}
+                aria-label={isZh ? '清除上下文' : 'Clear context'}
+                title={
+                  sessionId === DISPATCHER_DRAFT_ID
+                    ? isZh ? '当前已是全新上下文' : 'Already on a fresh context'
+                    : isStreaming
+                      ? isZh ? '等待当前回复完成后可清除上下文' : 'Wait for current reply to finish before clearing'
+                      : isZh ? '清除总控台上下文（下一条消息开启新会话）' : 'Clear Dispatcher context'
+                }
+              >
+                <ClearOutlined />
+                <span>{isZh ? '清除上下文' : 'Clear Context'}</span>
+              </button>
+            )}
             <button
               type="button"
               className={styles.acpSplitPaneBtn}
@@ -1766,7 +1829,7 @@ const Pane = memo(function Pane({
                 )}
               </button>
             )}
-            {supportsFork && !isQuickChat && effectiveSubagentPath.length === 0 && (
+            {supportsFork && !isQuickChat && !isDispatcher && effectiveSubagentPath.length === 0 && (
               <button
                 type="button"
                 className={styles.acpSplitPaneBtn}
@@ -2547,6 +2610,34 @@ export function SessionPanes({
         if (firstQcIdx >= 0 && firstQcIdx !== activeIdx && !isQuickChatSessionId(prev[activeIdx]?.sessionId, qcSegments)) {
           activePaneRef.current = firstQcIdx;
           setActivePane(firstQcIdx);
+        }
+        return;
+      }
+    }
+    const dispSegments = dispatcherStore.getState().segments;
+    if (isDispatcherSessionId(sessionId, dispSegments)) {
+      const hasDispatcherPane = prev.some((p) => isDispatcherSessionId(p.sessionId, dispSegments));
+      if (hasDispatcherPane) {
+        let changed = false;
+        const synced = prev.map((p) => {
+          if (isDispatcherSessionId(p.sessionId, dispSegments) && p.sessionId !== sessionId) {
+            changed = true;
+            return { ...p, sessionId };
+          }
+          return p;
+        });
+        if (changed) {
+          panesRef.current = synced;
+          setPanes(synced);
+        }
+        const firstDispIdx = synced.findIndex((p) => p.sessionId === sessionId);
+        if (
+          firstDispIdx >= 0 &&
+          firstDispIdx !== activeIdx &&
+          !isDispatcherSessionId(prev[activeIdx]?.sessionId, dispSegments)
+        ) {
+          activePaneRef.current = firstDispIdx;
+          setActivePane(firstDispIdx);
         }
         return;
       }

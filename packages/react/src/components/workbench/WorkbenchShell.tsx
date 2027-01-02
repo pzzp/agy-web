@@ -18,6 +18,9 @@ import {
   SETTINGS_SECTION_SKILLS,
 } from '../settings-view';
 import { useAcpStore } from '../../hooks/useAcpStore';
+import { useSessions } from '../../hooks/useSessions';
+import { dispatcherStore, ensureManagedTaskInStore } from '../../hooks/useDispatcher';
+import { StagedTaskModal } from '../dispatcher/StagedTaskModal';
 import { usePollSessionsActivity } from '../../hooks/useSessionActivity';
 import { useSessionNotifications } from '../../hooks/useSessionNotifications';
 import { useSessionSnapshotPersistence } from '../../utils/sessionCache';
@@ -97,8 +100,37 @@ export function WorkbenchShell({
 }: WorkbenchShellProps) {
   const { t, i18n } = useI18n();
   const platform = usePlatform();
+  const { selectSession } = useSessions();
   const storeSessionId = useAcpStore((s) => s.activeSessionId);
   const resolvedSessionId = sessionId === undefined ? storeSessionId : sessionId;
+  const pendingFocusSessionId = dispatcherStore((s) => s.pendingFocusSessionId);
+
+  // Hydrate Dispatcher state and subscribe to real-time SSE task/focus events
+  // regardless of sidebar state or active view.
+  useEffect(() => {
+    const adapter = platform.dispatcher;
+    if (!adapter) return;
+    void dispatcherStore.getState().hydrateFromServer(adapter);
+    const unsub = adapter.subscribeEvents?.((ev) => {
+      dispatcherStore.getState().handleHostEvent(ev, adapter);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [platform.dispatcher]);
+
+  // Honor Dispatcher Agent focus requests for active real sessions.
+  useEffect(() => {
+    if (!pendingFocusSessionId) return;
+    const sid = pendingFocusSessionId;
+    dispatcherStore.getState().clearPendingFocusSession();
+    const task = dispatcherStore.getState().tasks.find((t) => t.sessionId === sid);
+    if (task) {
+      ensureManagedTaskInStore(task);
+    }
+    void selectSession(sid);
+    setCurrent(SIDEBAR_VIEW_SESSIONS);
+  }, [pendingFocusSessionId, selectSession]);
 
   // ── Active view ──────────────────────────────────────────────────────
   // Owned entirely by WorkbenchShell; opens directly in sessions view when a
@@ -443,6 +475,7 @@ export function WorkbenchShell({
           else setCurrent(SIDEBAR_VIEW_SESSIONS);
         }}
       />
+      <StagedTaskModal onStarted={() => setCurrent(SIDEBAR_VIEW_SESSIONS)} />
       <ImageLightbox />
       <ToastContainer />
     </>

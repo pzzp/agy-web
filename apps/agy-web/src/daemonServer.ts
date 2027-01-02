@@ -315,6 +315,20 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
         }
       }
 
+      if (url.pathname === '/internal/sessions' && req.method === 'GET') {
+        try {
+          const sessions = await bridge.listSessions();
+          return jsonResponse({ sessions });
+        } catch (err) {
+          return jsonResponse(
+            {
+              error: err instanceof Error ? err.message : 'Failed to list sessions',
+            },
+            500,
+          );
+        }
+      }
+
       return jsonResponse({ error: 'Not found' }, 404);
     },
     websocket: {

@@ -8,8 +8,22 @@ import {
 } from '@acp-components/core';
 import { usePlatform } from '../../context/PlatformContext';
 import { workbenchUiStore } from '../../hooks/useWorkbenchUi';
+import { isQuickChatWorkspace } from '../../hooks/useQuickChat';
+import { isDispatcherWorkspace } from '../../hooks/useDispatcher';
 
 type AcpStoreState = ReturnType<typeof acpStore.getState>;
+
+function isFileTreeWorkspaceEligible(
+  cwd: string,
+  ws: { internal?: boolean; sessions: Map<string, unknown> },
+  activeSessionId: string | null,
+): boolean {
+  if (!ws.internal) return true;
+  if (isQuickChatWorkspace(cwd) || isDispatcherWorkspace(cwd)) return false;
+  // Managed task worktrees are `internal` so they stay out of the manual Workspaces
+  // sidebar, yet still deserve a live Files/Changes panel while active.
+  return Boolean(activeSessionId && ws.sessions.has(activeSessionId));
+}
 
 /**
  * Derive the cwd of the workspace that contains the active session, or `null`
@@ -20,7 +34,7 @@ type AcpStoreState = ReturnType<typeof acpStore.getState>;
 function selectActiveCwd(state: AcpStoreState): string | null {
   if (!state.activeSessionId) return null;
   for (const [cwd, ws] of state.workspaces) {
-    if (ws.internal) continue;
+    if (!isFileTreeWorkspaceEligible(cwd, ws, state.activeSessionId)) continue;
     if (ws.sessions.has(state.activeSessionId)) return cwd;
   }
   return null;
@@ -95,7 +109,7 @@ export function PlatformFileTreeAuto() {
     // this component mounts) would be missed without this synchronous pass.
     const initialState = acpStore.getState();
     for (const [cwd, ws] of initialState.workspaces) {
-      if (ws.internal) continue;
+      if (!isFileTreeWorkspaceEligible(cwd, ws, initialState.activeSessionId)) continue;
       if (!knownCwds.has(cwd)) register(cwd);
     }
     const initialActiveCwd = selectActiveCwd(initialState);
@@ -106,15 +120,15 @@ export function PlatformFileTreeAuto() {
     let lastActiveCwd = initialActiveCwd;
 
     const unsubscribe = acpStore.subscribe((state) => {
-      // Register readers for newly-appeared user-visible workspaces.
+      // Register readers for newly-appeared user-visible workspaces and active managed worktrees.
       for (const [cwd, ws] of state.workspaces) {
-        if (ws.internal) continue;
+        if (!isFileTreeWorkspaceEligible(cwd, ws, state.activeSessionId)) continue;
         if (!knownCwds.has(cwd)) register(cwd);
       }
-      // Tear down readers for removed or newly-internal workspaces.
+      // Tear down readers for removed or ineligible internal workspaces.
       for (const cwd of knownCwds) {
         const ws = state.workspaces.get(cwd);
-        if (!ws || ws.internal) {
+        if (!ws || !isFileTreeWorkspaceEligible(cwd, ws, state.activeSessionId)) {
           knownCwds.delete(cwd);
           fileTreeStore.getState().removeWorkspace(cwd);
         }

@@ -145,7 +145,7 @@ export function discardDraftSession(draftId: SessionId): void {
  */
 export function maybeDiscardEmptyDraft(draftId: SessionId): boolean {
   if (!isDraftSessionId(draftId)) return false;
-  if (draftId === 'draft:quick-chat') return false;
+  if (draftId === 'draft:quick-chat' || draftId === 'draft:dispatcher') return false;
   if (getDraftMountCount(draftId) > 0 || isDraftMaterializing(draftId)) return false;
   const draftText = getComposerDraft(draftId);
   const attachments = getSessionAttachments(draftId);

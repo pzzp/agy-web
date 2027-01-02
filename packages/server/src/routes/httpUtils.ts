@@ -129,7 +129,10 @@ export function isLoopbackDirect(req: Request, remoteAddr: string): boolean {
     req.headers.get('x-forwarded-for') ||
     req.headers.get('x-real-ip') ||
     req.headers.get('forwarded') ||
-    req.headers.get('origin')
+    req.headers.get('origin') ||
+    req.headers.get('sec-fetch-site') ||
+    req.headers.get('sec-fetch-mode') ||
+    req.headers.get('sec-fetch-dest')
   ) {
     return false;
   }
@@ -357,10 +360,18 @@ export interface ActiveSessionState {
   dismissedSubagents?: string[];
 }
 
+export interface DiscoveredSessionSummary {
+  sessionId: string;
+  cwd?: string;
+  title?: string;
+  updatedAt?: string;
+}
+
 export interface DaemonClient {
   queryHealth(): Promise<DaemonHealthSummary>;
   queryActiveSessionState(): Promise<ActiveSessionState>;
   discoverSessionCwds(): Promise<string[]>;
+  listSessions?(): Promise<DiscoveredSessionSummary[]>;
   triggerBackgroundCwdsRefresh(): void;
   notifyActivityRefresh(removedTask?: { sessionId: string; taskId: string }): void;
   notifyDismissSubagent(sessionId: string, subagentId: string): Promise<void>;
@@ -439,6 +450,32 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
       new Promise<void>((r) => setTimeout(r, 800)),
     ]);
     return cachedCwds;
+  }
+
+  async function listSessions(): Promise<DiscoveredSessionSummary[]> {
+    if (daemonHttpUrl) {
+      try {
+        const resp = await fetch(`${daemonHttpUrl}/internal/sessions`, {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { sessions?: unknown };
+          if (Array.isArray(data.sessions)) {
+            return data.sessions.filter(
+              (v): v is DiscoveredSessionSummary =>
+                Boolean(v && typeof v === 'object' && typeof (v as { sessionId?: unknown }).sessionId === 'string'),
+            );
+          }
+        }
+      } catch {
+        // Older daemon without /internal/sessions; caller falls back to disk scan
+      }
+      return [];
+    }
+    if (localBridge) {
+      return localBridge.listSessions();
+    }
+    return [];
   }
 
   let embeddedEffectiveProxy = opts.effectiveProxy;
@@ -681,6 +718,7 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
     queryHealth,
     queryActiveSessionState,
     discoverSessionCwds,
+    listSessions,
     triggerBackgroundCwdsRefresh,
     notifyActivityRefresh,
     notifyDismissSubagent,
@@ -694,6 +732,7 @@ export interface ApiRouteContext {
   mode: 'proxy' | 'embedded';
   buildInfo: BuildInfo;
   defaultCwd: string;
+  getApiBaseUrl?(): string;
   getAgyBin(): string;
   setAgyBin(path: string): void;
   agyBinOption?: string;

@@ -1,7 +1,16 @@
 import { copyFile, readFile, rename } from 'node:fs/promises';
 import { serializeFileWrite, writeJsonAtomic } from './atomicFile.js';
 import { normalizeWorkspacePath, resolveDataFilePath } from './agyWebConfig.js';
+import { getDispatcherWorkspaceDir, isManagedWorktreePath } from './dispatcher.js';
 import { getQuickChatWorkspaceDir } from './quickChat.js';
+
+function isInternalManagedCwd(cwd: string): boolean {
+  return (
+    cwd === getQuickChatWorkspaceDir() ||
+    cwd === getDispatcherWorkspaceDir() ||
+    isManagedWorktreePath(cwd)
+  );
+}
 
 export { normalizeWorkspacePath };
 
@@ -95,13 +104,12 @@ function computeEffectiveWorkspaces(
   defaultCwd: string,
 ): string[] {
   const dismissedSet = new Set(state.dismissed);
-  const quickChatCwd = getQuickChatWorkspaceDir();
 
   const merged: string[] = [];
   const seen = new Set<string>();
 
   for (const cwd of state.workspaces) {
-    if (!seen.has(cwd) && cwd !== quickChatCwd) {
+    if (!seen.has(cwd) && !isInternalManagedCwd(cwd)) {
       seen.add(cwd);
       merged.push(cwd);
     }
@@ -109,14 +117,14 @@ function computeEffectiveWorkspaces(
 
   for (const raw of discoveredCwds) {
     const cwd = normalizeWorkspacePath(raw);
-    if (!cwd || cwd === quickChatCwd || seen.has(cwd) || dismissedSet.has(cwd)) continue;
+    if (!cwd || isInternalManagedCwd(cwd) || seen.has(cwd) || dismissedSet.has(cwd)) continue;
     seen.add(cwd);
     merged.push(cwd);
   }
 
   if (merged.length === 0) {
     const fallback = normalizeWorkspacePath(defaultCwd);
-    if (fallback && fallback !== quickChatCwd && !dismissedSet.has(fallback)) {
+    if (fallback && !isInternalManagedCwd(fallback) && !dismissedSet.has(fallback)) {
       merged.push(fallback);
     }
   }
@@ -155,7 +163,7 @@ export async function addServerWorkspace(
   return serializeFileWrite(writePath, async () => {
     const prev = await readPersistedState(readPath);
     const norm = normalizeWorkspacePath(path);
-    if (!norm || norm === getQuickChatWorkspaceDir()) {
+    if (!norm || isInternalManagedCwd(norm)) {
       return computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
     }
     const preserved: string[] = [...prev.workspaces];
@@ -190,7 +198,7 @@ export async function removeServerWorkspace(
   return serializeFileWrite(writePath, async () => {
     const prev = await readPersistedState(readPath);
     const norm = normalizeWorkspacePath(path);
-    if (!norm || norm === getQuickChatWorkspaceDir()) {
+    if (!norm || isInternalManagedCwd(norm)) {
       return computeEffectiveWorkspaces(prev, discoveredCwds, defaultCwd);
     }
     const nextState: PersistedWorkspaceState = {
@@ -254,8 +262,7 @@ export async function saveServerWorkspaces(
   const { readPath, writePath } = getWorkspacesPaths();
   return serializeFileWrite(writePath, async () => {
     const prev = await readPersistedState(readPath);
-    const quickChatCwd = getQuickChatWorkspaceDir();
-    const saved = dedupePaths(nextPaths).filter((cwd) => cwd !== quickChatCwd);
+    const saved = dedupePaths(nextPaths).filter((cwd) => !isInternalManagedCwd(cwd));
     const savedSet = new Set(saved);
 
     const dismissedSet = new Set<string>();

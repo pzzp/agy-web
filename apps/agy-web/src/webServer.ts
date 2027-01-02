@@ -268,11 +268,16 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
   });
   daemon.triggerBackgroundCwdsRefresh();
 
+  let shuttingDown = false;
+  let serverRef: ReturnType<typeof Bun.serve<WebWsData>> | null = null;
+
   const handleApi = createApiHandler({
     serviceName: 'agy-web',
     mode: daemonWsUrl ? 'proxy' : 'embedded',
     buildInfo,
     defaultCwd: cwd,
+    getApiBaseUrl: () =>
+      formatHttpUrl(isWildcardHost(host) ? '127.0.0.1' : host, serverRef?.port ?? port),
     getAgyBin: () => agyBin,
     setAgyBin: (next) => {
       agyBin = next;
@@ -383,8 +388,6 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     });
   }
 
-  let shuttingDown = false;
-  let serverRef: ReturnType<typeof Bun.serve<WebWsData>> | null = null;
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -406,6 +409,21 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
       (pathname === '/api/browser-bridge/read-page' ||
         pathname === '/api/browser-bridge/fetch' ||
         pathname === '/api/browser-bridge/page-actions')
+    ) {
+      return true;
+    }
+    // Narrow allowlist for Dispatcher Agent CLI calls on direct loopback only.
+    // Browser-only routes (/state, /events, /segments, /clear) and destructive
+    // DELETE /api/dispatcher/tasks/:id always require normal authentication.
+    if (
+      (req.method === 'GET' &&
+        (pathname === '/api/dispatcher/projects' || pathname === '/api/dispatcher/sessions')) ||
+      (req.method === 'POST' &&
+        (pathname === '/api/dispatcher/projects/prepare' ||
+          pathname === '/api/dispatcher/tasks' ||
+          pathname === '/api/dispatcher/sessions/rename' ||
+          pathname === '/api/dispatcher/ui/focus')) ||
+      (req.method === 'PATCH' && /^\/api\/dispatcher\/tasks\/[^/]+$/.test(pathname))
     ) {
       return true;
     }

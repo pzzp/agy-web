@@ -1,5 +1,6 @@
 import { handleAntigravityRoutes } from './antigravityRoutes.js';
 import { handleBrowserBridgeRoutes } from './browserBridgeRoutes.js';
+import { handleDispatcherRoutes } from './dispatcherRoutes.js';
 import { handleFilesAndGitRoutes } from './filesAndGitRoutes.js';
 import {
   HttpError,
@@ -40,6 +41,7 @@ export {
 const DOMAIN_HANDLERS: readonly RouteHandler[] = [
   handleAntigravityRoutes,
   handleBrowserBridgeRoutes,
+  handleDispatcherRoutes,
   handleFilesAndGitRoutes,
   handleSessionsRoutes,
   handleSharesRoutes,

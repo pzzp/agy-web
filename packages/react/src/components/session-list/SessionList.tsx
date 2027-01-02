@@ -27,6 +27,7 @@ import { useStore } from 'zustand/react';
 import { sessionStore, acpStore } from '@acp-components/core';
 import { useSessions } from '../../hooks/useSessions';
 import { QUICK_CHAT_DRAFT_ID, quickChatStore } from '../../hooks/useQuickChat';
+import { DISPATCHER_DRAFT_ID, dispatcherStore } from '../../hooks/useDispatcher';
 import { useSessionPrefs } from '../../hooks/useSessionPrefs';
 import { sessionActivityStore } from '../../hooks/useSessionActivity';
 import { elicitationStore } from '../../hooks/useElicitation';
@@ -715,6 +716,7 @@ function WorkspaceGroup({
   onDropSessionOrder,
   onDragEndSessionOrder,
   archivedSet,
+  excludedSessionIds,
   unreadIds,
   customTitles,
   onTogglePin,
@@ -760,6 +762,7 @@ function WorkspaceGroup({
   ) => void;
   onDragEndSessionOrder: () => void;
   archivedSet: Set<string>;
+  excludedSessionIds: ReadonlySet<string>;
   unreadIds: Set<string>;
   customTitles: Record<string, string>;
   onTogglePin: (sessionId: string) => void;
@@ -776,8 +779,11 @@ function WorkspaceGroup({
   const effectiveCollapsed = collapsed && !isFiltered;
 
   const sessions = useMemo(
-    () => Array.from(workspace.sessions.values()),
-    [workspace.sessions],
+    () =>
+      Array.from(workspace.sessions.values()).filter(
+        (s) => !excludedSessionIds.has(s.id),
+      ),
+    [workspace.sessions, excludedSessionIds],
   );
 
   // Filter by search (fuzzy title/id/cwd + optional full-text hits), active-only
@@ -1135,6 +1141,8 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
   const readDirectory = platform.fs?.readDirectory;
   const searchTranscriptsFn = platform.sessionInspector?.searchTranscripts;
   const quickChatSegments = quickChatStore((s) => s.segments);
+  const dispatcherSegments = dispatcherStore((s) => s.segments);
+  const managedTasks = dispatcherStore((s) => s.tasks);
 
   const {
     pinned,
@@ -1243,10 +1251,15 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
   const [transcriptHits, setTranscriptHits] = useState<HostSessionSearchHit[]>([]);
   const [searchingTranscripts, setSearchingTranscripts] = useState(false);
 
-  const quickChatSegmentIdSet = useMemo(
-    () => new Set(quickChatSegments.map((s) => s.sessionId)),
-    [quickChatSegments],
-  );
+  const excludedSessionIds = useMemo(() => {
+    const ids = new Set<string>([QUICK_CHAT_DRAFT_ID, DISPATCHER_DRAFT_ID]);
+    for (const s of quickChatSegments) ids.add(s.sessionId);
+    for (const s of dispatcherSegments) ids.add(s.sessionId);
+    for (const t of managedTasks) {
+      if (t.sessionId) ids.add(t.sessionId);
+    }
+    return ids;
+  }, [quickChatSegments, dispatcherSegments, managedTasks]);
 
   const workspaceList = useMemo(
     () => workspaces.map((ws) => [ws.cwd, ws] as const),
@@ -1257,12 +1270,12 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
     const out: SessionMeta[] = [];
     for (const [, ws] of workspaceList) {
       for (const s of ws.sessions.values()) {
-        if (s.id === QUICK_CHAT_DRAFT_ID || quickChatSegmentIdSet.has(s.id)) continue;
+        if (excludedSessionIds.has(s.id)) continue;
         out.push(s);
       }
     }
     return out;
-  }, [workspaceList, quickChatSegmentIdSet]);
+  }, [workspaceList, excludedSessionIds]);
 
   const activeVisibleCount = useMemo(() => {
     let count = 0;
@@ -1845,6 +1858,7 @@ export function SessionList({ onSelectSession }: { onSelectSession?: (session: S
               onDropSessionOrder={handleSessionOrderDrop}
               onDragEndSessionOrder={handleSessionOrderDragEnd}
               archivedSet={archivedSet}
+              excludedSessionIds={excludedSessionIds}
               unreadIds={unreadIds}
               customTitles={titles}
               onTogglePin={togglePin}
