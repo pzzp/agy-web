@@ -121,6 +121,12 @@
   'toolKind.think': '思考',
   'toolKind.switchMode': '切换',
   'toolKind.other': '工具',
+  'toolStatus.pending': '等待中',
+  'toolStatus.inProgress': '执行中',
+  'toolStatus.completed': '已完成',
+  'toolStatus.failed': '失败',
+  'toolStatus.cancelled': '已取消',
+  'toolStatus.processing': '处理中…',
 
   // StreamingIndicator
   'streaming.ariaLabel': '智能体正在思考',

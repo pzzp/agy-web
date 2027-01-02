@@ -121,6 +121,12 @@ export const enUS = {
   'toolKind.think': 'Think',
   'toolKind.switchMode': 'Mode',
   'toolKind.other': 'Tool',
+  'toolStatus.pending': 'Pending',
+  'toolStatus.inProgress': 'Running',
+  'toolStatus.completed': 'Done',
+  'toolStatus.failed': 'Failed',
+  'toolStatus.cancelled': 'Cancelled',
+  'toolStatus.processing': 'Working…',
 
   // StreamingIndicator
   'streaming.ariaLabel': 'Agent is thinking',

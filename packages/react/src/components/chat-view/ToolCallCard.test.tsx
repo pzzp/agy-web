@@ -195,4 +195,54 @@ describe('ToolCallCard file locations', () => {
       unmount();
     }
   });
+
+  it('tracks live tool call status transitions from pending to in_progress, completed, and failed', () => {
+    const base: ToolCallState = {
+      toolCallId: 'life-1',
+      name: 'run_command',
+      kind: 'execute',
+      title: 'pnpm test',
+      status: 'pending',
+    };
+
+    const { container, rerender } = render(
+      <ToolCallCard sessionId="session-1" toolCall={base} expanded={false} onExpandedChange={() => {}} />,
+    );
+    expect(container.querySelector('[data-tool-status="pending"]')).not.toBeNull();
+    expect(screen.getByText('Pending')).toBeDefined();
+
+    rerender(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={{ ...base, status: 'in_progress' }}
+        expanded={false}
+        onExpandedChange={() => {}}
+      />,
+    );
+    expect(container.querySelector('[data-tool-status="in_progress"]')).not.toBeNull();
+    expect(screen.getByText('Running')).toBeDefined();
+
+    rerender(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={{ ...base, status: 'completed' }}
+        expanded={false}
+        onExpandedChange={() => {}}
+      />,
+    );
+    expect(container.querySelector('[data-tool-status="completed"]')).not.toBeNull();
+    expect(screen.queryByText('Running')).toBeNull();
+    expect(screen.queryByText('Failed')).toBeNull();
+
+    rerender(
+      <ToolCallCard
+        sessionId="session-1"
+        toolCall={{ ...base, status: 'failed' }}
+        expanded={false}
+        onExpandedChange={() => {}}
+      />,
+    );
+    expect(container.querySelector('[data-tool-status="failed"]')).not.toBeNull();
+    expect(screen.getByText('Failed')).toBeDefined();
+  });
 });

@@ -6,8 +6,8 @@ import {
   CheckOutlined,
   RightOutlined,
   SyncOutlined,
-  CheckCircleFilled,
-  CloseCircleFilled,
+  CheckCircleOutlined,
+  CloseCircleOutlined,
   EditOutlined,
   ReloadOutlined,
   ScissorOutlined,
@@ -35,6 +35,7 @@ import {
   ToolCallCard,
   TOOL_KIND_META,
   TOOL_KIND_ORDER,
+  normalizeToolStatus,
   resolveToolCallKind,
   type ToolKindCategory,
   type ToolKindTone,
@@ -439,10 +440,12 @@ function groupConsecutiveWorkSegments(
 function WorkProcessGroup({
   sessionId,
   items,
+  isLive = false,
   onNavigateFile,
 }: {
   sessionId: SessionId | null;
   items: readonly WorkProcessSegment[];
+  isLive?: boolean;
   onNavigateFile?: (path: string, line?: number | null) => void;
 }) {
   const { t, i18n } = useI18n();
@@ -467,22 +470,45 @@ function WorkProcessGroup({
     () => items.some((item) => item.kind === 'part' && item.isStreamingThought),
     [items],
   );
-  const runningCalls = useMemo(
-    () => allToolCalls.filter((tc) => tc.status === 'in_progress' || tc.status === 'pending'),
-    [allToolCalls],
-  );
-  const failedCount = useMemo(
-    () => allToolCalls.filter((tc) => tc.status === 'failed').length,
-    [allToolCalls],
-  );
+
+  const statusSummary = useMemo(() => {
+    const pending: ToolCallState[] = [];
+    const inProgress: ToolCallState[] = [];
+    let completed = 0;
+    let failed = 0;
+    let cancelled = 0;
+    for (const tc of allToolCalls) {
+      const st = normalizeToolStatus(tc.status);
+      if (st === 'in_progress') inProgress.push(tc);
+      else if (st === 'pending') pending.push(tc);
+      else if (st === 'completed') completed++;
+      else if (st === 'failed') failed++;
+      else if (st === 'cancelled') cancelled++;
+    }
+    return { pending, inProgress, completed, failed, cancelled };
+  }, [allToolCalls]);
+
   const kindCounts = useMemo(() => summarizeToolKinds(allToolCalls), [allToolCalls]);
 
-  const isRunning = runningCalls.length > 0 || hasStreamingThought;
-  const activeTool = runningCalls[runningCalls.length - 1];
-  const doneCount = allToolCalls.length - runningCalls.length;
+  const activeCount = statusSummary.inProgress.length + statusSummary.pending.length;
+  const activeTool =
+    statusSummary.inProgress[statusSummary.inProgress.length - 1] ??
+    statusSummary.pending[statusSummary.pending.length - 1];
+  const isRunning = activeCount > 0 || hasStreamingThought || (isLive && allToolCalls.length > 0);
+  const processState = isRunning
+    ? 'running'
+    : statusSummary.failed > 0
+      ? 'failed'
+      : 'completed';
+  const activeToolStatus = activeTool ? normalizeToolStatus(activeTool.status) : null;
+  const settledCount = statusSummary.completed + statusSummary.failed + statusSummary.cancelled;
 
   return (
-    <div className={styles.acpProcessGroup} data-process-group="true">
+    <div
+      className={styles.acpProcessGroup}
+      data-process-group="true"
+      data-process-state={processState}
+    >
       <button
         type="button"
         className={`${styles.acpProcessGroupTrigger}${
@@ -500,21 +526,21 @@ function WorkProcessGroup({
           className={`${styles.acpToolGroupStatus} ${
             isRunning
               ? styles.acpToolGroupStatusRunning
-              : failedCount > 0
+              : statusSummary.failed > 0
                 ? styles.acpToolGroupStatusFailed
                 : styles.acpToolGroupStatusDone
           }`}
         >
           {isRunning ? (
             <SyncOutlined spin />
-          ) : failedCount > 0 ? (
-            <CloseCircleFilled />
+          ) : statusSummary.failed > 0 ? (
+            <CloseCircleOutlined />
           ) : (
-            <CheckCircleFilled />
+            <CheckCircleOutlined />
           )}
         </span>
 
-        {isRunning && activeTool ? (
+        {activeTool ? (
           <>
             {(() => {
               const activeKind = resolveToolCallKind(activeTool);
@@ -524,16 +550,29 @@ function WorkProcessGroup({
             <span className={styles.acpProcessGroupActiveTitle}>
               {activeTool.title || activeTool.name || 'Tool call'}
             </span>
+            <span className={styles.acpProcessGroupStatePill}>
+              {activeToolStatus === 'pending'
+                ? t('toolStatus.pending', 'Pending')
+                : t('toolStatus.inProgress', 'Running')}
+              {activeCount > 1 ? ` +${activeCount - 1}` : ''}
+            </span>
             {allToolCalls.length > 1 && (
-              <span className={styles.acpProcessGroupMeta}>
-                {doneCount}/{allToolCalls.length}
+              <span className={styles.acpProcessGroupProgress}>
+                {settledCount}/{allToolCalls.length}
+              </span>
+            )}
+            {statusSummary.failed > 0 && (
+              <span className={styles.acpProcessGroupFailedMeta}>
+                {isZh ? `${statusSummary.failed} 失败` : `${statusSummary.failed} failed`}
               </span>
             )}
           </>
-        ) : isRunning && hasStreamingThought ? (
+        ) : isRunning ? (
           <>
-            <span className={styles.acpProcessGroupMeta}>
-              {t('thought.thinking', 'Thinking...')}
+            <span className={styles.acpProcessGroupStatePill}>
+              {hasStreamingThought
+                ? t('thought.thinking', 'Thinking...')
+                : t('toolStatus.processing', 'Working…')}
             </span>
             {kindCounts.length > 0 && (
               <span className={styles.acpToolGroupSummary}>
@@ -541,6 +580,11 @@ function WorkProcessGroup({
                   const meta = TOOL_KIND_META[kind];
                   return renderKindChip(kind, t(meta.i18nKey, meta.fallbackLabel), count);
                 })}
+              </span>
+            )}
+            {statusSummary.failed > 0 && (
+              <span className={styles.acpProcessGroupFailedMeta}>
+                {isZh ? `${statusSummary.failed} 失败` : `${statusSummary.failed} failed`}
               </span>
             )}
           </>
@@ -552,11 +596,24 @@ function WorkProcessGroup({
                 return renderKindChip(kind, t(meta.i18nKey, meta.fallbackLabel), count);
               })}
             </span>
-            {failedCount > 0 && (
+            {statusSummary.failed > 0 && (
               <span className={styles.acpProcessGroupFailedMeta}>
-                {isZh ? `${failedCount} 失败` : `${failedCount} failed`}
+                {isZh ? `${statusSummary.failed} 失败` : `${statusSummary.failed} failed`}
               </span>
             )}
+            {statusSummary.cancelled > 0 && (
+              <span className={styles.acpProcessGroupMeta}>
+                · {isZh ? `${statusSummary.cancelled} 已取消` : `${statusSummary.cancelled} cancelled`}
+              </span>
+            )}
+            {(statusSummary.failed > 0 || statusSummary.cancelled > 0) &&
+              statusSummary.completed > 0 && (
+                <span className={styles.acpProcessGroupProgress}>
+                  {isZh
+                    ? `${statusSummary.completed}/${allToolCalls.length} 完成`
+                    : `${statusSummary.completed}/${allToolCalls.length} done`}
+                </span>
+              )}
             {thoughtCount > 0 && (
               <span className={styles.acpProcessGroupMeta}>
                 · {isZh ? '含思考' : 'Thought'}
@@ -663,13 +720,14 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
       }`}
     >
       <div className={styles.acpMessageBubbleContent}>
-        {renderedItems.map((item) => {
+        {renderedItems.map((item, itemIdx) => {
           if (item.kind === 'process') {
             return (
               <WorkProcessGroup
                 key={item.key}
                 sessionId={sessionId}
                 items={item.items}
+                isLive={isStreaming && itemIdx === renderedItems.length - 1}
                 onNavigateFile={resolvedNavigateFile}
               />
             );

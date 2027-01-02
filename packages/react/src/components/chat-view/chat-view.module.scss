@@ -787,13 +787,35 @@
   flex-shrink: 0;
 }
 
+.acp-process-group__state-pill {
+  padding: 1px 6px;
+  border-radius: var(--acp-radius-xs);
+  background: var(--acp-tool-edit-bg);
+  border: 1px solid var(--acp-tool-edit-border);
+  color: var(--acp-tool-edit-color);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.acp-process-group__progress {
+  font-family: var(--acp-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--acp-color-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .acp-process-group__failed-meta {
   padding: 1px 6px;
   border-radius: var(--acp-radius-xs);
-  background: var(--acp-color-error-muted);
-  color: var(--acp-color-error);
+  background: var(--acp-tool-delete-bg);
+  border: 1px solid var(--acp-tool-delete-border);
+  color: var(--acp-tool-delete-color);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -827,15 +849,15 @@
   flex-shrink: 0;
 
   &--running {
-    color: var(--acp-color-accent);
+    color: var(--acp-tool-edit-color);
   }
 
   &--done {
-    color: var(--acp-color-success);
+    color: var(--acp-tool-subagent-color);
   }
 
   &--failed {
-    color: var(--acp-color-error);
+    color: var(--acp-tool-delete-color);
   }
 }
 
@@ -848,71 +870,85 @@
 }
 
 .acp-tool-group__kind-chip {
+  --acp-chip-color: var(--acp-tool-other-color);
+  --acp-chip-bg: var(--acp-tool-other-bg);
+  --acp-chip-border: var(--acp-tool-other-border);
+
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 1px 6px;
   border-radius: var(--acp-radius-xs);
-  border: 1px solid var(--acp-tool-other-border);
-  background: var(--acp-tool-other-bg);
-  color: var(--acp-tool-other-color);
+  border: 1px solid transparent;
+  background: var(--acp-chip-bg);
+  color: var(--acp-color-text-secondary);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.35;
   white-space: nowrap;
+  transition: border-color var(--acp-duration-fast) var(--acp-ease-out),
+    color var(--acp-duration-fast) var(--acp-ease-out);
 
   &--read {
-    color: var(--acp-tool-read-color);
-    background: var(--acp-tool-read-bg);
-    border-color: var(--acp-tool-read-border);
+    --acp-chip-color: var(--acp-tool-read-color);
+    --acp-chip-bg: var(--acp-tool-read-bg);
+    --acp-chip-border: var(--acp-tool-read-border);
   }
 
   &--edit {
-    color: var(--acp-tool-edit-color);
-    background: var(--acp-tool-edit-bg);
-    border-color: var(--acp-tool-edit-border);
+    --acp-chip-color: var(--acp-tool-edit-color);
+    --acp-chip-bg: var(--acp-tool-edit-bg);
+    --acp-chip-border: var(--acp-tool-edit-border);
   }
 
   &--execute {
-    color: var(--acp-tool-execute-color);
-    background: var(--acp-tool-execute-bg);
-    border-color: var(--acp-tool-execute-border);
+    --acp-chip-color: var(--acp-tool-execute-color);
+    --acp-chip-bg: var(--acp-tool-execute-bg);
+    --acp-chip-border: var(--acp-tool-execute-border);
   }
 
   &--search {
-    color: var(--acp-tool-search-color);
-    background: var(--acp-tool-search-bg);
-    border-color: var(--acp-tool-search-border);
+    --acp-chip-color: var(--acp-tool-search-color);
+    --acp-chip-bg: var(--acp-tool-search-bg);
+    --acp-chip-border: var(--acp-tool-search-border);
   }
 
   &--delete {
-    color: var(--acp-tool-delete-color);
-    background: var(--acp-tool-delete-bg);
-    border-color: var(--acp-tool-delete-border);
+    --acp-chip-color: var(--acp-tool-delete-color);
+    --acp-chip-bg: var(--acp-tool-delete-bg);
+    --acp-chip-border: var(--acp-tool-delete-border);
   }
 
   &--subagent {
-    color: var(--acp-tool-subagent-color);
-    background: var(--acp-tool-subagent-bg);
-    border-color: var(--acp-tool-subagent-border);
+    --acp-chip-color: var(--acp-tool-subagent-color);
+    --acp-chip-bg: var(--acp-tool-subagent-bg);
+    --acp-chip-border: var(--acp-tool-subagent-border);
   }
 
   &--other {
-    color: var(--acp-tool-other-color);
-    background: var(--acp-tool-other-bg);
-    border-color: var(--acp-tool-other-border);
+    --acp-chip-color: var(--acp-tool-other-color);
+    --acp-chip-bg: var(--acp-tool-other-bg);
+    --acp-chip-border: var(--acp-tool-other-border);
   }
+}
+
+.acp-process-group__trigger:hover .acp-tool-group__kind-chip,
+.acp-process-group__trigger--open .acp-tool-group__kind-chip {
+  border-color: var(--acp-chip-border);
+  color: var(--acp-chip-color);
 }
 
 .acp-tool-group__kind-icon {
   display: inline-flex;
   align-items: center;
   font-size: 10.5px;
+  color: var(--acp-chip-color);
 }
 
 .acp-tool-group__kind-count {
   font-family: var(--acp-font-mono);
   font-variant-numeric: tabular-nums;
+  color: var(--acp-chip-color);
 }
 
 .acp-chat-search-bar {

@@ -4,7 +4,7 @@
   --acp-tc-border: var(--acp-tool-other-border);
 
   border: 1px solid var(--acp-color-border-subtle);
-  border-left: 3px solid var(--acp-tc-color);
+  border-left: 2px solid color-mix(in srgb, var(--acp-tc-color) 52%, transparent);
   border-radius: var(--acp-radius-md);
   margin: 6px 0;
   overflow: hidden;
@@ -17,7 +17,7 @@
 
   &:hover {
     border-color: var(--acp-color-border);
-    border-left-color: var(--acp-tc-color);
+    border-left-color: color-mix(in srgb, var(--acp-tc-color) 75%, transparent);
     box-shadow: var(--acp-shadow-xs);
   }
 
@@ -63,6 +63,14 @@
     --acp-tc-border: var(--acp-tool-other-border);
   }
 
+  &--active {
+    border-color: var(--acp-color-border);
+  }
+
+  &--failed {
+    border-left-color: color-mix(in srgb, var(--acp-tool-delete-color) 65%, transparent);
+  }
+
   &__header {
     display: flex;
     align-items: center;
@@ -84,27 +92,59 @@
   }
 
   &__status {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
+    font-size: 12px;
+    line-height: 1;
 
     &--pending {
-      background: var(--acp-color-text-muted);
-      box-shadow: none;
+      color: var(--acp-color-text-muted);
     }
 
     &--in-progress {
-      background: var(--acp-color-warning);
-      animation: acp-pulse 1.5s infinite;
+      color: var(--acp-tool-edit-color);
     }
 
     &--completed {
-      background: var(--acp-color-success);
+      color: var(--acp-tool-subagent-color);
     }
 
     &--failed {
-      background: var(--acp-color-error);
+      color: var(--acp-tool-delete-color);
+    }
+
+    &--cancelled {
+      color: var(--acp-color-text-muted);
+    }
+  }
+
+  &__state-tag {
+    padding: 1px 6px;
+    border-radius: var(--acp-radius-xs);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.35;
+    white-space: nowrap;
+    flex-shrink: 0;
+
+    &--running {
+      background: var(--acp-tool-edit-bg);
+      border: 1px solid var(--acp-tool-edit-border);
+      color: var(--acp-tool-edit-color);
+    }
+
+    &--failed {
+      background: var(--acp-tool-delete-bg);
+      border: 1px solid var(--acp-tool-delete-border);
+      color: var(--acp-tool-delete-color);
+    }
+
+    &--muted {
+      background: var(--acp-tool-other-bg);
+      border: 1px solid var(--acp-tool-other-border);
+      color: var(--acp-color-text-muted);
     }
   }
 

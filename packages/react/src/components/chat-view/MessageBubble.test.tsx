@@ -187,4 +187,123 @@ describe('v2 timeline content', () => {
     expect(container.querySelector('[data-tool-kind="edit"]')).not.toBeNull();
     expect(screen.getByText('File src/main.ts')).toBeDefined();
   });
+
+  it('synchronously reflects live initiation, parallel progress, failures, and final settled state on the process row', () => {
+    const { container, rerender } = render(
+      <MessageBubble
+        sessionId="s1"
+        isStreaming={true}
+        messages={[
+          {
+            id: 'm-live',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              { type: 'thought', thought: [{ type: 'text', text: 'Plan' }] },
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  { toolCallId: 'tc-1', name: 'read_file', kind: 'read', title: 'File a.ts', status: 'pending', content: [] },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    // 1. Initiation: immediately shows pending state & target
+    expect(container.querySelector('[data-process-state="running"]')).not.toBeNull();
+    expect(screen.getByText('File a.ts')).toBeDefined();
+    expect(screen.getByText('Pending')).toBeDefined();
+
+    // 2. First fails while two new tools run in parallel: immediately shows live progress + failure
+    rerender(
+      <MessageBubble
+        sessionId="s1"
+        isStreaming={true}
+        messages={[
+          {
+            id: 'm-live',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              { type: 'thought', thought: [{ type: 'text', text: 'Plan' }] },
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  { toolCallId: 'tc-1', name: 'read_file', kind: 'read', title: 'File a.ts', status: 'failed', content: [] },
+                  { toolCallId: 'tc-2', name: 'edit_file', kind: 'edit', title: 'File b.ts', status: 'in_progress', content: [] },
+                  { toolCallId: 'tc-3', name: 'run_command', kind: 'execute', title: 'pnpm test', status: 'in_progress', content: [] },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+    expect(container.querySelector('[data-process-state="running"]')).not.toBeNull();
+    expect(screen.getByText('pnpm test')).toBeDefined();
+    expect(screen.getByText('Running +1')).toBeDefined();
+    expect(screen.getByText('1/3')).toBeDefined();
+    expect(screen.getByText('1 failed')).toBeDefined();
+
+    // 3. All tools settle while turn is still streaming: stays running (Working…) without premature done flip
+    rerender(
+      <MessageBubble
+        sessionId="s1"
+        isStreaming={true}
+        messages={[
+          {
+            id: 'm-live',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              { type: 'thought', thought: [{ type: 'text', text: 'Plan' }] },
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  { toolCallId: 'tc-1', name: 'read_file', kind: 'read', title: 'File a.ts', status: 'failed', content: [] },
+                  { toolCallId: 'tc-2', name: 'edit_file', kind: 'edit', title: 'File b.ts', status: 'completed', content: [] },
+                  { toolCallId: 'tc-3', name: 'run_command', kind: 'execute', title: 'pnpm test', status: 'completed', content: [] },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+    expect(container.querySelector('[data-process-state="running"]')).not.toBeNull();
+    expect(screen.getByText('Working…')).toBeDefined();
+    expect(screen.getByText('1 failed')).toBeDefined();
+
+    // 4. Turn completes: settles into quiet final outcome summarizing completed + failed counts
+    rerender(
+      <MessageBubble
+        sessionId="s1"
+        isStreaming={false}
+        messages={[
+          {
+            id: 'm-live',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              { type: 'thought', thought: [{ type: 'text', text: 'Plan' }] },
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  { toolCallId: 'tc-1', name: 'read_file', kind: 'read', title: 'File a.ts', status: 'failed', content: [] },
+                  { toolCallId: 'tc-2', name: 'edit_file', kind: 'edit', title: 'File b.ts', status: 'completed', content: [] },
+                  { toolCallId: 'tc-3', name: 'run_command', kind: 'execute', title: 'pnpm test', status: 'completed', content: [] },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+    expect(container.querySelector('[data-process-state="failed"]')).not.toBeNull();
+    expect(screen.getByText('1 failed')).toBeDefined();
+    expect(screen.getByText('2/3 done')).toBeDefined();
+  });
 });

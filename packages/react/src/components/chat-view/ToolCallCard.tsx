@@ -15,6 +15,10 @@ import {
   CopyOutlined,
   CheckOutlined,
   RobotOutlined,
+  ClockCircleOutlined,
+  CheckCircleOutlined,
+  CloseCircleOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
 import type { ToolCallState, SessionId } from '@acp-components/core';
 import type { ToolCallLocation } from '@acp-components/core';
@@ -139,11 +143,42 @@ export function resolveToolCallKind(
   return 'other';
 }
 
-const statusClass: Record<string, string> = {
+export type NormalizedToolStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
+
+export function normalizeToolStatus(status?: string | null): NormalizedToolStatus {
+  switch (status) {
+    case 'in_progress':
+    case 'completed':
+    case 'failed':
+    case 'cancelled':
+      return status;
+    default:
+      return 'pending';
+  }
+}
+
+const statusClass: Record<NormalizedToolStatus, string> = {
   pending: styles.acpToolCallStatusPending,
   in_progress: styles.acpToolCallStatusInProgress,
   completed: styles.acpToolCallStatusCompleted,
   failed: styles.acpToolCallStatusFailed,
+  cancelled: styles.acpToolCallStatusCancelled,
+};
+
+const statusIcon: Record<NormalizedToolStatus, React.ReactNode> = {
+  pending: <ClockCircleOutlined />,
+  in_progress: <SyncOutlined spin />,
+  completed: <CheckCircleOutlined />,
+  failed: <CloseCircleOutlined />,
+  cancelled: <StopOutlined />,
+};
+
+const statusMeta: Record<NormalizedToolStatus, { i18nKey: string; fallbackLabel: string }> = {
+  pending: { i18nKey: 'toolStatus.pending', fallbackLabel: 'Pending' },
+  in_progress: { i18nKey: 'toolStatus.inProgress', fallbackLabel: 'Running' },
+  completed: { i18nKey: 'toolStatus.completed', fallbackLabel: 'Done' },
+  failed: { i18nKey: 'toolStatus.failed', fallbackLabel: 'Failed' },
+  cancelled: { i18nKey: 'toolStatus.cancelled', fallbackLabel: 'Cancelled' },
 };
 
 const toneClass: Record<ToolKindTone, string> = {
@@ -380,7 +415,11 @@ export const ToolCallCard = React.memo(function ToolCallCard({
     return added > 0 || removed > 0 ? { added, removed } : null;
   }, [resolvedDiffs]);
   const hasEditDiffBlocks = resolvedDiffs.size > 0;
-  const isFailed = toolCall.status === 'failed';
+  const normalizedStatus = normalizeToolStatus(toolCall.status);
+  const statusLabel = t(statusMeta[normalizedStatus].i18nKey, statusMeta[normalizedStatus].fallbackLabel);
+  const isFailed = normalizedStatus === 'failed';
+  const isActiveStatus = normalizedStatus === 'in_progress' || normalizedStatus === 'pending';
+  const showStatusTag = normalizedStatus !== 'completed';
   const subagentRole = useMemo(() => {
     if (!isSubagent) return null;
     const inp = asRecord(toolCall.rawInput);
@@ -394,15 +433,24 @@ export const ToolCallCard = React.memo(function ToolCallCard({
 
   return (
     <div
-      className={`${styles.acpToolCall} ${toneClass[kindMeta.tone]}`}
+      className={`${styles.acpToolCall} ${toneClass[kindMeta.tone]}${
+        isFailed ? ` ${styles.acpToolCallFailed}` : ''
+      }${isActiveStatus ? ` ${styles.acpToolCallActive}` : ''}`}
       data-tool-kind={kindCategory}
+      data-tool-status={normalizedStatus}
     >
       <button
         className={styles.acpToolCallHeader}
         onClick={() => onExpandedChange(!expanded)}
         aria-expanded={expanded}
       >
-        <span className={`${styles.acpToolCallStatus} ${statusClass[String(toolCall.status)] || ''}`} />
+        <span
+          className={`${styles.acpToolCallStatus} ${statusClass[normalizedStatus]}`}
+          title={statusLabel}
+          aria-label={statusLabel}
+        >
+          {statusIcon[normalizedStatus]}
+        </span>
         <span
           className={styles.acpToolCallKind}
           title={toolCall.name ? `${kindLabel} (${toolCall.name})` : kindLabel}
@@ -427,6 +475,19 @@ export const ToolCallCard = React.memo(function ToolCallCard({
           <span className={styles.acpToolCallDiffStats}>
             {editStats.added > 0 && <span className={styles.acpToolCallDiffAdd}>+{editStats.added}</span>}
             {editStats.removed > 0 && <span className={styles.acpToolCallDiffDel}>-{editStats.removed}</span>}
+          </span>
+        )}
+        {showStatusTag && (
+          <span
+            className={`${styles.acpToolCallStateTag} ${
+              normalizedStatus === 'in_progress'
+                ? styles.acpToolCallStateTagRunning
+                : normalizedStatus === 'failed'
+                  ? styles.acpToolCallStateTagFailed
+                  : styles.acpToolCallStateTagMuted
+            }`}
+          >
+            {statusLabel}
           </span>
         )}
         <span className={`${styles.acpToolCallChevron}${expanded ? ` ${styles.acpToolCallChevronOpen}` : ''}`}>
