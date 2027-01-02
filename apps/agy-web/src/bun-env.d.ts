@@ -3,6 +3,7 @@ declare module 'bun' {
   export interface ServerWebSocket<T = undefined> {
     readonly data: T;
     readonly readyState: number;
+    getBufferedAmount(): number;
     send(data: string | ArrayBuffer | ArrayBufferView, compress?: boolean): number;
     close(code?: number, reason?: string): void;
   }
@@ -29,11 +30,13 @@ interface BunServer<T = undefined> {
 
 interface BunWebSocketHandler<T = undefined> {
   maxPayloadLength?: number;
+  backpressureLimit?: number;
   perMessageDeflate?: boolean;
   idleTimeout?: number;
   sendPings?: boolean;
   open?(ws: import('bun').ServerWebSocket<T>): void | Promise<void>;
   message?(ws: import('bun').ServerWebSocket<T>, message: string | Buffer): void | Promise<void>;
+  drain?(ws: import('bun').ServerWebSocket<T>): void | Promise<void>;
   close?(ws: import('bun').ServerWebSocket<T>, code: number, reason: string): void | Promise<void>;
   error?(ws: import('bun').ServerWebSocket<T>, error: Error): void | Promise<void>;
 }

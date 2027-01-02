@@ -633,6 +633,7 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
     websocket: {
       perMessageDeflate: true,
       maxPayloadLength: 64 * 1024 * 1024,
+      backpressureLimit: 64 * 1024 * 1024,
       idleTimeout: 960,
       sendPings: true,
       open(ws) {
@@ -648,31 +649,42 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
         }
 
         if (daemonWsUrl) {
+          const acpData = ws.data;
+          const adapter = new BunBridgeSocket(ws);
+          acpData.adapter = adapter;
           const pending: string[] = [];
-          ws.data.pendingUpstream = pending;
+          acpData.pendingUpstream = pending;
           const upstream = new WebSocket(daemonWsUrl);
-          ws.data.upstream = upstream;
+          acpData.upstream = upstream;
+          adapter.on('close', () => {
+            const up = acpData.upstream;
+            acpData.upstream = undefined;
+            acpData.pendingUpstream = undefined;
+            if (up) {
+              try {
+                up.close();
+              } catch {}
+            }
+          });
           upstream.addEventListener('open', () => {
             while (pending.length > 0 && upstream.readyState === WebSocket.OPEN) {
               upstream.send(pending.shift()!);
             }
           });
           upstream.addEventListener('message', (ev) => {
-            if (ws.readyState === 1) {
-              ws.send(
-                typeof ev.data === 'string' ? ev.data : new Uint8Array(ev.data as ArrayBuffer),
-              );
-            }
+            adapter.send(
+              typeof ev.data === 'string'
+                ? ev.data
+                : ev.data instanceof Uint8Array
+                  ? ev.data
+                  : new Uint8Array(ev.data as ArrayBuffer),
+            );
           });
           upstream.addEventListener('close', () => {
-            try {
-              ws.close(1011, 'Upstream daemon disconnected');
-            } catch {}
+            adapter.close(1011, 'Upstream daemon disconnected');
           });
           upstream.addEventListener('error', () => {
-            try {
-              ws.close(1011, 'Upstream daemon error');
-            } catch {}
+            adapter.close(1011, 'Upstream daemon error');
           });
         } else if (localBridge) {
           const adapter = new BunBridgeSocket(ws);
@@ -696,18 +708,10 @@ export async function runWebServer(opts: WebServerOptions = {}): Promise<void> {
         }
         ws.data.adapter?.emitMessage(message);
       },
+      drain(ws) {
+        ws.data.adapter?.emitDrain();
+      },
       close(ws) {
-        if (ws.data.kind === 'terminal') {
-          ws.data.adapter?.emitClose();
-          return;
-        }
-        if (ws.data.upstream) {
-          try {
-            ws.data.upstream.close();
-          } catch {}
-          ws.data.upstream = undefined;
-          return;
-        }
         ws.data.adapter?.emitClose();
       },
     },

@@ -319,6 +319,7 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
     },
     websocket: {
       maxPayloadLength: 64 * 1024 * 1024,
+      backpressureLimit: 64 * 1024 * 1024,
       idleTimeout: 960,
       sendPings: true,
       open(ws) {
@@ -329,6 +330,9 @@ export async function runDaemonServer(opts: DaemonServerOptions = {}): Promise<v
       },
       message(ws, message) {
         ws.data.adapter?.emitMessage(message);
+      },
+      drain(ws) {
+        ws.data.adapter?.emitDrain();
       },
       close(ws) {
         console.log(`[agy-web-daemon] upstream client disconnected: ${ws.data.remote}`);
