@@ -108,6 +108,20 @@
   'plan.planning': '规划中...',
   'plan.title': '计划',
 
+  // ToolCallCard
+  'toolKind.read': '读取',
+  'toolKind.edit': '编辑',
+  'toolKind.write': '写入',
+  'toolKind.execute': '执行',
+  'toolKind.search': '搜索',
+  'toolKind.delete': '删除',
+  'toolKind.move': '移动',
+  'toolKind.fetch': '获取',
+  'toolKind.subagent': '子代理',
+  'toolKind.think': '思考',
+  'toolKind.switchMode': '切换',
+  'toolKind.other': '工具',
+
   // StreamingIndicator
   'streaming.ariaLabel': '智能体正在思考',
   'streaming.generating': '生成中',

@@ -26,11 +26,19 @@ import {
   extractPartRawMarkdown,
   sliceMarkdownUnits,
   splitMarkdownUnits,
+  type AgentBubbleSegment,
   type ShareSelectionController,
 } from '../../utils/shareSession';
 import { isViewableInFileViewer } from '../../utils/viewableFile';
 import { Markdown } from '../markdown';
-import { ToolCallCard } from './ToolCallCard';
+import {
+  ToolCallCard,
+  TOOL_KIND_META,
+  TOOL_KIND_ORDER,
+  resolveToolCallKind,
+  type ToolKindCategory,
+  type ToolKindTone,
+} from './ToolCallCard';
 import { ThoughtView } from './ThoughtView';
 import { PlanView } from './PlanView';
 import styles from './chat-view.module.scss';
@@ -274,27 +282,28 @@ function areMessagesEqual(a: Message[], b: Message[]): boolean {
   return true;
 }
 
-function summarizeToolKinds(toolCalls: ToolCallState[], isZh: boolean): string {
-  let reads = 0;
-  let edits = 0;
-  let execs = 0;
-  let searches = 0;
-  let other = 0;
+const toolGroupKindChipClass: Record<ToolKindTone, string> = {
+  read: styles.acpToolGroupKindChipRead,
+  edit: styles.acpToolGroupKindChipEdit,
+  execute: styles.acpToolGroupKindChipExecute,
+  search: styles.acpToolGroupKindChipSearch,
+  delete: styles.acpToolGroupKindChipDelete,
+  subagent: styles.acpToolGroupKindChipSubagent,
+  other: styles.acpToolGroupKindChipOther,
+};
+
+function summarizeToolKinds(toolCalls: ToolCallState[]): Array<{ kind: ToolKindCategory; count: number }> {
+  const counts = new Map<ToolKindCategory, number>();
   for (const tc of toolCalls) {
-    const name = (tc.name ?? '').toLowerCase();
-    if (tc.kind === 'read' || name.includes('read') || name.includes('view')) reads++;
-    else if (tc.kind === 'edit' || name.includes('edit') || name.includes('write')) edits++;
-    else if (tc.kind === 'execute' || name.includes('command') || name.includes('bash')) execs++;
-    else if (tc.kind === 'search' || name.includes('search') || name.includes('grep') || name.includes('find')) searches++;
-    else other++;
+    const kind = resolveToolCallKind(tc);
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
-  const segs: string[] = [];
-  if (reads > 0) segs.push(isZh ? `${reads} 读` : `${reads} read`);
-  if (edits > 0) segs.push(isZh ? `${edits} 改` : `${edits} edit`);
-  if (execs > 0) segs.push(isZh ? `${execs} 命令` : `${execs} cmd`);
-  if (searches > 0) segs.push(isZh ? `${searches} 搜` : `${searches} search`);
-  if (other > 0) segs.push(isZh ? `${other} 其它` : `${other} other`);
-  return segs.join(' · ');
+  const result: Array<{ kind: ToolKindCategory; count: number }> = [];
+  for (const kind of TOOL_KIND_ORDER) {
+    const count = counts.get(kind);
+    if (count) result.push({ kind, count });
+  }
+  return result;
 }
 
 function collectEditedFiles(messages: Message[]): string[] {
@@ -311,14 +320,8 @@ function collectEditedFiles(messages: Message[]): string[] {
     for (const part of msg.parts) {
       if (part.type !== 'tool_calls') continue;
       for (const tc of part.toolCalls) {
-        const name = (tc.name ?? '').toLowerCase();
-        const isEdit =
-          tc.kind === 'edit' ||
-          name.includes('edit') ||
-          name.includes('write') ||
-          name.includes('replace') ||
-          name.includes('patch');
-        if (!isEdit) continue;
+        const kind = resolveToolCallKind(tc);
+        if (kind !== 'edit' && kind !== 'write') continue;
         for (const loc of tc.locations ?? []) {
           addPath(loc.path);
         }
@@ -342,48 +345,167 @@ function collectEditedFiles(messages: Message[]): string[] {
   return files;
 }
 
-function ToolCallGroup({
+function renderKindChip(
+  kind: ToolKindCategory,
+  label: string,
+  count?: number,
+) {
+  const meta = TOOL_KIND_META[kind];
+  return (
+    <span
+      key={kind}
+      className={`${styles.acpToolGroupKindChip} ${toolGroupKindChipClass[meta.tone]}`}
+      data-tool-kind={kind}
+    >
+      <span className={styles.acpToolGroupKindIcon}>{meta.icon}</span>
+      {count !== undefined && <span className={styles.acpToolGroupKindCount}>{count}</span>}
+      <span>{label}</span>
+    </span>
+  );
+}
+
+type WorkProcessSegment =
+  | Extract<AgentBubbleSegment, { kind: 'tool_group' }>
+  | (Extract<AgentBubbleSegment, { kind: 'part' }> & {
+      part: Extract<MessagePart, { type: 'thought' }>;
+    });
+
+type RenderedBubbleItem =
+  | { kind: 'segment'; segment: AgentBubbleSegment }
+  | { kind: 'process'; key: string; items: WorkProcessSegment[] };
+
+function isWorkSegment(seg: AgentBubbleSegment): seg is WorkProcessSegment {
+  return seg.kind === 'tool_group' || (seg.kind === 'part' && seg.part.type === 'thought');
+}
+
+function isHiddenPartSegment(seg: AgentBubbleSegment): boolean {
+  if (seg.kind !== 'part') return false;
+  const { part } = seg;
+  if (part.type === 'plan') {
+    return part.markdown === undefined && !part.plan.every((e) => e.status === 'completed');
+  }
+  if (part.type === 'content') {
+    return part.content.every(
+      (b) => !isUserVisibleContent(b) || (b.type === 'text' && !b.text.trim()),
+    );
+  }
+  return false;
+}
+
+/**
+ * In normal chat reading mode, collapse consecutive `thought` + `tool_calls`
+ * segments into one quiet, expandable process timeline. Single-thought or
+ * single-tool runs stay direct with zero redundant wrapper.
+ */
+function groupConsecutiveWorkSegments(
+  segments: readonly AgentBubbleSegment[],
+): RenderedBubbleItem[] {
+  const out: RenderedBubbleItem[] = [];
+  let buf: WorkProcessSegment[] = [];
+
+  const flush = () => {
+    if (buf.length === 0) return;
+    if (buf.length === 1) {
+      const only = buf[0];
+      if (only.kind === 'part') {
+        // Single thought without adjacent tools: render ThoughtView directly.
+        out.push({ kind: 'segment', segment: only });
+      } else if (only.toolCalls.length === 1) {
+        // Single tool call without adjacent thoughts: render ToolCallCard directly.
+        out.push({ kind: 'segment', segment: only });
+      } else {
+        out.push({ kind: 'process', key: `proc-${only.key}`, items: buf });
+      }
+    } else {
+      out.push({ kind: 'process', key: `proc-${buf[0].key}`, items: buf });
+    }
+    buf = [];
+  };
+
+  for (const seg of segments) {
+    if (isWorkSegment(seg)) {
+      buf.push(seg);
+    } else if (isHiddenPartSegment(seg)) {
+      continue;
+    } else {
+      flush();
+      out.push({ kind: 'segment', segment: seg });
+    }
+  }
+  flush();
+  return out;
+}
+
+function WorkProcessGroup({
   sessionId,
-  toolCalls,
+  items,
   onNavigateFile,
 }: {
   sessionId: SessionId | null;
-  toolCalls: ToolCallState[];
+  items: readonly WorkProcessSegment[];
   onNavigateFile?: (path: string, line?: number | null) => void;
 }) {
-  const { i18n } = useI18n();
+  const { t, i18n } = useI18n();
   const isZh = i18n?.language?.startsWith('zh') ?? false;
   const [expanded, setExpanded] = useState(false);
 
-  const runningCalls = toolCalls.filter(
-    (tc) => tc.status === 'in_progress' || tc.status === 'pending',
+  const allToolCalls = useMemo(() => {
+    const list: ToolCallState[] = [];
+    for (const item of items) {
+      if (item.kind === 'tool_group') {
+        list.push(...item.toolCalls);
+      }
+    }
+    return list;
+  }, [items]);
+
+  const thoughtCount = useMemo(
+    () => items.reduce((acc, item) => acc + (item.kind === 'part' ? 1 : 0), 0),
+    [items],
   );
-  const failedCount = toolCalls.filter((tc) => tc.status === 'failed').length;
-  const doneCount = toolCalls.length - runningCalls.length;
-  const summary = useMemo(() => summarizeToolKinds(toolCalls, isZh), [toolCalls, isZh]);
-  const activeTitle = runningCalls[runningCalls.length - 1]?.title;
+  const hasStreamingThought = useMemo(
+    () => items.some((item) => item.kind === 'part' && item.isStreamingThought),
+    [items],
+  );
+  const runningCalls = useMemo(
+    () => allToolCalls.filter((tc) => tc.status === 'in_progress' || tc.status === 'pending'),
+    [allToolCalls],
+  );
+  const failedCount = useMemo(
+    () => allToolCalls.filter((tc) => tc.status === 'failed').length,
+    [allToolCalls],
+  );
+  const kindCounts = useMemo(() => summarizeToolKinds(allToolCalls), [allToolCalls]);
+
+  const isRunning = runningCalls.length > 0 || hasStreamingThought;
+  const activeTool = runningCalls[runningCalls.length - 1];
+  const doneCount = allToolCalls.length - runningCalls.length;
 
   return (
-    <div className={styles.acpToolGroup}>
+    <div className={styles.acpProcessGroup} data-process-group="true">
       <button
         type="button"
-        className={styles.acpToolGroupHeader}
+        className={`${styles.acpProcessGroupTrigger}${
+          expanded ? ` ${styles.acpProcessGroupTriggerOpen}` : ''
+        }`}
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
       >
-        <span className={`${styles.acpToolGroupChevron}${expanded ? ` ${styles.acpToolGroupChevronOpen}` : ''}`}>
+        <span
+          className={`${styles.acpToolGroupChevron}${expanded ? ` ${styles.acpToolGroupChevronOpen}` : ''}`}
+        >
           <RightOutlined />
         </span>
         <span
           className={`${styles.acpToolGroupStatus} ${
-            runningCalls.length > 0
+            isRunning
               ? styles.acpToolGroupStatusRunning
               : failedCount > 0
                 ? styles.acpToolGroupStatusFailed
                 : styles.acpToolGroupStatusDone
           }`}
         >
-          {runningCalls.length > 0 ? (
+          {isRunning ? (
             <SyncOutlined spin />
           ) : failedCount > 0 ? (
             <CloseCircleFilled />
@@ -391,32 +513,98 @@ function ToolCallGroup({
             <CheckCircleFilled />
           )}
         </span>
-        <span className={styles.acpToolGroupTitle}>
-          {runningCalls.length > 0
-            ? isZh
-              ? `正在执行工具 (${doneCount}/${toolCalls.length})${activeTitle ? ` · ${activeTitle}` : ''}`
-              : `Running tools (${doneCount}/${toolCalls.length})${activeTitle ? ` · ${activeTitle}` : ''}`
-            : isZh
-              ? `已执行 ${toolCalls.length} 项工具调用`
-              : `${toolCalls.length} tool ${toolCalls.length === 1 ? 'call' : 'calls'}`}
-        </span>
-        {summary && <span className={styles.acpToolGroupSummary}>{summary}</span>}
+
+        {isRunning && activeTool ? (
+          <>
+            {(() => {
+              const activeKind = resolveToolCallKind(activeTool);
+              const meta = TOOL_KIND_META[activeKind];
+              return renderKindChip(activeKind, t(meta.i18nKey, meta.fallbackLabel));
+            })()}
+            <span className={styles.acpProcessGroupActiveTitle}>
+              {activeTool.title || activeTool.name || 'Tool call'}
+            </span>
+            {allToolCalls.length > 1 && (
+              <span className={styles.acpProcessGroupMeta}>
+                {doneCount}/{allToolCalls.length}
+              </span>
+            )}
+          </>
+        ) : isRunning && hasStreamingThought ? (
+          <>
+            <span className={styles.acpProcessGroupMeta}>
+              {t('thought.thinking', 'Thinking...')}
+            </span>
+            {kindCounts.length > 0 && (
+              <span className={styles.acpToolGroupSummary}>
+                {kindCounts.map(({ kind, count }) => {
+                  const meta = TOOL_KIND_META[kind];
+                  return renderKindChip(kind, t(meta.i18nKey, meta.fallbackLabel), count);
+                })}
+              </span>
+            )}
+          </>
+        ) : kindCounts.length > 0 ? (
+          <>
+            <span className={styles.acpToolGroupSummary}>
+              {kindCounts.map(({ kind, count }) => {
+                const meta = TOOL_KIND_META[kind];
+                return renderKindChip(kind, t(meta.i18nKey, meta.fallbackLabel), count);
+              })}
+            </span>
+            {failedCount > 0 && (
+              <span className={styles.acpProcessGroupFailedMeta}>
+                {isZh ? `${failedCount} 失败` : `${failedCount} failed`}
+              </span>
+            )}
+            {thoughtCount > 0 && (
+              <span className={styles.acpProcessGroupMeta}>
+                · {isZh ? '含思考' : 'Thought'}
+              </span>
+            )}
+          </>
+        ) : (
+          <span className={styles.acpProcessGroupMeta}>
+            {t('thought.title', 'Thought')}
+            {thoughtCount > 1 ? ` (${thoughtCount})` : ''}
+          </span>
+        )}
       </button>
+
       {expanded && (
-        <div className={styles.acpToolGroupBody}>
-          {toolCalls.map((tc) => (
-            <ToolCallCard
-              key={tc.toolCallId}
-              sessionId={sessionId}
-              toolCall={tc}
-              onNavigate={onNavigateFile}
-              expanded={Boolean(tc.expanded)}
-              onExpandedChange={(value) => {
-                if (!sessionId) return;
-                sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
-              }}
-            />
-          ))}
+        <div className={styles.acpProcessGroupTimeline}>
+          {items.map((item) => {
+            if (item.kind === 'part') {
+              return (
+                <div key={item.key} className={styles.acpProcessGroupThought}>
+                  <ThoughtView
+                    thought={item.part.thought}
+                    isStreaming={Boolean(item.isStreamingThought)}
+                    expanded={item.part.expanded}
+                    onExpandedChange={(value) => {
+                      if (!sessionId) return;
+                      sessionStore
+                        .getState()
+                        .setPartExpanded(sessionId, item.messageId, item.partIndex, value);
+                    }}
+                  />
+                </div>
+              );
+            }
+            return item.toolCalls.map((tc) => (
+              <ToolCallCard
+                key={tc.toolCallId}
+                sessionId={sessionId}
+                toolCall={tc}
+                onNavigate={onNavigateFile}
+                expanded={Boolean(tc.expanded)}
+                onExpandedChange={(value) => {
+                  if (!sessionId) return;
+                  sessionStore.getState().setToolCallExpanded(sessionId, tc.toolCallId, value);
+                }}
+              />
+            ));
+          })}
         </div>
       )}
     </div>
@@ -435,6 +623,14 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
   const segments = useMemo(
     () => buildAgentBubbleSegments(messages, isStreaming),
     [messages, isStreaming],
+  );
+
+  const renderedItems = useMemo<RenderedBubbleItem[]>(
+    () =>
+      shareSelection
+        ? segments.map((segment) => ({ kind: 'segment', segment }))
+        : groupConsecutiveWorkSegments(segments),
+    [segments, shareSelection],
   );
 
   const wrapSelectable = (
@@ -467,16 +663,42 @@ export const MessageBubble = React.memo(function MessageBubble({ sessionId, mess
       }`}
     >
       <div className={styles.acpMessageBubbleContent}>
-        {segments.map((seg) => {
-          if (seg.kind === 'tool_group') {
-            const toolNode = (
-              <ToolCallGroup
-                key={seg.key}
+        {renderedItems.map((item) => {
+          if (item.kind === 'process') {
+            return (
+              <WorkProcessGroup
+                key={item.key}
                 sessionId={sessionId}
-                toolCalls={seg.toolCalls}
+                items={item.items}
                 onNavigateFile={resolvedNavigateFile}
               />
             );
+          }
+          const seg = item.segment;
+          if (seg.kind === 'tool_group') {
+            const toolNode =
+              seg.toolCalls.length === 1 ? (
+                <ToolCallCard
+                  key={seg.toolCalls[0].toolCallId}
+                  sessionId={sessionId}
+                  toolCall={seg.toolCalls[0]}
+                  onNavigate={resolvedNavigateFile}
+                  expanded={Boolean(seg.toolCalls[0].expanded)}
+                  onExpandedChange={(value) => {
+                    if (!sessionId) return;
+                    sessionStore
+                      .getState()
+                      .setToolCallExpanded(sessionId, seg.toolCalls[0].toolCallId, value);
+                  }}
+                />
+              ) : (
+                <WorkProcessGroup
+                  key={seg.key}
+                  sessionId={sessionId}
+                  items={[seg]}
+                  onNavigateFile={resolvedNavigateFile}
+                />
+              );
             const toolLabel = isZh
               ? `选择工具调用（${seg.toolCalls.length} 项）`
               : `Select tool calls (${seg.toolCalls.length})`;

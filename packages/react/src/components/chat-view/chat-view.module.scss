@@ -734,31 +734,78 @@
   overflow-y: auto;
 }
 
-.acp-tool-group {
-  margin: 6px 0;
-  border: 1px solid var(--acp-color-border-subtle);
-  border-radius: var(--acp-radius-sm);
-  background: var(--acp-color-bg-secondary);
-  overflow: hidden;
+.acp-process-group {
+  margin: 4px 0 8px;
 }
 
-.acp-tool-group__header {
+.acp-process-group__trigger {
   display: flex;
   align-items: center;
-  gap: 7px;
-  width: 100%;
-  padding: 6px 10px;
-  border: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: 1px solid transparent;
+  border-radius: var(--acp-radius-sm);
   background: transparent;
   color: var(--acp-color-text-secondary);
   font-size: 12px;
+  font-family: var(--acp-font-sans);
   text-align: left;
   cursor: pointer;
+  transition: background var(--acp-duration-fast) var(--acp-ease-out),
+    border-color var(--acp-duration-fast) var(--acp-ease-out),
+    color var(--acp-duration-fast) var(--acp-ease-out);
 
   &:hover {
     background: var(--acp-color-bg-hover);
+    border-color: var(--acp-color-border-subtle);
     color: var(--acp-color-text-primary);
   }
+
+  &--open {
+    background: var(--acp-color-bg-secondary);
+    border-color: var(--acp-color-border-subtle);
+  }
+}
+
+.acp-process-group__active-title {
+  max-width: 420px;
+  min-width: 0;
+  color: var(--acp-color-text-secondary);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acp-process-group__meta {
+  font-size: 11px;
+  color: var(--acp-color-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.acp-process-group__failed-meta {
+  padding: 1px 6px;
+  border-radius: var(--acp-radius-xs);
+  background: var(--acp-color-error-muted);
+  color: var(--acp-color-error);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.acp-process-group__timeline {
+  margin: 4px 0 6px 5px;
+  padding: 2px 0 2px 12px;
+  border-left: 1.5px solid var(--acp-color-border-subtle);
+}
+
+.acp-process-group__thought {
+  margin: 2px 0;
 }
 
 .acp-tool-group__chevron {
@@ -784,34 +831,88 @@
   }
 
   &--done {
-    color: var(--acp-color-success, #22c55e);
+    color: var(--acp-color-success);
   }
 
   &--failed {
-    color: var(--acp-color-error, #ef4444);
+    color: var(--acp-color-error);
   }
 }
 
-.acp-tool-group__title {
-  flex: 1 1 0;
-  min-width: 0;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .acp-tool-group__summary {
-  font-size: 11px;
-  font-family: var(--acp-font-mono);
-  color: var(--acp-color-text-muted);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
   flex-shrink: 0;
 }
 
-.acp-tool-group__body {
-  padding: 4px 8px 6px;
-  border-top: 1px solid var(--acp-color-border-subtle);
-  background: var(--acp-color-bg-primary);
+.acp-tool-group__kind-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--acp-radius-xs);
+  border: 1px solid var(--acp-tool-other-border);
+  background: var(--acp-tool-other-bg);
+  color: var(--acp-tool-other-color);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+
+  &--read {
+    color: var(--acp-tool-read-color);
+    background: var(--acp-tool-read-bg);
+    border-color: var(--acp-tool-read-border);
+  }
+
+  &--edit {
+    color: var(--acp-tool-edit-color);
+    background: var(--acp-tool-edit-bg);
+    border-color: var(--acp-tool-edit-border);
+  }
+
+  &--execute {
+    color: var(--acp-tool-execute-color);
+    background: var(--acp-tool-execute-bg);
+    border-color: var(--acp-tool-execute-border);
+  }
+
+  &--search {
+    color: var(--acp-tool-search-color);
+    background: var(--acp-tool-search-bg);
+    border-color: var(--acp-tool-search-border);
+  }
+
+  &--delete {
+    color: var(--acp-tool-delete-color);
+    background: var(--acp-tool-delete-bg);
+    border-color: var(--acp-tool-delete-border);
+  }
+
+  &--subagent {
+    color: var(--acp-tool-subagent-color);
+    background: var(--acp-tool-subagent-bg);
+    border-color: var(--acp-tool-subagent-border);
+  }
+
+  &--other {
+    color: var(--acp-tool-other-color);
+    background: var(--acp-tool-other-bg);
+    border-color: var(--acp-tool-other-border);
+  }
+}
+
+.acp-tool-group__kind-icon {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+}
+
+.acp-tool-group__kind-count {
+  font-family: var(--acp-font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .acp-chat-search-bar {

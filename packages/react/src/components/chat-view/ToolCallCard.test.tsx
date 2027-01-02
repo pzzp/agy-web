@@ -153,5 +153,46 @@ describe('ToolCallCard file locations', () => {
     expect(screen.getByText(/export const x = 1;/)).toBeDefined();
     expect(screen.queryByText('+2')).toBeNull();
     expect(container.querySelector('[data-diff-layout]')).toBeNull();
+    expect(container.querySelector('[data-tool-kind="write"]')).not.toBeNull();
+    expect(screen.getByText('Write')).toBeDefined();
+  });
+
+  it('displays distinct kind badges for read, edit, execute, search, and subagent tool calls', () => {
+    const cases: Array<{ tc: ToolCallState; expectedKind: string; expectedLabel: string }> = [
+      {
+        tc: { toolCallId: 'k-read', name: 'read_file', kind: 'read', title: 'File src/a.ts', status: 'completed' },
+        expectedKind: 'read',
+        expectedLabel: 'Read',
+      },
+      {
+        tc: { toolCallId: 'k-edit', name: 'edit_file', kind: 'edit', title: 'File src/a.ts', status: 'completed' },
+        expectedKind: 'edit',
+        expectedLabel: 'Edit',
+      },
+      {
+        tc: { toolCallId: 'k-exec', name: 'run_command', kind: 'execute', title: 'pnpm test', status: 'completed' },
+        expectedKind: 'execute',
+        expectedLabel: 'Run',
+      },
+      {
+        tc: { toolCallId: 'k-search', name: 'search_web', kind: 'other', title: 'Search docs', status: 'completed' },
+        expectedKind: 'search',
+        expectedLabel: 'Search',
+      },
+      {
+        tc: { toolCallId: 'k-sub', name: 'invoke_subagent', kind: 'other', title: 'Run invoke_subagent', status: 'completed' },
+        expectedKind: 'subagent',
+        expectedLabel: 'Subagent',
+      },
+    ];
+
+    for (const { tc, expectedKind, expectedLabel } of cases) {
+      const { container, unmount } = render(
+        <ToolCallCard sessionId="session-1" toolCall={tc} expanded={false} onExpandedChange={() => {}} />,
+      );
+      expect(container.querySelector(`[data-tool-kind="${expectedKind}"]`)).not.toBeNull();
+      expect(screen.getByText(expectedLabel)).toBeDefined();
+      unmount();
+    }
   });
 });

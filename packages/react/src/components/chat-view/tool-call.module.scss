@@ -1,36 +1,91 @@
 .acp-tool-call {
+  --acp-tc-color: var(--acp-tool-other-color);
+  --acp-tc-bg: var(--acp-tool-other-bg);
+  --acp-tc-border: var(--acp-tool-other-border);
+
   border: 1px solid var(--acp-color-border-subtle);
+  border-left: 3px solid var(--acp-tc-color);
   border-radius: var(--acp-radius-md);
-  margin: 8px 0;
+  margin: 6px 0;
   overflow: hidden;
   font-size: 13px;
+  background: var(--acp-color-bg-secondary);
   transition: box-shadow var(--acp-duration-fast) var(--acp-ease-out),
-    border-color var(--acp-duration-fast) var(--acp-ease-out);
+    border-color var(--acp-duration-fast) var(--acp-ease-out),
+    background var(--acp-duration-fast) var(--acp-ease-out);
   color: var(--acp-color-text-secondary);
 
   &:hover {
     border-color: var(--acp-color-border);
+    border-left-color: var(--acp-tc-color);
     box-shadow: var(--acp-shadow-xs);
+  }
+
+  &--tone-read {
+    --acp-tc-color: var(--acp-tool-read-color);
+    --acp-tc-bg: var(--acp-tool-read-bg);
+    --acp-tc-border: var(--acp-tool-read-border);
+  }
+
+  &--tone-edit {
+    --acp-tc-color: var(--acp-tool-edit-color);
+    --acp-tc-bg: var(--acp-tool-edit-bg);
+    --acp-tc-border: var(--acp-tool-edit-border);
+  }
+
+  &--tone-execute {
+    --acp-tc-color: var(--acp-tool-execute-color);
+    --acp-tc-bg: var(--acp-tool-execute-bg);
+    --acp-tc-border: var(--acp-tool-execute-border);
+  }
+
+  &--tone-search {
+    --acp-tc-color: var(--acp-tool-search-color);
+    --acp-tc-bg: var(--acp-tool-search-bg);
+    --acp-tc-border: var(--acp-tool-search-border);
+  }
+
+  &--tone-delete {
+    --acp-tc-color: var(--acp-tool-delete-color);
+    --acp-tc-bg: var(--acp-tool-delete-bg);
+    --acp-tc-border: var(--acp-tool-delete-border);
+  }
+
+  &--tone-subagent {
+    --acp-tc-color: var(--acp-tool-subagent-color);
+    --acp-tc-bg: var(--acp-tool-subagent-bg);
+    --acp-tc-border: var(--acp-tool-subagent-border);
+  }
+
+  &--tone-other {
+    --acp-tc-color: var(--acp-tool-other-color);
+    --acp-tc-bg: var(--acp-tool-other-bg);
+    --acp-tc-border: var(--acp-tool-other-border);
   }
 
   &__header {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    background: none;
+    gap: 8px;
+    padding: 8px 12px;
+    background: transparent;
     cursor: pointer;
     border: none;
     width: 100%;
     text-align: left;
-  color: var(--acp-color-text-secondary);
+    color: var(--acp-color-text-secondary);
     font-size: 13px;
     font-family: var(--acp-font-sans);
+    transition: background var(--acp-duration-fast) var(--acp-ease-out);
+
+    &:hover {
+      background: var(--acp-color-bg-hover);
+    }
   }
 
   &__status {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
 
@@ -54,22 +109,49 @@
   }
 
   &__kind {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 5px;
     flex-shrink: 0;
-    font-size: 13px;
-    opacity: 0.7;
+    padding: 2px 7px;
+    border-radius: var(--acp-radius-xs);
+    background: var(--acp-tc-bg);
+    border: 1px solid var(--acp-tc-border);
+    color: var(--acp-tc-color);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+
+  &__kind-icon {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11.5px;
+  }
+
+  &__kind-label {
+    line-height: 1.25;
   }
 
   &__name {
     flex: 1;
-    font-weight: 600;
-    font-size: 12px;
+    min-width: 0;
+    color: var(--acp-color-text-primary);
+    font-weight: 500;
+    font-size: 12.5px;
     letter-spacing: var(--acp-letter-spacing, 0.02em);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+
+    &--mono {
+      font-family: var(--acp-font-mono);
+      font-size: 12px;
+      letter-spacing: var(--acp-letter-spacing-mono, 0.01em);
+    }
   }
 
   &__chevron {
@@ -88,6 +170,7 @@
   &__body {
     padding: 12px 14px;
     border-top: 1px solid var(--acp-color-border-subtle);
+    background: var(--acp-color-bg-primary);
     max-height: 300px;
     overflow-y: auto;
 

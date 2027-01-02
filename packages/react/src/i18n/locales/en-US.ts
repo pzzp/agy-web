@@ -108,6 +108,20 @@ export const enUS = {
   'plan.planning': 'Planning...',
   'plan.title': 'Plan',
 
+  // ToolCallCard
+  'toolKind.read': 'Read',
+  'toolKind.edit': 'Edit',
+  'toolKind.write': 'Write',
+  'toolKind.execute': 'Run',
+  'toolKind.search': 'Search',
+  'toolKind.delete': 'Delete',
+  'toolKind.move': 'Move',
+  'toolKind.fetch': 'Fetch',
+  'toolKind.subagent': 'Subagent',
+  'toolKind.think': 'Think',
+  'toolKind.switchMode': 'Mode',
+  'toolKind.other': 'Tool',
+
   // StreamingIndicator
   'streaming.ariaLabel': 'Agent is thinking',
   'streaming.generating': 'Generating',

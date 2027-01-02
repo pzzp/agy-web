@@ -1,11 +1,12 @@
 import React, { useMemo } from 'react';
 import {
   FileTextOutlined,
+  FileAddOutlined,
   EditOutlined,
   DeleteOutlined,
-  InboxOutlined,
+  SwapOutlined,
   SearchOutlined,
-  ThunderboltOutlined,
+  CodeOutlined,
   BulbOutlined,
   GlobalOutlined,
   SyncOutlined,
@@ -27,6 +28,7 @@ import {
 } from '../diff-view';
 import { useSessionTerminals } from '../../hooks/useSession';
 import { useCopy } from '../../hooks/useCopy';
+import { useI18n } from '../../i18n';
 import styles from './tool-call.module.scss';
 
 export interface ToolCallCardProps {
@@ -37,6 +39,106 @@ export interface ToolCallCardProps {
   onExpandedChange: (expanded: boolean) => void;
 }
 
+export type ToolKindCategory =
+  | 'read'
+  | 'edit'
+  | 'write'
+  | 'execute'
+  | 'search'
+  | 'delete'
+  | 'move'
+  | 'fetch'
+  | 'subagent'
+  | 'think'
+  | 'switch_mode'
+  | 'other';
+
+export type ToolKindTone = 'read' | 'edit' | 'execute' | 'search' | 'delete' | 'subagent' | 'other';
+
+export interface ToolKindDisplayMeta {
+  i18nKey: string;
+  fallbackLabel: string;
+  tone: ToolKindTone;
+  icon: React.ReactNode;
+}
+
+export const TOOL_KIND_ORDER: readonly ToolKindCategory[] = [
+  'read',
+  'edit',
+  'write',
+  'execute',
+  'search',
+  'fetch',
+  'delete',
+  'move',
+  'subagent',
+  'think',
+  'switch_mode',
+  'other',
+];
+
+export const TOOL_KIND_META: Record<ToolKindCategory, ToolKindDisplayMeta> = {
+  read: { i18nKey: 'toolKind.read', fallbackLabel: 'Read', tone: 'read', icon: <FileTextOutlined /> },
+  edit: { i18nKey: 'toolKind.edit', fallbackLabel: 'Edit', tone: 'edit', icon: <EditOutlined /> },
+  write: { i18nKey: 'toolKind.write', fallbackLabel: 'Write', tone: 'edit', icon: <FileAddOutlined /> },
+  execute: { i18nKey: 'toolKind.execute', fallbackLabel: 'Run', tone: 'execute', icon: <CodeOutlined /> },
+  search: { i18nKey: 'toolKind.search', fallbackLabel: 'Search', tone: 'search', icon: <SearchOutlined /> },
+  fetch: { i18nKey: 'toolKind.fetch', fallbackLabel: 'Fetch', tone: 'search', icon: <GlobalOutlined /> },
+  delete: { i18nKey: 'toolKind.delete', fallbackLabel: 'Delete', tone: 'delete', icon: <DeleteOutlined /> },
+  move: { i18nKey: 'toolKind.move', fallbackLabel: 'Move', tone: 'edit', icon: <SwapOutlined /> },
+  subagent: { i18nKey: 'toolKind.subagent', fallbackLabel: 'Subagent', tone: 'subagent', icon: <RobotOutlined /> },
+  think: { i18nKey: 'toolKind.think', fallbackLabel: 'Think', tone: 'other', icon: <BulbOutlined /> },
+  switch_mode: { i18nKey: 'toolKind.switchMode', fallbackLabel: 'Mode', tone: 'other', icon: <SyncOutlined /> },
+  other: { i18nKey: 'toolKind.other', fallbackLabel: 'Tool', tone: 'other', icon: <ToolOutlined /> },
+};
+
+/**
+ * Resolve a tool call into a single canonical display category shared across
+ * `ToolCallCard` and `ToolCallGroup` summaries so icons, colors, and counts stay aligned.
+ */
+export function resolveToolCallKind(
+  toolCall: Pick<ToolCallState, 'kind' | 'name' | 'rawInput'>,
+): ToolKindCategory {
+  const name = (toolCall.name ?? '').toLowerCase();
+  if (name.includes('subagent') || name === 'invoke_subagent') return 'subagent';
+
+  const kind = (toolCall.kind ?? '').toLowerCase();
+  if (kind === 'edit') {
+    return isWriteOnlyTool(toolCall.name, toolCall.rawInput) ? 'write' : 'edit';
+  }
+  if (
+    kind === 'read' ||
+    kind === 'execute' ||
+    kind === 'search' ||
+    kind === 'delete' ||
+    kind === 'move' ||
+    kind === 'fetch' ||
+    kind === 'think' ||
+    kind === 'switch_mode'
+  ) {
+    return kind;
+  }
+
+  if (name.includes('read') || name.includes('view')) return 'read';
+  if (name.includes('write') || name.includes('edit') || name.includes('replace') || name.includes('patch')) {
+    return isWriteOnlyTool(toolCall.name, toolCall.rawInput) ? 'write' : 'edit';
+  }
+  if (
+    name.includes('command') ||
+    name.includes('bash') ||
+    name.includes('shell') ||
+    name.includes('exec') ||
+    name.includes('terminal')
+  ) {
+    return 'execute';
+  }
+  if (name.includes('search') || name.includes('grep') || name.includes('find')) return 'search';
+  if (name.includes('delete') || name.includes('remove')) return 'delete';
+  if (name.includes('move') || name.includes('rename')) return 'move';
+  if (name.includes('fetch') || name.includes('http') || name.includes('web')) return 'fetch';
+  return 'other';
+}
+
 const statusClass: Record<string, string> = {
   pending: styles.acpToolCallStatusPending,
   in_progress: styles.acpToolCallStatusInProgress,
@@ -44,16 +146,14 @@ const statusClass: Record<string, string> = {
   failed: styles.acpToolCallStatusFailed,
 };
 
-const kindIcon: Record<string, React.ReactNode> = {
-  read: <FileTextOutlined />,
-  edit: <EditOutlined />,
-  delete: <DeleteOutlined />,
-  move: <InboxOutlined />,
-  search: <SearchOutlined />,
-  execute: <ThunderboltOutlined />,
-  think: <BulbOutlined />,
-  fetch: <GlobalOutlined />,
-  switch_mode: <SyncOutlined />,
+const toneClass: Record<ToolKindTone, string> = {
+  read: styles.acpToolCallToneRead,
+  edit: styles.acpToolCallToneEdit,
+  execute: styles.acpToolCallToneExecute,
+  search: styles.acpToolCallToneSearch,
+  delete: styles.acpToolCallToneDelete,
+  subagent: styles.acpToolCallToneSubagent,
+  other: styles.acpToolCallToneOther,
 };
 
 // eslint-disable-next-line no-control-regex
@@ -248,6 +348,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({
   expanded,
   onExpandedChange,
 }: ToolCallCardProps) {
+  const { t } = useI18n();
   const { copied: cmdCopied, copy: copyCmd } = useCopy();
   const hasContent = Boolean(toolCall.content && toolCall.content.length > 0);
   const terminals = useSessionTerminals(sessionId);
@@ -259,10 +360,12 @@ export const ToolCallCard = React.memo(function ToolCallCard({
   }, [toolCall.locations, fallbackLoc]);
   const hasLocations = allLocations.length > 0;
 
-  const toolNameLower = (toolCall.name ?? '').toLowerCase();
-  const isShell = toolCall.kind === 'execute' || toolNameLower.includes('command') || toolNameLower.includes('bash') || toolNameLower.includes('shell');
-  const isSubagent = toolNameLower.includes('subagent') || toolNameLower === 'invoke_subagent';
-  const isSearch = toolCall.kind === 'search' || toolNameLower.includes('search') || toolNameLower.includes('grep') || toolNameLower.includes('find');
+  const kindCategory = useMemo(() => resolveToolCallKind(toolCall), [toolCall]);
+  const kindMeta = TOOL_KIND_META[kindCategory];
+  const kindLabel = t(kindMeta.i18nKey, kindMeta.fallbackLabel);
+  const isShell = kindCategory === 'execute';
+  const isSubagent = kindCategory === 'subagent';
+  const isSearch = kindCategory === 'search';
 
   const commandStr = useMemo(() => (isShell ? extractCommandString(toolCall) : null), [isShell, toolCall]);
   const searchQuery = useMemo(() => (isSearch ? extractSearchQuery(toolCall) : null), [isSearch, toolCall]);
@@ -290,17 +393,26 @@ export const ToolCallCard = React.memo(function ToolCallCard({
   const showRawFallback = !hasContent && hasRawData;
 
   return (
-    <div className={styles.acpToolCall}>
+    <div
+      className={`${styles.acpToolCall} ${toneClass[kindMeta.tone]}`}
+      data-tool-kind={kindCategory}
+    >
       <button
         className={styles.acpToolCallHeader}
         onClick={() => onExpandedChange(!expanded)}
         aria-expanded={expanded}
       >
         <span className={`${styles.acpToolCallStatus} ${statusClass[String(toolCall.status)] || ''}`} />
-        <span className={styles.acpToolCallKind} title={(toolCall.kind || toolCall.name) ?? undefined}>
-          {isSubagent ? <RobotOutlined /> : (toolCall.kind && kindIcon[toolCall.kind]) || <ToolOutlined />}
+        <span
+          className={styles.acpToolCallKind}
+          title={toolCall.name ? `${kindLabel} (${toolCall.name})` : kindLabel}
+        >
+          <span className={styles.acpToolCallKindIcon}>{kindMeta.icon}</span>
+          <span className={styles.acpToolCallKindLabel}>{kindLabel}</span>
         </span>
-        <span className={styles.acpToolCallName}>
+        <span
+          className={`${styles.acpToolCallName}${isShell ? ` ${styles.acpToolCallNameMono}` : ''}`}
+        >
           {toolCall.title || toolCall.name || 'Tool call'}
         </span>
         {subagentRole && (

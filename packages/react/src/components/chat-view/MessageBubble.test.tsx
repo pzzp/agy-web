@@ -52,7 +52,9 @@ describe('v2 timeline content', () => {
       />,
     );
 
-    const groupBtn = screen.getByRole('button', { name: /2 tool calls|已执行 2 项工具调用/i });
+    const groupBtn = screen.getByRole('button', { name: /1\s*Read.*1\s*Edit/i });
+    expect(groupBtn.querySelector('[data-tool-kind="read"]')).not.toBeNull();
+    expect(groupBtn.querySelector('[data-tool-kind="edit"]')).not.toBeNull();
     expect(screen.queryByText('Read foo.ts')).toBeNull();
     fireEvent.click(groupBtn);
     expect(screen.getByText('Read foo.ts')).toBeDefined();
@@ -91,8 +93,8 @@ describe('v2 timeline content', () => {
     expect(screen.getByText('50%_summary.md')).toBeDefined();
   });
 
-  it('keeps thoughts and single tool calls collapsed by default and expands them on click', () => {
-    render(
+  it('merges interleaved thoughts and tool calls into one collapsed process timeline and expands on click', () => {
+    const { container } = render(
       <MessageBubble
         sessionId="s1"
         messages={[
@@ -115,18 +117,74 @@ describe('v2 timeline content', () => {
                   },
                 ],
               },
+              { type: 'thought', thought: [{ type: 'text', text: 'Second thought' }] },
+              {
+                type: 'plan',
+                plan: [{ content: 'Step 1', priority: 'high', status: 'in_progress' }],
+              },
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  {
+                    toolCallId: 'tc-exec',
+                    name: 'run_command',
+                    kind: 'execute',
+                    title: 'pnpm test',
+                    status: 'completed',
+                    content: [],
+                  },
+                ],
+              },
             ],
           },
         ]}
       />,
     );
 
-    // Both thought content and individual tool call card start collapsed
+    // Consecutive thoughts and tool calls collapse into a single process row by default
+    expect(container.querySelectorAll('[data-process-group="true"]')).toHaveLength(1);
     expect(screen.queryByText('Hidden reasoning body')).toBeNull();
     expect(screen.queryByText('Read README.md')).toBeNull();
+    expect(screen.queryByText('pnpm test')).toBeNull();
 
-    // Clicking the tool group summary expands the individual tool card
-    fireEvent.click(screen.getByRole('button', { name: /1 tool call|已执行 1 项工具调用/i }));
+    // Clicking the single collapsed trigger reveals all chronological steps
+    const trigger = container.querySelector('[data-process-group="true"] button')!;
+    fireEvent.click(trigger);
     expect(screen.getByText('Read README.md')).toBeDefined();
+    expect(screen.getByText('pnpm test')).toBeDefined();
+  });
+
+  it('renders a standalone single tool call directly without a redundant group wrapper', () => {
+    const { container } = render(
+      <MessageBubble
+        sessionId="s1"
+        messages={[
+          {
+            id: 'm-single',
+            role: 'agent',
+            timestamp: 1,
+            parts: [
+              {
+                type: 'tool_calls',
+                toolCalls: [
+                  {
+                    toolCallId: 'tc-solo',
+                    name: 'edit_file',
+                    kind: 'edit',
+                    title: 'File src/main.ts',
+                    status: 'completed',
+                    content: [],
+                  },
+                ],
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    expect(container.querySelector('[data-process-group="true"]')).toBeNull();
+    expect(container.querySelector('[data-tool-kind="edit"]')).not.toBeNull();
+    expect(screen.getByText('File src/main.ts')).toBeDefined();
   });
 });
